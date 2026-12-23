@@ -833,7 +833,7 @@ describe('ShareManagerPage input and inventory', () => {
     const card = { config: { isShared: true }, data: { shareId: 'grant' } };
     f.data.device = { list: ['owned', 'shared'], dict: { shared: card } };
     const grant = { logicalDeviceId: 'shared', share: { state: 'active', shareId: 'grant' } };
-    const remove = vi.spyOn(f.data, 'removeReceivedShareCard').mockImplementation(() => true);
+    const remove = vi.spyOn(f.data, 'removeReceivedShareCard');
     f.sharing.listReceived.mockResolvedValueOnce([grant]).mockResolvedValue([]);
     f.sharing.listDevice.mockReturnValueOnce(delayed.promise);
     try {
@@ -857,6 +857,7 @@ describe('ShareManagerPage input and inventory', () => {
       const stillViewing = mode === 'revoked' || mode === 'no hint';
       expect(f.sharing.listReceived).toHaveBeenCalledTimes(stillViewing ? 3 : 1);
       expect(f.page.receivedDevices).toEqual([]);
+      expect(f.data.device.list.includes('shared')).toBe(!stillViewing);
       if (stillViewing) expect(remove).toHaveBeenCalledExactlyOnceWith('shared', 'grant');
       else expect(remove).not.toHaveBeenCalled();
       expect(f.sharing.listDevice).toHaveBeenCalledOnce();
@@ -1287,6 +1288,42 @@ describe('ShareManagerPage input and inventory', () => {
       restore();
       expect(f.data.device.dict.lamp.data.shareId).toBe('old');
       expect(loadDeviceCatalog(scope)?.some(row => row.access?.shareId === 'old')).toBe(true);
+    } finally { f.page.ngOnDestroy(); removeDeviceCatalog(scope); }
+  });
+
+  it('rechecks the last shared home card when a second revocation lands during confirmation', async () => {
+    const f = fixture();
+    const scope = { authority: API.BASE_URL, accountId: 'recipient-consecutive' };
+    f.data.auth.uuid = scope.accountId;
+    const card = (id: string) => ({
+      logicalDeviceId: id, name: id, deviceType: 'diy', cloudEnabled: true, state: 'active',
+      share: { shareId: id + '-grant', role: 'viewer', state: 'active', version: 1 },
+    });
+    const lamp = card('lamp'), fan = card('fan');
+    try {
+      f.data.loadGatewayData({ id: scope.accountId }, [], [lamp, fan]);
+      f.sharing.listReceived.mockResolvedValueOnce([fan]).mockResolvedValue([]);
+      f.page.ngOnInit();
+      f.page.tab = 'received';
+      f.page.ionViewDidEnter();
+      const check = f.sharing.watchOwnerChanges.mock.calls[0][0];
+      const tick = () => check(false, () => true);
+
+      await tick(); await tick();
+      expect(f.page.receivedDevices).toEqual([]);
+      expect(f.data.device.list).toEqual(['fan']);
+      expect(loadDeviceCatalog(scope)?.map(row => row.access?.shareId)).toEqual(['fan-grant']);
+      await tick();
+      expect(f.sharing.listReceived).toHaveBeenCalledTimes(2);
+      await tick();
+      expect(f.data.device.list).toEqual([]);
+      expect(loadDeviceCatalog(scope) ?? []).toEqual([]);
+      expect(f.data.hasLeftShare('fan', 'fan-grant')).toBe(false);
+
+      await tick(); await tick();
+      expect(f.sharing.listReceived).toHaveBeenCalledTimes(4);
+      expect(f.sharing.listPendingInvitations).not.toHaveBeenCalled();
+      expect(f.sharing.leaveShare).not.toHaveBeenCalled();
     } finally { f.page.ngOnDestroy(); removeDeviceCatalog(scope); }
   });
 

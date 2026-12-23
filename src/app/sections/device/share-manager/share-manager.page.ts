@@ -301,7 +301,7 @@ export class ShareManagerPage implements OnInit, OnDestroy {
       const retry = this.receivedRetry;
       if (retry?.current() && !this.loading && !this.invitationsLoading && !this.busyDeviceId) {
         await this.refreshReceived(active, retry.remaining);
-      } else if (!this.receivedDevices.length || this.receivedRead || !this.canCheckGrants()) {
+      } else if (this.receivedRead || !this.canCheckGrants() || !this.hasReceivedGrants()) {
         this.receivedTicks = 0;
       } else if (++this.receivedTicks >= 2) {
         // A missed revocation has no local deadline. Recheck displayed grants
@@ -417,6 +417,18 @@ export class ShareManagerPage implements OnInit, OnDestroy {
     if (active()) void this.refreshReceived(active);
   }
 
+  private receivedCardGrant(id: string): string | undefined {
+    const card = this.deviceDataDict[id];
+    return card?.config?.isShared ? card.data?.shareId : undefined;
+  }
+
+  private hasReceivedGrants(): boolean {
+    // Another grant can disappear between the two reads. The directory may
+    // already be empty while its home card still needs a second confirmation.
+    return this.receivedDevices.length > 0 ||
+      !!this.dataService.device?.list.some(id => this.receivedCardGrant(id));
+  }
+
   private currentReceived(rows: ShareDate['received']): ShareDate['received'] {
     return rows.filter(item => item.share?.state !== 'revoked' &&
       !this.dataService.hasLeftShare(item.logicalDeviceId, item.share?.shareId));
@@ -430,8 +442,8 @@ export class ShareManagerPage implements OnInit, OnDestroy {
     const before = this.receivedDevices;
     const cards = new Map<string, string>();
     for (const id of inventory.list) {
-      const card = inventory.dict[id];
-      if (card?.config?.isShared && card.data?.shareId) cards.set(id, card.data.shareId);
+      const shareId = this.receivedCardGrant(id);
+      if (shareId) cards.set(id, shareId);
     }
     const valid = () => current() && inventory === this.dataService.device && before === this.receivedDevices;
     const excludeVisible = (rows: ShareDate['received']) => {
@@ -459,8 +471,7 @@ export class ShareManagerPage implements OnInit, OnDestroy {
       try {
         for (const [id, shareId] of cards) {
           if (!current()) break;
-          const card = this.deviceDataDict[id];
-          if (card?.config?.isShared && card.data?.shareId === shareId) {
+          if (this.receivedCardGrant(id) === shareId) {
             this.dataService.removeReceivedShareCard(id, shareId);
           }
         }
