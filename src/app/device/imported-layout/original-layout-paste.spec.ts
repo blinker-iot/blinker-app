@@ -1,5 +1,7 @@
 import { parseOriginalLayoutPaste } from './original-layout-paste';
 import { restoreOriginalDraft, storeOriginalDraft } from './original-draft';
+import { encodeOriginalZipson } from './original-ai-export';
+import { decodeOriginalZipson } from './original-zipson';
 
 // Original Blinker master: IeconfigPage.default, no extra codec dependency.
 const originalExport = "{¨config¨{¨headerColor¨¨transparent¨¨headerStyle¨¨light¨¨background¨{¨img¨¨assets/img/headerbg.jpg¨¨isFull¨«}}¨dashboard¨|{¨type¨¨btn¨¨ico¨¨fal fa-power-off¨¨mode¨É¨t0¨¨点我开关灯¨¨t1¨¨文本2¨¨bg¨É¨cols¨Ë¨rows¨Ë¨key¨¨btn-abc¨´x´Ï´y´Ê¨speech¨|÷¨lstyle¨É}{ßA¨tex¨ßF¨blinker入门示例¨ßHßIßJËßC´´ßKÍßLÊßM¨tex-272¨´x´É´y´ÉßO|÷ßPÊ¨clr¨¨#FFF¨}{ßA¨num¨ßF¨点击按键¨ßC¨fal fa-comment-dots¨ßT¨#389BEE¨¨min¨É¨max¨¢1c¨uni¨´次´ßJÉßKËßLËßM¨num-abc¨´x´É´y´ÊßO|÷}{ßAßBßC¨fal fa-pencil-alt¨ßEÉßF¨点我计数¨ßHßIßJÉßKËßLËßM¨btn-123¨´x´Í´y´ÊßO|÷ßPÉßT¨#595959¨}÷}";
@@ -10,6 +12,45 @@ const layout = { version: '2.0.0', config: {}, dashboard: [
 ] };
 
 describe('original Blinker layout paste parsing', () => {
+  it('accepts an original empty canvas whose configuration uses a keyed empty-object template', () => {
+    // Zipson 0.2.12 stringify({ dashboard: [], config: { header: {}, background: {} } }).
+    // Each empty object still has an explicit key; this is not an empty array template.
+    const text = '{¨dashboard¨|÷¨config¨{¦‡¨header¨¨background¨—}}';
+    const expected = { dashboard: [], config: { header: {}, background: {} } };
+    const parsed = parseOriginalLayoutPaste(text);
+    expect(decodeOriginalZipson(text)).toEqual(expected);
+    expect(JSON.parse(parsed.json)).toEqual(expected);
+    expect(parsed.document).toEqual(expected);
+    expect(parseOriginalLayoutPaste(encodeOriginalZipson(expected)).document).toEqual(parsed.document);
+  });
+
+  it('retains keyed empty placeholders beside a nonempty original dashboard', () => {
+    // Literal original Zipson output. Preserve metadata in JSON without promoting it to commands.
+    const text = '{¨dashboard¨|{¨type¨¨tex¨¨key¨´a´¨t0¨´空´¨meta¨{¦‡¨left¨¨right¨—}}÷}';
+    const parsed = parseOriginalLayoutPaste(text);
+    expect(JSON.parse(parsed.json).dashboard[0]).toEqual({ type: 'tex', key: 'a', t0: '空', meta: { left: {}, right: {} } });
+    expect(parsed.document.dashboard[0]).toMatchObject({ type: 'tex', t0: '空' });
+  });
+
+  it('round-trips empty layouts and special captions through export and paste', () => {
+    for (const caption of ['', '中文😀´¨\\|÷§µß¦‡—^þ', '第一行\n第二行\t\r\u0000', 'é\u0301与引号"']) {
+      const source = { dashboard: [{ ...layout.dashboard[0], t0: caption }] };
+      const encoded = encodeOriginalZipson(source);
+      const parsed = parseOriginalLayoutPaste(encoded);
+      expect(JSON.parse(parsed.json)).toEqual(source);
+      expect(parsed.document.dashboard[0]['t0']).toBe(caption);
+      expect(parseOriginalLayoutPaste(parsed.json).document).toEqual(parsed.document);
+    }
+    for (const source of [[], { dashboard: [] }]) {
+      expect(parseOriginalLayoutPaste(encodeOriginalZipson(source)).document.dashboard).toEqual([]);
+    }
+  });
+
+  it.each(['|¦‡—÷', '|¦‡þ—÷', '{¦‡¨header¨}', '{¦‡¨__proto__¨—}'])(
+    'still rejects empty array templates, truncated templates and unsafe keys: %s', text => {
+      expect(() => decodeOriginalZipson(text)).toThrow();
+    });
+
   it('decodes the same Zipson export as the original editor and keeps its JSON', () => {
     const before = JSON.stringify(layout);
     const result = parseOriginalLayoutPaste(originalExport);
