@@ -51,6 +51,7 @@ export class ImportedLayoutComponent implements OnChanges, OnDestroy {
   // Re-evaluate the paste box owner before exposing any text to the next user.
   private readonly accountChanges = this.data.authDataChanged?.subscribe(() => {
     if (this.configPage && !this.canConfigure) this.closeSettings();
+    if (this.settingsPicture && !this.sameOwner()) this.settingsPicture = undefined;
     this.changeDetector?.markForCheck();
   });
   // The info and editor paste boxes are mutually exclusive. Keep the input
@@ -114,6 +115,9 @@ export class ImportedLayoutComponent implements OnChanges, OnDestroy {
   private savedSkin = originalSkin();
   choosingSkin?: OriginalSkin;
   protected originalPicture?: OriginalSkin;
+  // An imported remote URL is only a suggestion for the current device view.
+  // It must not load or become persistent until the owner opts in.
+  private settingsPicture?: OriginalSkin;
   showKeys = false;
   editorEndpoints: readonly DeviceUiEndpoint[] = [];
   readonly canControl = (widget: OriginalWidget, field?: DeviceUiEndpoint) => this.enabled(widget, field);
@@ -182,16 +186,23 @@ export class ImportedLayoutComponent implements OnChanges, OnDestroy {
       return;
     }
     const entries = parsed.document.dashboard.map(pastedDraftEntry);
-    // Only bundled pictures can be activated by importing text. A partial
-    // configuration or a remote URL cannot replace an opted-in background.
+    // A portable export blanks private picture URLs. Editing a title in
+    // that export must not clear the owner's picture. The background picker
+    // still supports explicitly removing it or choosing a bundled image.
     const image = parsed.document.config?.['background']?.img;
-    const skin = image === '' || isOriginalImagePath(image) ? originalSkin(parsed.document) : this.savedSkin;
+    const current = this.savedSkin.background.img;
+    const keepCustom = current && !isOriginalImagePath(current);
+    const skin = isOriginalImagePath(image) || (image === '' && !keepCustom)
+      ? originalSkin(parsed.document) : this.savedSkin;
     const error = this.persistLayout(entries, skin);
     if (error) { page.error = error; return; }
     this.resetBoard(false);
     this.status = '';
+    this.settingsPicture = originalBackgroundChoice(parsed.document.config);
     page.initial = page.source.trim();
-    page.message = '配置已更新到本机';
+    page.message = this.settingsPicture && this.settingsPicture.background.img !== skin.background.img
+      ? '配置已更新到本机。要使用配置中的图片，请返回「编辑界面」→「编辑背景」选择「使用原背景」。'
+      : '配置已更新到本机';
   }
   infoOpen = false;
   @Input() endpoints: readonly DeviceUiEndpoint[] = [];
@@ -285,13 +296,16 @@ export class ImportedLayoutComponent implements OnChanges, OnDestroy {
 
   ngOnDestroy(): void {
     this.destroyed = true;
+    this.settingsPicture = undefined;
     this.accountChanges?.unsubscribe();
     markOriginalEditing(this);
     this.topObserver?.disconnect();
   }
 
   ngOnChanges(changes: SimpleChanges): void {
+    if (this.shared || !this.editable || !this.devicePage) this.settingsPicture = undefined;
     if (changes['record'] || changes['allowBlank']) {
+      this.settingsPicture = undefined;
       this.closeSettings();
       this.menuOpen = this.infoOpen = false;
       this.status = '';
@@ -350,7 +364,7 @@ export class ImportedLayoutComponent implements OnChanges, OnDestroy {
     this.cells = this.saved.map(entry => cell({ index: entry.index, widget: { ...entry.widget } }));
     this.choosingSkin = undefined;
     this.skin = this.savedSkin;
-    this.originalPicture = editing ? originalBackgroundChoice(this.original?.config) : undefined;
+    this.originalPicture = editing ? this.settingsPicture ?? originalBackgroundChoice(this.original?.config) : undefined;
     this.showKeys = false;
     this.editing = editing;
     markOriginalEditing(this, editing ? this.record.logicalDeviceId ?? undefined : undefined);
@@ -564,6 +578,7 @@ export class ImportedLayoutComponent implements OnChanges, OnDestroy {
     } catch {
       return '未能保存到本机，请检查存储权限和可用空间后重试。';
     }
+    this.settingsPicture = undefined;
     this.savedSkin = skin;
     this.saved = entries;
     this.customized = true;

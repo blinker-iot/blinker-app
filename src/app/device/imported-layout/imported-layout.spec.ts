@@ -14,6 +14,7 @@ import { ImportedLayoutComponent } from './imported-layout';
 import { acceptsOriginalCommand, originalField } from './original-binding';
 import { entriesOf, originalDraftKey, storeOriginalDraft } from './original-draft';
 import { parseOriginalLayoutPaste } from './original-layout-paste';
+import { encodeOriginalZipson } from './original-ai-export';
 import { originalRange } from './original-range';
 import { originalAiArrangement, originalAiTiles } from './original-ai-layout';
 import { OriginalAiStudioComponent } from './original-ai-studio.component';
@@ -329,6 +330,121 @@ describe('original Blinker document editing and safe endpoint binding', () => {
       click('.cancel-layout');
       expect(send).not.toHaveBeenCalled();
       expect(generate).not.toHaveBeenCalled();
+    } finally { view.destroy(); localStorage.removeItem(key); }
+  });
+
+  it('offers a direct ZIPSON settings import picture only on request, without publishing its URL', async () => {
+    const { click, board, root, view, key, enterEditor, data, send } = await mountPasteEditor();
+    const images = observePictures();
+    const img = 'https://garden.example.invalid/p.jpg?private=direct';
+    try {
+      click('.more');
+      click('.open-config');
+      board.configPage!.source = encodeOriginalZipson({
+        config: { background: { img, isFull: true } },
+        dashboard: [{ type: 'tex', key: 'temp', t0: '温度' }],
+      });
+      click('.btn40');
+      expect(board.configPage!.message).toContain('使用原背景');
+      expect(localStorage.getItem(key)).not.toContain('private');
+      click('.menu-dismiss');
+      click('.menu-dismiss');
+      expect(root.querySelector('.device-bg img')).toBeNull();
+      enterEditor();
+      click('.edit-background');
+      expect(root.querySelector('.original-picture bdi')?.textContent).toBe('garden.example.invalid');
+      expect(root.querySelector('.popup')?.textContent).not.toContain('private=direct');
+      click('.use-original');
+      expect(images).toHaveLength(0);
+      click('.preview-original');
+      expect(images[0].src).toBe(img);
+      loaded(images[0]);
+      view.detectChanges();
+      click('.popup .actions button:last-child');
+      expect(localStorage.getItem(key)).not.toContain('private');
+      click('.save-layout');
+      expect(board.skin.background.img).toBe(img);
+      click('.more');
+      click('.open-config');
+      const source = board.configPage!.source;
+      expect(source).not.toContain('garden.example');
+      board.configPage!.source = source.replace('温度', '气温');
+      click('.btn40');
+      expect(board.cells[0].widget['t0']).toBe('气温');
+      expect(board.skin.background.img).toBe(img);
+      expect(localStorage.getItem(key)).toContain('private=direct');
+      expect(board.configPage!.source).not.toContain('private=direct');
+      data.sessionEpoch++;
+      data.authDataChanged.next();
+      view.detectChanges();
+      expect(board.configPage).toBeUndefined();
+      expect(send).not.toHaveBeenCalled();
+    } finally { view.destroy(); localStorage.removeItem(key); }
+  });
+
+  it('keeps a custom picture when editing the exported text, but still accepts a bundled replacement', async () => {
+    const { click, board, record, key, view, enterEditor } = await mountPasteEditor();
+    const img = 'https://garden.example.invalid/own.jpg?private=local';
+    try {
+      enterEditor();
+      board.skin = { headerColor: 'transparent', headerStyle: 'dark', background: { img, isFull: true } };
+      click('.save-layout');
+      click('.more');
+      click('.open-config');
+      expect(board.configPage!.source).not.toContain('private');
+      board.configPage!.source = board.configPage!.source.replace('old', 'temperature');
+      click('.btn40');
+      expect(board.cells[0].widget.key).toBe('temperature');
+      expect(board.skin.background.img).toBe(img);
+      view.componentRef.setInput('record', { ...record });
+      view.detectChanges();
+      expect(board.skin.background.img).toBe(img);
+      click('.more');
+      click('.open-config');
+      board.configPage!.source = '{"config":{"background":{"img":"assets/img/bg/3.jpg"}},"dashboard":[]}';
+      click('.btn40');
+      expect(board.skin.background.img).toBe('assets/img/bg/3.jpg');
+      expect(localStorage.getItem(key)).not.toContain('private');
+    } finally { view.destroy(); localStorage.removeItem(key); }
+  });
+
+  it('retires a direct picture offer on replacement, record change or lost ownership', async () => {
+    const { click, board, record, root, key, view, enterEditor } = await mountPasteEditor();
+    const images = observePictures();
+    const apply = () => {
+      click('.more');
+      click('.open-config');
+      board.configPage!.source = '{"config":{"background":{"img":"https://old.example.invalid/p.jpg"}},"dashboard":[]}';
+      click('.btn40');
+      click('.menu-dismiss');
+      click('.menu-dismiss');
+    };
+    try {
+      for (const transition of ['updated', 'record', 'permission']) {
+        apply();
+        if (transition === 'updated') {
+          click('.more');
+          click('.open-config');
+          board.configPage!.source = '[]';
+          click('.btn40');
+          click('.menu-dismiss');
+          click('.menu-dismiss');
+        } else if (transition === 'record') {
+          view.componentRef.setInput('record', { ...record });
+          view.detectChanges();
+        } else {
+          view.componentRef.setInput('shared', true);
+          view.detectChanges();
+          view.componentRef.setInput('shared', false);
+          view.detectChanges();
+        }
+        enterEditor();
+        click('.edit-background');
+        expect(root.querySelector('.original-picture')).toBeNull();
+        click('.popup .actions button:first-child');
+        click('.cancel-layout');
+      }
+      expect(images).toHaveLength(0);
     } finally { view.destroy(); localStorage.removeItem(key); }
   });
 
