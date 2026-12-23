@@ -22,12 +22,11 @@
 </ion-header>
 <ion-content [fullscreen]="true">
   <div class="login-container">
-    <div class="glow-orb orb-1"></div>
-    <div class="glow-orb orb-2"></div>
-
     <div class="logo-box">
-      <img class="logo" src="{{LOGO}}" />
-      <h2 class="welcome-title">{{title | translate}}</h2>
+      <img class="logo" [src]="LOGO" alt="blinker" />
+      @if (title !== 'ACCOUNT.LOGIN') {
+        <h2 class="welcome-title">{{title | translate}}</h2>
+      }
     </div>
 
     @if (emailNeedsWechatBinding) {
@@ -88,8 +87,7 @@
           {{ 'ACCOUNT.RETRY_SESSION' | translate }}
         </button>
       }
-      @let showEmailBenefits = method === 'email' && !wechatNeedsBinding;
-      <div class="input-box" [class.with-email-benefits]="showEmailBenefits">
+      <div class="input-box" [class.email-input]="method === 'email'">
         @if (method === 'phone') {
         <div class="item-img">
           <i class="fa-light fa-mobile-screen" aria-hidden="true"></i>
@@ -113,19 +111,38 @@
         <input
           type="email"
           [ngModel]="email"
-          (ngModelChange)="changeEmail($event)"
+          (ngModelChange)="changeEmail($event); suggestEmail()"
           name="email"
-          autocomplete="email"
+          inputmode="email"
+          autocapitalize="none"
+          autocorrect="off"
+          spellcheck="false"
+          autocomplete="off"
+          role="combobox"
+          aria-autocomplete="list"
           [attr.aria-label]="'ACCOUNT.EMAIL' | translate"
-          [attr.aria-describedby]="showEmailBenefits ? 'email-field-benefits' : null"
+          [attr.aria-expanded]="emailOptions.length > 0"
+          [attr.aria-controls]="emailOptions.length ? 'email-suggestions' : null"
+          [attr.aria-activedescendant]="activeEmailOption >= 0 ? 'email-option-' + activeEmailOption : null"
+          (focus)="suggestEmail()"
+          (blur)="closeEmailMenu()"
+          (keydown)="onEmailKey($event)"
           [readOnly]="codeBusy"
           placeholder="{{'ACCOUNT.EMAIL' | translate}}"
         />
+        @if (emailOptions.length) {
+          <div #emailMenu class="email-suggestions" id="email-suggestions" role="listbox"
+            [attr.aria-label]="'ACCOUNT.EMAIL' | translate" (mousedown)="$event.preventDefault()">
+            @for (address of emailOptions; track address; let index = $index) {
+              <button type="button" role="option" tabindex="-1" [id]="'email-option-' + index"
+                [attr.aria-selected]="index === activeEmailOption" (click)="selectEmail(address)">
+                <bdi dir="ltr">{{ address }}</bdi>
+              </button>
+            }
+          </div>
+        }
         }
       </div>
-      @if (showEmailBenefits) {
-        <p class="email-field-benefits" id="email-field-benefits">{{ 'ACCOUNT.EMAIL_BENEFITS' | translate }}</p>
-      }
       @let codeLabel = codeHint | translate: { duration: codeDuration };
       @let hasCodeHint = codeHint !== 'ACCOUNT.VERIFY_CODE';
       <div class="input-box code-box">

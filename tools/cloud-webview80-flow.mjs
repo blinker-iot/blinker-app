@@ -614,33 +614,71 @@ try {
       icon.bottom > label.top && icon.top < label.bottom && btn.scrollWidth <= btn.clientWidth + 1;
   }));
   assert.ok(methods.length && methods.every(Boolean), 'login methods must show each icon beside its label');
+  if (testRegistration) {
+    const header = await page.$eval('app-login ion-header.main-tab-header', el => {
+      const style = getComputedStyle(el);
+      return {
+        clear: style.backgroundColor === 'rgba(0, 0, 0, 0)' && style.backgroundImage === 'none',
+        noBlur: (style.backdropFilter || style.webkitBackdropFilter || 'none') === 'none',
+        noTitle: !document.querySelector('app-login .welcome-title'),
+      };
+    });
+    assert.ok(Object.values(header).every(Boolean), JSON.stringify(header));
+    if (await page.$('input[name=phone]')) {
+      const entry = await page.$eval('button.email-login-link', button => {
+        const help = button.querySelector('#email-benefits');
+        const text = help.getBoundingClientRect();
+        return {
+          single: document.querySelectorAll('#email-benefits, #email-field-benefits').length === 1,
+          brand: help.textContent.includes('aily') && help.textContent.includes('会员'),
+          linked: button.getAttribute('aria-describedby') === help.id,
+          fits: text.width > 0 && text.left >= 0 && text.right <= innerWidth && help.scrollWidth <= help.clientWidth + 1,
+        };
+      });
+      assert.ok(Object.values(entry).every(Boolean), JSON.stringify(entry));
+    }
+  }
   if (await page.$('input[name=phone]')) await tap('button.email-login-link');
   await waitVisible('input[name=email]');
   if (testRegistration) {
-    result.step = 'check narrow registration, email benefit and voluntary agreement before signing in';
+    result.step = 'check email completion, narrow registration and voluntary agreement before signing in';
     assert.match(await page.$eval('.github-btn small', e => e.innerText), /Google.*Apple/);
     assert.match(await page.$eval('.wechat-btn small', e => e.innerText), /微信快捷授权/);
-    const inspect = () => page.evaluate(() => {
+    const inspect = registering => page.evaluate(isRegistering => {
       const field = document.querySelector('input[name=email]');
-      const help = document.getElementById('email-field-benefits');
       const code = document.querySelector('input[name=code]');
       const box = code.closest('.input-box').getBoundingClientRect();
-      const text = help.getBoundingClientRect();
       const input = field.closest('.input-box').getBoundingClientRect();
       return {
-        single: document.querySelectorAll('#email-benefits, #email-field-benefits').length === 1,
-        brand: help.textContent.includes('aily') && help.textContent.includes('会员'),
-        fits: input.bottom <= text.top && text.bottom <= box.top &&
-          text.left >= 0 && text.right <= innerWidth && help.scrollWidth <= help.clientWidth + 1,
-        linked: field.getAttribute('aria-describedby') === help.id,
+        title: !!document.querySelector('app-login .welcome-title') === isRegistering,
+        clean: !document.querySelector('#email-benefits, #email-field-benefits') &&
+          !(field.getAttribute('aria-describedby') || '').includes('email-field-benefits'),
+        fits: input.width > 0 && input.left >= 0 && input.right <= innerWidth && input.bottom <= box.top,
         initial: code.placeholder === '验证码' && code.placeholder === code.getAttribute('aria-label'),
       };
-    });
-    result.loginForm = await inspect();
+    }, registering);
+    result.loginForm = await inspect(false);
     assert.ok(Object.values(result.loginForm).every(Boolean));
+    const option = '#email-suggestions[role=listbox] [role=option]';
+    await page.type('input[name=email]', 'qa');
+    await waitVisible(option);
+    const choices = await page.$$eval(option, nodes => nodes.map(n => n.textContent.trim()));
+    assert.deepEqual(choices.slice(0, 3), ['qa@qq.com', 'qa@163.com', 'qa@sina.com']);
+    await page.type('input[name=email]', '@q');
+    await page.waitForFunction(s => document.querySelectorAll(s).length === 1, {}, option);
+    assert.equal(await page.$eval(option, el => el.textContent.trim()), 'qa@qq.com');
+    await tap(option);
+    await page.waitForFunction(() => document.querySelector('input[name=email]').value === 'qa@qq.com' &&
+      !document.querySelector('#email-suggestions'));
+    // The synthetic sign-in later in this flow still types its own custom domain.
+    await page.$eval('input[name=email]', field => {
+      field.value = '';
+      field.dispatchEvent(new Event('input', { bubbles: true }));
+      field.blur();
+    });
     await tap('form .registration-switch');
     await waitVisible('.registration-intro');
-    result.registrationForm = await inspect();
+    result.registrationForm = await inspect(true);
     assert.ok(Object.values(result.registrationForm).every(Boolean));
     assert.equal(!!(await page.$('.social-buttons')), false);
     const consent = 'form input[name=agreement]';

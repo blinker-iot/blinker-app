@@ -1,5 +1,6 @@
 import { Capacitor } from '@capacitor/core';
 import { installedBetaApp } from '../../core/services/app-version-label';
+import { emailSuggestions } from './email-suggestions';
 import { wechatAvailability } from './social-login-availability';
 import { returnAfterLogin } from '../../core/services/login-return';
 import { ActivatedRoute } from '@angular/router';
@@ -9,7 +10,9 @@ import {
   ChangeDetectorRef,
   ChangeDetectionStrategy,
   Component,
+  ElementRef,
   OnDestroy,
+  ViewChild,
 } from '@angular/core';
 
 import {
@@ -92,6 +95,46 @@ export class LoginPage implements OnDestroy {
     if (value !== this.email) this.resetRecipientCode('email');
     this.email = value;
     this.syncCountdown();
+  }
+
+  emailOptions: string[] = [];
+  activeEmailOption = -1;
+  @ViewChild('emailMenu') private emailMenu?: ElementRef<HTMLElement>;
+
+  suggestEmail(): void {
+    this.activeEmailOption = -1;
+    this.emailOptions = this.method === 'email' && !this.codeBusy ? emailSuggestions(this.email) : [];
+    if (this.emailMenu) this.emailMenu.nativeElement.scrollTop = 0;
+  }
+
+  closeEmailMenu(): void {
+    if (!this.emailOptions.length) return;
+    this.activeEmailOption = -1;
+    this.emailOptions = [];
+    this.cd.markForCheck();
+  }
+
+  selectEmail(address: string): void {
+    if (this.codeBusy || !this.emailOptions.includes(address)) return;
+    this.changeEmail(address);
+    this.closeEmailMenu();
+  }
+
+  onEmailKey(event: KeyboardEvent): void {
+    const count = this.emailOptions.length;
+    if (!count || event.isComposing || this.codeBusy) return;
+    if (event.key === 'Escape') {
+      event.preventDefault();
+      this.closeEmailMenu();
+    } else if (event.key === 'Enter' && this.activeEmailOption >= 0) {
+      event.preventDefault();
+      this.selectEmail(this.emailOptions[this.activeEmailOption]);
+    } else if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+      event.preventDefault();
+      const next = this.activeEmailOption + (event.key === 'ArrowDown' ? 1 : -1);
+      this.activeEmailOption = next < 0 ? count - 1 : next % count;
+      this.emailMenu?.nativeElement.children[this.activeEmailOption]?.scrollIntoView?.({ block: 'nearest' });
+    }
   }
 
   private resetRecipientCode(method: CodeMethod): void {
@@ -252,6 +295,7 @@ export class LoginPage implements OnDestroy {
   }
 
   ionViewWillLeave(): void {
+    this.closeEmailMenu();
     this.pageVisible = false;
     this.viewSubscriptions?.unsubscribe();
     this.cancelCodePreparation();
@@ -285,6 +329,7 @@ export class LoginPage implements OnDestroy {
   setRegistration(active: boolean): void {
     if (this.socialPending || this.wechatNeedsBinding || this.emailNeedsWechatBinding || this.registering === active) return;
     this.cancelCodePreparation();
+    this.closeEmailMenu();
     this.registering = active;
     this.registrationAgreed = false;
     this.socialMessage = '';
@@ -296,6 +341,7 @@ export class LoginPage implements OnDestroy {
   selectMethod(method: CodeMethod): void {
     if (this.codeBusy || !this.phoneAvailable || this.wechatNeedsBinding || this.method === method) return;
     this.cancelCodePreparation();
+    this.closeEmailMenu();
     this.selectedMethod = method;
     this.socialMessage = '';
     if (this.loginStatus === 'ACCOUNT.EMAIL_LOGIN_FAILED') this.loginStatus = '';
@@ -501,6 +547,7 @@ export class LoginPage implements OnDestroy {
   chooseEmailBinding(choosing: boolean): void {
     if (this.socialPending || !this.wechatNeedsBinding) return;
     this.cancelCodePreparation();
+    this.closeEmailMenu();
     this.choosingEmail = choosing;
     this.clearCodeHint();
     this.code = '';

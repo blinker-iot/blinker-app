@@ -410,25 +410,105 @@ describe('Login code production template and lifecycle', () => {
     expect(f.notice.showToast).not.toHaveBeenCalled();
   });
 
-  it.each(['China', 'Global'] as const)('associates one membership hint with email login and registration in %s', async region => {
+  it.each(['China', 'Global'] as const)('keeps the membership hint off the email form in %s', async region => {
     const f = await render(region);
+    expect(f.element.querySelector('.welcome-title')).toBeNull();
+    expect(f.element.querySelector('.login-btn')?.textContent).toContain('ACCOUNT.LOGIN');
     if (region === 'China') {
-      expect(f.element.querySelector('#email-field-benefits')).toBeNull();
-      f.element.querySelector<HTMLButtonElement>('.email-login-link')!.click(); await f.settle();
+      expect(f.element.querySelector('#email-benefits')).toBeTruthy();
+      f.element.querySelector<HTMLButtonElement>('.email-login-link')!.click();
+      await f.settle();
     }
-    const expectEmailHint = () => {
-      expect(f.element.querySelector('input[name=email]')?.getAttribute('aria-describedby')).toBe('email-field-benefits');
-      expect(f.element.querySelector('#email-field-benefits')?.textContent).toContain('ACCOUNT.EMAIL_BENEFITS');
-      expect(f.element.textContent?.match(/ACCOUNT\.EMAIL_BENEFITS/g)).toHaveLength(1);
+    const expectEmailForm = () => {
+      expect(f.element.querySelector('input[name=email]')?.hasAttribute('aria-describedby')).toBe(false);
+      expect(f.element.querySelector('#email-field-benefits')).toBeNull();
+      expect(f.element.textContent).not.toContain('ACCOUNT.EMAIL_BENEFITS');
     };
-    expectEmailHint();
-    f.element.querySelector<HTMLButtonElement>('.registration-switch')!.click(); await f.settle();
-    expectEmailHint();
+    expectEmailForm();
+    f.element.querySelector<HTMLButtonElement>('.registration-switch')!.click();
+    await f.settle();
+    expect(f.element.querySelector('.welcome-title')?.textContent).toContain('ACCOUNT.REGISTER');
+    expectEmailForm();
     if (region === 'China') {
-      f.element.querySelector<HTMLButtonElement>('.registration-methods button')!.click(); await f.settle();
+      f.element.querySelector<HTMLButtonElement>('.registration-methods button')!.click();
+      await f.settle();
       expect(f.element.querySelector('input[name=phone]')).toBeTruthy();
       expect(f.element.textContent).not.toContain('ACCOUNT.EMAIL_BENEFITS');
     }
+  });
+
+  it('filters suffixes and fills only a selected address without submitting or retaining a stale code', async () => {
+    const f = await render('China');
+    const options = () => Array.from(f.element.querySelectorAll<HTMLButtonElement>('#email-suggestions [role=option]'));
+    f.enter('phone', '13800000000');
+    await f.settle();
+    expect(options()).toHaveLength(0);
+    f.element.querySelector<HTMLButtonElement>('button.email-login-link')!.click();
+    await f.settle();
+    f.enter('email', 'qqa');
+    await f.settle();
+    expect(options().slice(0, 3).map(b => b.textContent?.trim())).toEqual(['qqa@qq.com', 'qqa@163.com', 'qqa@sina.com']);
+    f.enter('email', 'qqa@si');
+    await f.settle();
+    expect(options().map(b => b.textContent?.trim())).toEqual(['qqa@sina.com', 'qqa@sina.cn']);
+    f.enter('code', '123456');
+    options()[1].click();
+    await f.settle();
+    expect(f.page.email).toBe('qqa@sina.cn');
+    expect(f.page.code).toBe('');
+    expect(f.element.querySelector<HTMLInputElement>('input[name=email]')!.value).toBe('qqa@sina.cn');
+    expect(options()).toHaveLength(0);
+    f.enter('email', 'qa@private.example');
+    await f.settle();
+    expect(options()).toHaveLength(0);
+    expect(f.page.email).toBe('qa@private.example');
+    expect(f.notice.showToast).not.toHaveBeenCalled();
+    f.http.verify();
+  });
+
+  it('supports keyboard navigation and dismisses stale suggestions on blur, page leave and method change', async () => {
+    const f = await render('China');
+    f.element.querySelector<HTMLButtonElement>('button.email-login-link')!.click();
+    await f.settle();
+    const input = f.element.querySelector<HTMLInputElement>('input[name=email]')!;
+    const key = async (key: string) => {
+      const event = new KeyboardEvent('keydown', { key, cancelable: true, bubbles: true });
+      input.dispatchEvent(event);
+      await f.settle();
+      expect(event.defaultPrevented).toBe(true);
+    };
+    f.enter('email', 'Demo');
+    await f.settle();
+    expect(input.getAttribute('aria-expanded')).toBe('true');
+    await key('ArrowUp');
+    expect(f.element.querySelector('[role=option][aria-selected=true]')?.textContent).toContain('Demo@aily.pro');
+    await key('ArrowDown');
+    await key('Enter');
+    expect(f.page.email).toBe('Demo@qq.com');
+    expect(input.getAttribute('aria-expanded')).toBe('false');
+    f.enter('email', 'Demo@');
+    await f.settle();
+    await key('Escape');
+    expect(f.page.email).toBe('Demo@');
+    expect(input.hasAttribute('aria-activedescendant')).toBe(false);
+    f.enter('email', 'Demo@1');
+    await f.settle();
+    input.dispatchEvent(new Event('blur'));
+    await f.settle();
+    expect(f.element.querySelector('#email-suggestions')).toBeNull();
+    f.enter('email', 'Demo@12');
+    await f.settle();
+    f.element.querySelector<HTMLButtonElement>('.social-buttons button[value=phone]')!.click();
+    await f.settle();
+    expect(f.element.querySelector('#email-suggestions')).toBeNull();
+    f.element.querySelector<HTMLButtonElement>('button.email-login-link')!.click();
+    await f.settle();
+    f.enter('email', 'Demo@126');
+    await f.settle();
+    f.page.ionViewWillLeave();
+    await f.settle();
+    expect(f.element.querySelector('#email-suggestions')).toBeNull();
+    f.http.verify();
   });
 
   it.each(['China', 'Global'] as const)('registers via the existing code flow with explicit consent in %s', async region => {

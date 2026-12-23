@@ -20,7 +20,7 @@ $text-muted: var(--blinker-text-tertiary);
     linear-gradient(180deg, #fbfcfe 0%, #f7f9fc 100%);
   --login-surface: #ffffff;
   --login-border: rgba(137, 154, 178, 0.28);
-  // Match main-tab-header's 56px toolbar and 4px top padding so its blur ends above the logo.
+  // Keep the settings and registration actions clear of the logo and system bar.
   --login-header-offset: calc(var(--ion-safe-area-top, 0px) + 60px);
 
   ion-content {
@@ -44,8 +44,21 @@ $text-muted: var(--blinker-text-tertiary);
   --login-border: rgba(132, 160, 188, 0.28);
 
   .logo-box .logo {
-    filter: brightness(0) invert(1) drop-shadow(0 0 20px rgba(var(--ion-color-primary-rgb), 0.28));
+    filter: brightness(0) invert(1);
   }
+}
+
+ion-header.main-tab-header {
+  background: transparent;
+  pointer-events: none;
+
+  &, ion-toolbar, ion-toolbar::part(background) {
+    --background: transparent;
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+  }
+
+  ion-button { pointer-events: auto; }
 }
 
 ion-header.main-tab-header ion-toolbar ion-buttons {
@@ -61,7 +74,6 @@ ion-header.main-tab-header ion-toolbar ion-buttons {
   }
 }
 
-// Background glow orbs
 .login-container {
   box-sizing: border-box;
   flex: 0 0 auto;
@@ -72,10 +84,6 @@ ion-header.main-tab-header ion-toolbar ion-buttons {
   position: relative;
   padding: var(--login-header-offset) 0 calc(20px + var(--ion-safe-area-bottom, 0px));
   background: transparent;
-}
-
-.glow-orb {
-  display: none;
 }
 
 // Inputs global
@@ -103,10 +111,11 @@ i {
   z-index: 1;
 
   .logo {
-    margin-top: 10px;
-    margin-bottom: 12px;
+    display: block;
     max-width: 160px;
-    filter: drop-shadow(0 0 20px rgba(var(--ion-color-primary-rgb), 0.24));
+    margin: 10px auto 16px;
+
+    &:last-child { margin-bottom: 36px; }
   }
 
   .welcome-title {
@@ -310,17 +319,50 @@ i {
   font-weight: 500;
 }
 
-.form-box .input-box.with-email-benefits { margin-bottom: 5px; }
+.form-box .email-input {
+  position: relative;
+  z-index: 2;
+}
 
-.email-field-benefits {
-  margin: 0 0 12px;
-  padding-inline: 4px;
-  width: 100%;
-  text-align: start;
-  color: $text-secondary;
-  font-size: 13px;
-  line-height: 1.5;
-  overflow-wrap: anywhere;
+.email-suggestions {
+  position: absolute;
+  top: calc(100% + 4px);
+  left: -1px;
+  right: -1px;
+  max-height: 228px;
+  max-height: min(228px, 40vh);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  background: $bg-card;
+  border: 1px solid $border-color;
+  border-radius: 12px;
+  box-shadow: 0 8px 22px rgba(15, 35, 60, 0.12);
+  padding: 2px 0;
+
+  button {
+    display: block;
+    width: 100%;
+    min-height: 46px;
+    padding: 11px 16px;
+    color: $text-primary;
+    font-size: 16px;
+    line-height: 1.4;
+    text-align: start;
+    white-space: normal;
+    word-break: break-word;
+    overflow-wrap: anywhere;
+    background: transparent;
+
+    + button { border-top: 1px solid $border-color; }
+    &[aria-selected='true'], &:active {
+      background: rgba(var(--ion-color-primary-rgb), 0.1);
+      color: $accent;
+    }
+
+    @media (hover: hover) {
+      &:hover { background: rgba(var(--ion-color-primary-rgb), 0.07); }
+    }
+  }
 }
 
 .registration-intro {
@@ -556,6 +598,7 @@ i {
 }
 
 @media (max-height: 740px) {
+  .logo-box .logo:last-child { margin-bottom: 26px; }
   .logo-box .welcome-title { margin-bottom: 20px; }
   .login-btn[type="submit"] { margin-top: 10px; }
   .login-consent { margin-top: 12px; }
@@ -581,7 +624,8 @@ i {
 
 @media (max-height: 620px) {
   .login-container { padding-bottom: calc(4px + var(--ion-safe-area-bottom, 0px)); }
-  .logo-box .logo { max-width: 132px; margin: 14px 0 4px; }
+  .logo-box .logo { max-width: 132px; margin: 6px auto 8px; }
+  .logo-box .logo:last-child { margin-bottom: 18px; }
   .logo-box .welcome-title { margin-bottom: 12px; }
   .form-box .input-box { margin-bottom: 12px; }
   .social-login { margin-top: 8px; }
