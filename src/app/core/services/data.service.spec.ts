@@ -250,6 +250,135 @@ describe('DataService', () => {
     },
   );
 
+  describe('bounded native session reads', () => {
+    beforeEach(() => {
+      vi.useFakeTimers();
+      vi.spyOn(Capacitor, 'isNativePlatform').mockReturnValue(true);
+    });
+    afterEach(() => { vi.useRealTimers(); });
+
+    it.each(['prefix', 'get'])('releases startup and each manual retry when %s never returns', async stage => {
+      const stalled = new Promise<never>(() => {});
+      const call = stage === 'prefix' ? SecureStorage.setKeyPrefix : SecureStorage.get;
+      vi.mocked(call).mockReturnValueOnce(stalled).mockReturnValueOnce(stalled);
+      vi.mocked(SecureStorage.get).mockResolvedValue(auth);
+      const loading = service.init();
+      await vi.advanceTimersByTimeAsync(9_999);
+      expect(service.authRestoreCompleted.value).toBe(false);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(service.authRestoreCompleted.value).toBe(true);
+      await loading;
+      expect(service.sessionEpoch).toBe(0);
+      expect(service.canRetryAuthRestore).toBe(true);
+      expect(service.takeSessionExpiryNotice()).toBe(false);
+      expect(vi.getTimerCount()).toBe(0);
+      await vi.advanceTimersByTimeAsync(30_000);
+      expect(call).toHaveBeenCalledOnce();
+      const retry = service.retryAuthRestore(() => true);
+      expect(await service.retryAuthRestore(() => true)).toBe(false);
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(await retry).toBe(false);
+      expect(service.canRetryAuthRestore).toBe(true);
+      expect(await service.retryAuthRestore(() => true)).toBe(true);
+      expect(service.auth?.uuid).toBe(auth.uuid);
+      expect(SecureStorage.setKeyPrefix).toHaveBeenCalledTimes(stage === 'prefix' ? 3 : 1);
+      expect(SecureStorage.get).toHaveBeenCalledTimes(stage === 'get' ? 3 : 1);
+      expect(SecureStorage.set).not.toHaveBeenCalled();
+      expect(SecureStorage.remove).not.toHaveBeenCalled();
+      expect(vi.getTimerCount()).toBe(0);
+    });
+
+    it.each(['valid', 'malformed', 'rejected'])('discards a late %s read without touching storage', async kind => {
+      let release!: () => void;
+      vi.mocked(SecureStorage.setKeyPrefix).mockImplementationOnce(() =>
+        new Promise(resolve => setTimeout(resolve, 7_000)));
+      vi.mocked(SecureStorage.get).mockImplementationOnce(() => new Promise((resolve, reject) => {
+        release = () => kind === 'rejected' ? reject(Error('late'))
+          : resolve(kind === 'valid' ? auth : { invalidated: true });
+      }));
+      const loading = service.init();
+      await vi.advanceTimersByTimeAsync(10_000); // Configuration and get share the same deadline.
+      expect(service.authRestoreCompleted.value).toBe(true);
+      await loading;
+      release();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(service.auth).toBeNull();
+      expect(service.sessionEpoch).toBe(0);
+      expect(service.canRetryAuthRestore).toBe(true);
+      expect(SecureStorage.set).not.toHaveBeenCalled();
+      expect(SecureStorage.remove).not.toHaveBeenCalled();
+      expect(vi.getTimerCount()).toBe(0);
+    });
+
+    it('does not issue a read from a late prefix after a successful explicit recovery', async () => {
+      let release!: () => void;
+      vi.mocked(SecureStorage.setKeyPrefix).mockReturnValueOnce(new Promise(resolve => { release = resolve; }));
+      vi.mocked(SecureStorage.get).mockResolvedValue(auth);
+      const loading = service.init();
+      await vi.advanceTimersByTimeAsync(10_000);
+      await loading;
+      expect(SecureStorage.get).not.toHaveBeenCalled();
+      expect(await service.retryAuthRestore(() => true)).toBe(true);
+      release();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(SecureStorage.get).toHaveBeenCalledOnce();
+      expect(service.auth?.uuid).toBe(auth.uuid);
+      expect(vi.getTimerCount()).toBe(0);
+    });
+
+    it('checks elapsed time before handling a record when the timer task was suspended', async () => {
+      const clock = vi.spyOn(performance, 'now').mockReturnValue(0);
+      vi.mocked(SecureStorage.get).mockImplementationOnce(async () => {
+        clock.mockReturnValue(10_001);
+        return { invalidated: true };
+      });
+      await service.init();
+      clock.mockRestore();
+      expect(service.authRestoreCompleted.value).toBe(true);
+      expect(service.canRetryAuthRestore).toBe(true);
+      expect(SecureStorage.remove).not.toHaveBeenCalled();
+      expect(vi.getTimerCount()).toBe(0);
+    });
+
+    it('preserves an already committed session when a later native read hangs', async () => {
+      await service.setAuthData(auth);
+      const original = service.auth;
+      const epoch = service.sessionEpoch;
+      vi.mocked(SecureStorage.get).mockReturnValueOnce(new Promise<never>(() => {}));
+      const reading = service.loadAuthData();
+      await vi.advanceTimersByTimeAsync(10_000);
+      await reading;
+      expect(service.auth).toBe(original);
+      expect(service.sessionEpoch).toBe(epoch);
+      expect(service.isAuthCommitted).toBe(true);
+      expect(service.canRetryAuthRestore).toBe(false);
+      expect(SecureStorage.set).toHaveBeenCalledOnce();
+      expect(SecureStorage.remove).not.toHaveBeenCalled();
+      expect(vi.getTimerCount()).toBe(0);
+    });
+
+    it.each(['login', 'region', 'revoked'])('does not offer an obsolete retry after %s', async action => {
+      localStorage.setItem('service-region', 'China');
+      let release!: () => void;
+      vi.mocked(SecureStorage.get).mockImplementationOnce(() => new Promise(resolve => { release = () => resolve(auth); }));
+      const loading = service.init();
+      await vi.advanceTimersByTimeAsync(1);
+      if (action === 'login') await service.setAuthData({ ...auth, uuid: 'replacement' });
+      if (action === 'region') localStorage.setItem('service-region', 'Global');
+      if (action === 'revoked') localStorage.setItem(AUTH_INVALIDATED_STORAGE_KEY, '1');
+      await vi.advanceTimersByTimeAsync(9_999);
+      await loading;
+      release();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(service.canRetryAuthRestore).toBe(false);
+      expect(await service.retryAuthRestore(() => true)).toBe(false);
+      expect(service.auth?.uuid).toBe(action === 'login' ? 'replacement' : undefined);
+      expect(SecureStorage.set).toHaveBeenCalledTimes(action === 'login' ? 1 : 0);
+      expect(SecureStorage.remove).not.toHaveBeenCalled();
+      expect(vi.getTimerCount()).toBe(0);
+    });
+  });
+
   it('shares pending native configuration and keeps the successful configuration cached', async () => {
     vi.spyOn(Capacitor, 'isNativePlatform').mockReturnValue(true);
     let configure!: () => void;

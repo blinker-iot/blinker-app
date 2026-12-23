@@ -21,6 +21,8 @@ import {
 } from '../model/response.model';
 
 const AUTH_STORAGE_KEY = 'session';
+// Match native notification storage I/O and finish before the slow-start hint.
+const AUTH_RESTORE_TIMEOUT_MS = 10_000;
 export const AUTH_INVALIDATED_STORAGE_KEY = 'blinker-auth-invalidated';
 export const DEV_WEB_AUTH_STORAGE_KEY = 'blinker-dev-web-session';
 export const WEB_AUTH_STORAGE_KEY = 'blinker-web-session-v1';
@@ -359,10 +361,28 @@ export class DataService {
       return scope.authority === active.authority && scope.region === active.region;
     };
     let reading = true;
+    const timeout = new Error('Session storage read timed out.');
+    const deadline = performance.now() + AUTH_RESTORE_TIMEOUT_MS;
+    let configuring: Promise<void> | undefined;
     try {
-      await this.configureSecureStorage();
-      if (!eligible()) return;
-      const saved = await SecureStorage.get(AUTH_STORAGE_KEY);
+      let saved: unknown;
+      let timer: ReturnType<typeof setTimeout>;
+      try {
+        // Only race the bridge calls. A late read must never reach restoration
+        // or malformed-record removal, even if the WebView delayed the timer.
+        const limit = new Promise<never>((_, reject) => {
+          timer = setTimeout(() => reject(timeout), AUTH_RESTORE_TIMEOUT_MS);
+        });
+        configuring = this.configureSecureStorage();
+        await Promise.race([configuring, limit]);
+        configuring = undefined;
+        if (performance.now() >= deadline) throw timeout;
+        if (!eligible()) return;
+        saved = await Promise.race([SecureStorage.get(AUTH_STORAGE_KEY), limit]);
+        if (performance.now() >= deadline) throw timeout;
+      } finally {
+        clearTimeout(timer);
+      }
       if (!eligible(this.isRecord(saved) ? saved['loginWriteId'] : undefined)) return;
       reading = false;
       this.failedRestore = undefined;
@@ -381,7 +401,14 @@ export class DataService {
           if (this._sessionEpoch !== epoch) await this.persistCurrentAuth();
         }
       }
-    } catch {
+    } catch (error) {
+      if (reading && (error === timeout || performance.now() >= deadline)) {
+        // Allow a later explicit attempt to configure a stalled bridge. Never
+        // detach a replacement promise or discard a successful configuration.
+        if (configuring && this.secureStorageReady === configuring) this.secureStorageReady = null;
+        if (eligible() && !this._auth) this.failedRestore = retry;
+        return;
+      }
       if (!eligible()) return;
 
       this._sessionEpoch += 1;
