@@ -159,6 +159,50 @@ describe('discover production template', () => {
     expect(read).toHaveBeenCalledTimes(1);
   });
 
+  it.each(['same', 'replacement'])('retries a failed %s cover for the same project without carrying over stale image errors', async kind => {
+    const item = preview(1);
+    const cover = kind === 'same' ? item.cover_url : item.cover_url.replace('ab45c3fe', 'bb45c3fe');
+    const read = vi.fn().mockResolvedValueOnce(response([item]))
+      .mockRejectedValueOnce(new TypeError('Connection lost'))
+      .mockResolvedValueOnce(response([{ ...item, cover_url: cover }]));
+    vi.stubGlobal('fetch', read);
+    const { fixture, element, choose } = await render();
+    choose('projects');
+    await settle();
+    await fixture.whenStable();
+    const card = element.querySelector<HTMLAnchorElement>('.project-card')!;
+    window.dispatchEvent(new Event('offline'));
+    await fixture.whenStable();
+    expect(card.querySelector('img')).toBeNull();
+    window.dispatchEvent(new Event('online'));
+    await settle();
+    await fixture.whenStable();
+
+    // The failed refresh keeps the old project on screen while the retry is offered.
+    const failed = card.querySelector<HTMLImageElement>('img')!;
+    failed.dispatchEvent(new Event('error'));
+    await fixture.whenStable();
+    expect(failed.hidden).toBe(true);
+    expect(card.querySelector('img')).toBe(failed);
+    expect(card.querySelector('.fa-microchip')).not.toBeNull();
+    element.querySelector<HTMLButtonElement>('.hub-retry')!.click();
+    await settle();
+    await fixture.whenStable();
+
+    expect(read).toHaveBeenCalledTimes(3);
+    expect(element.querySelector('.project-card')).toBe(card);
+    const fresh = card.querySelector<HTMLImageElement>('img')!;
+    expect(fresh).not.toBe(failed);
+    expect(fresh.src).toBe('https://hub.yiyu.pro' + cover);
+    expect(fresh.getAttribute('crossorigin')).toBe('anonymous');
+    expect(fresh.getAttribute('referrerpolicy')).toBe('no-referrer');
+    fresh.dispatchEvent(new Event('load'));
+    failed.dispatchEvent(new Event('error'));
+    await fixture.whenStable();
+    expect(card.querySelector('img')).toBe(fresh);
+    expect(fresh.hidden).toBe(false);
+  });
+
   it('discards unpublished rows, malformed ids, untrusted covers and fake counts', () => {
     const cards = publicProjectCards({ status: 200, data: { items: [
       null, { ...preview(2), visibility: 'private' }, { ...preview(3), moderation_status: 'pending' },

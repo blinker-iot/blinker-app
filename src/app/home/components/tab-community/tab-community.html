@@ -103,8 +103,12 @@
                   <div class="project-image" aria-hidden="true">
                     <i class="fa-light fa-microchip"></i>
                     @if (project.cover && projectState !== 'offline') {
-                      <img [src]="project.cover" alt="" referrerpolicy="no-referrer" crossorigin="anonymous"
-                        loading="lazy" decoding="async" (error)="coverFailed($event)" />
+                      <!-- Keep the card by id, but give each fresh feed result its own image.
+                           A failed or late image must not hide a successful retry at the same URL. -->
+                      @for (entry of [project]; track entry) {
+                        <img [src]="entry.cover" alt="" referrerpolicy="no-referrer" crossorigin="anonymous"
+                          loading="lazy" decoding="async" (error)="coverFailed($event)" />
+                      }
                     }
                   </div>
                   <div class="project-copy">
