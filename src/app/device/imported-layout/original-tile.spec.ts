@@ -58,6 +58,20 @@ describe('imported original Blinker tiles', () => {
     return { fixture, host: fixture.nativeElement as HTMLElement, command, widget, set };
   }
 
+  it('provides contrast on plain boards without recoloring the original 2.0 document', () => {
+    const t = render('tex', { clr: '#FFF', bg: 2 });
+    const tile = t.fixture.componentInstance;
+    expect(tile.captionColor).toBe('var(--plain-caption-ink, #FFFFFF)');
+    expect(tile.textColor).toBe('#FFFFFF');
+    expect(t.widget['clr']).toBe('#FFF');
+    t.set('widget', { ...t.widget, clr: 0xf6f6f7 });
+    expect(tile.captionColor).toBe('var(--plain-caption-ink, #f6f6f7)');
+    t.set('widget', { ...t.widget, clr: '#155499' });
+    expect(tile.captionColor).toBe('#155499');
+    t.set('widget', { ...t.widget, clr: undefined });
+    expect(tile.captionColor).toBeUndefined();
+  });
+
   it('uses the original text and number widgets and refreshes the display without a command', () => {
     const t = render('tex', { t0: '<img src=x>', size: 900 });
     expect(t.host.querySelector('widget-text .title')?.textContent).toBe('<img src=x>');

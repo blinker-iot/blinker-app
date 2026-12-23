@@ -1195,13 +1195,18 @@ try {
         });
       });
     };
+    const headingInk = board => page.$eval(board + ' [data-key="tex-272"] widget-text .title',
+      el => getComputedStyle(el).color);
     const sampleGeometry = await tileGeometry(pastedBoard);
+    const previewInk = await headingInk(pastedBoard);
+    assert.equal(previewInk, 'rgb(51, 51, 51)');
     assert.deepEqual(sampleGeometry.map(tile => tile[0]), ['btn-abc', 'tex-272', 'num-abc', 'btn-123']);
     assert.equal(sampleGeometry[0][1] > sampleGeometry[3][1], true);
     assert.equal(sampleGeometry[1][2] < sampleGeometry[3][2], true);
     await tap(paste + ' .confirm-paste');
     await waitText(oldBoard, '点我开关灯');
     assert.deepEqual(await tileGeometry(oldBoard), sampleGeometry);
+    assert.equal(await headingInk(oldBoard), previewInk);
     await tap(detail + ' .cancel-layout');
     await waitForOriginal();
     result.pasteSample = sampleGeometry;

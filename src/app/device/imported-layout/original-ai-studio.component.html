@@ -15,7 +15,7 @@
           <span>（预览）</span>
         </div>
       }
-      <app-original-board [cells]="cells" [endpoints]="endpoints" [offline]="offline" />
+      <app-original-board [style.--plain-caption-ink]="skin.background.img ? null : '#333'" [cells]="cells" [endpoints]="endpoints" [offline]="offline" />
     </div>
     <div class="heading">
       <strong>{{ generated ? 'AI 布局' : '基础布局' }} · {{ entries.length }} 个组件</strong>

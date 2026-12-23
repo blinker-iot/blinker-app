@@ -6,7 +6,7 @@
     [class.long-reading]="type === 'num' && readingLength > 9" [style.--reading-length]="readingLength">
     @switch (type) {
       @case ('tex') {
-        <div class="textbox" [attr.data-style]="display.lstyle" [style.color]="textColor"
+        <div class="textbox" [attr.data-style]="display.lstyle" [style.color]="captionColor"
           [style.--caption-size]="display.size + 'px'" [style.--caption-units]="captionUnits"
           [style.--caption-cols]="captionCols">
           @if (showTextIcon) {

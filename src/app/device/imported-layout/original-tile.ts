@@ -37,6 +37,16 @@ function icon(value: unknown): string {
     ? name : 'fal fa-circle';
 }
 
+// A 2.0 heading may be white for the original photo. Pasting only the
+// components onto a plain board must not turn that label white on white.
+function captionInk(hex?: string): string | undefined {
+  if (!hex) return undefined;
+  const value = Number.parseInt(hex.slice(1), 16);
+  const r = value >> 16, g = (value >> 8) & 255, b = value & 255;
+  const luma = 0.299 * r + 0.587 * g + 0.114 * b;
+  return luma > 205 ? `var(--plain-caption-ink, ${hex})` : hex;
+}
+
 function imageSource(w: OriginalWidget, value: unknown): string {
   const index = numeric(value ?? w['img'] ?? 0);
   if (index === undefined || !Number.isInteger(index) || index < 0 || index >= 20 || !Array.isArray(w['list'])) return '';
@@ -107,6 +117,7 @@ export class OriginalTileComponent implements DoCheck {
   placeholderIcon = '';
   subtitle = '';
   textColor?: string;
+  captionColor?: string;
   captionUnits = 1;
   captionCols = 1;
   showTextIcon = false;
@@ -170,6 +181,7 @@ export class OriginalTileComponent implements DoCheck {
     this.image = image;
     this.showTextIcon = !!text(glyph);
     this.textColor = rgb(widgetValue(w, 'clr'));
+    this.captionColor = this.type === 'tex' ? captionInk(this.textColor) : undefined;
     this.monitor = this.type === 'deb' ? reading(this.value ?? w['val'] ?? w['value']) : '';
     this.series = this.type === 'cha' ? chartSeries(w) : [];
     const mask = text(this.value ?? w?.['val']);

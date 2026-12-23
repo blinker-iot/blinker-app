@@ -38,7 +38,7 @@ export function pastedCells(paste: OriginalLayoutPaste): Cell[] {
             @if (localImage; as image) {
               <img class="layout-backdrop" [class.full]="skin?.background?.isFull" alt="" [src]="image" />
             }
-            <app-original-board inert [cells]="previewCells" [offline]="offline" />
+            <app-original-board inert [style.--plain-caption-ink]="localImage ? null : '#333'" [cells]="previewCells" [offline]="offline" />
           </div>
         } @else {
           <p class="paste-warning" role="status">这份布局没有组件。确认后将清空组件草稿，原布局尚未更改。</p>
