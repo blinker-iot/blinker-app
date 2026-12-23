@@ -47,6 +47,39 @@ fieldset:focus-within {
   border: 0;
   cursor: pointer;
 }
+// 2.6 Dashboard: the filled portion clips a white copy of the same caption
+// and value. Keep the two layers aligned even in a narrow editor preview.
+.dashboard-slider {
+  position: absolute;
+  top: 8px; right: 8px; bottom: 8px; left: 8px;
+  border-radius: 20px;
+  overflow: hidden;
+  background: #fff;
+  box-shadow: 0 0 10px rgba(0, 0, 0, .1);
+  .bar {
+    position: absolute;
+    width: 100%; height: 100%;
+    display: flex;
+    align-items: center;
+    font-size: 14px;
+  }
+  span { position: absolute; white-space: nowrap; text-overflow: ellipsis; overflow: hidden; }
+  .text { left: min(30px, 15%); max-width: 46%; }
+  .value { left: min(120px, 64%); max-width: 35%; }
+  .activebar {
+    background: currentColor;
+    clip-path: inset(0 calc(100% - var(--progress)) 0 0);
+    span { color: #fff; }
+  }
+  &.vertical {
+    .bar { justify-content: center; }
+    span { left: auto; max-width: 94%; }
+    .text { bottom: min(30px, 15%); }
+    .value { bottom: min(120px, 64%); }
+    .activebar { clip-path: inset(calc(100% - var(--progress)) 0 0 0); }
+  }
+}
+
 // Keep the hit areas coincident with the master layouter's shrinking side buttons.
 .slider-controls {
   input { width: 100%; flex: 0 1 100%; min-width: 0; margin: 0; padding: 0; cursor: pointer; }

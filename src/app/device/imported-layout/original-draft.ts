@@ -59,6 +59,10 @@ function editableProps(type: string, widget: object): Record<string, string | nu
     const rt = Object.getOwnPropertyDescriptor(widget, 'rt')?.value;
     if (typeof rt === 'boolean') props['rt'] = rt;
   }
+  if (type === 'sli') {
+    const direction = Object.getOwnPropertyDescriptor(widget, 'dir')?.value;
+    if (direction === 'x' || direction === 'y') props['dir'] = direction;
+  }
   if (type === 'vid') {
     const stream = Object.getOwnPropertyDescriptor(widget, 'str')?.value;
     if (stream === 'hls' || stream === 'mjpg') props['str'] = stream;

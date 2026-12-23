@@ -8,6 +8,7 @@ import { WidgetButtonComponent } from '../layouter2/widgets/widget-button/widget
 import type { OriginalWidget } from './imported-document';
 import { pastedDraftEntry } from './original-draft';
 import { parseOriginalLayoutPaste } from './original-layout-paste';
+import { acceptsOriginalCommand, canUseOriginalControl, originalField } from './original-binding';
 import { OriginalTileComponent } from './original-tile';
 
 @Component({
@@ -57,6 +58,42 @@ describe('imported original Blinker tiles', () => {
     set('interactive', interactive);
     return { fixture, host: fixture.nativeElement as HTMLElement, command, widget, set };
   }
+
+  it('shows a read-only Dashboard slider with live data but never treats a pasted reading as current', () => {
+    const t = render('sli', { dir: 'x', t0: '测试', clr: '#389BEE', min: 0, max: 100, val: 77 }, undefined, true);
+    const field = { id: 1, key: 'lamp', role: 'property', valueType: 'integer', readable: true, writable: true,
+      notifies: true, manifestKind: DeviceV2EndpointKind.Property, manifestType: DeviceV2ValueType.SignedInteger } as const;
+    expect(originalField(t.widget, [field])).toBe(field);
+    expect(originalField(t.widget, [{ ...field, readable: false }])).toBeUndefined();
+    expect(originalField(t.widget, [field, field])).toBeUndefined();
+    expect(originalField(t.widget, [{ ...field, valueType: 'text' }])).toBeUndefined();
+    expect(canUseOriginalControl(t.widget, field)).toBe(false);
+    expect(acceptsOriginalCommand(t.widget, field, 50)).toBe(false);
+    t.set('endpoint', field);
+    const bar = () => t.host.querySelector<HTMLElement>('.dashboard-slider')!;
+    const progress = () => bar().style.getPropertyValue('--progress');
+    expect(bar().querySelector('.text')?.textContent).toBe('测试');
+    expect(bar().querySelector('.value')?.textContent).toBe('—');
+    expect(progress()).toBe('0%');
+    t.set('value', 25);
+    expect(progress()).toBe('25%');
+    expect(bar().querySelector('.activebar .value')?.textContent).toBe('25');
+    t.set('widget', { ...t.widget, dir: 'y', min: -25, max: 75 });
+    expect(bar().classList.contains('vertical')).toBe(true);
+    expect(progress()).toBe('50%');
+    t.set('value', 0);
+    expect(bar().querySelector('.value')?.textContent).toBe('0');
+    t.set('value', 135);
+    expect(progress()).toBe('100%');
+    expect(bar().querySelector('.value')?.textContent).toBe('135');
+    t.set('value', undefined);
+    expect(bar().querySelector('.value')?.textContent).toBe('—');
+    expect(progress()).toBe('0%');
+    expect(t.host.querySelector('input, button, widget-range')).toBeNull();
+    expect(t.fixture.componentInstance.enabled).toBe(false);
+    bar().click();
+    expect(t.command).not.toHaveBeenCalled();
+  });
 
   it('provides contrast on plain boards without recoloring the original 2.0 document', () => {
     const t = render('tex', { clr: '#FFF', bg: 2 });

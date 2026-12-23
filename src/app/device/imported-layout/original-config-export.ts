@@ -76,6 +76,9 @@ function displayWidget(source: OriginalWidget): OriginalWidget {
       widget[name] = '';
     }
   }
+  // Dashboard 2.6 reads tex directly. Derive it from the edited, scrubbed
+  // caption rather than restoring a stale alias from the imported document.
+  if (type === 'sli' && widget['t0'] != null) widget['tex'] = widget['t0'];
   return widget;
 }
 

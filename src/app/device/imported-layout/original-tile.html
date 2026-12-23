@@ -38,6 +38,17 @@
         <button class="face" type="button" [disabled]="!enabled" [attr.aria-label]="label"
           [attr.aria-pressed]="toggle ? on : null" (click)="target === binding && press()"></button>
       }
+      @case ('sli') {
+        <div class="dashboard-slider" [class.vertical]="widget['dir'] === 'y'"
+          [style.color]="display.clr" [style.--progress]="gaugePercent + '%'">
+          @for (filled of [false, true]; track filled) {
+            <div class="bar" [class.activebar]="filled" [attr.aria-hidden]="filled ? 'true' : null">
+              <span class="text">{{ label }}</span>
+              <span class="value">{{ display.val }}</span>
+            </div>
+          }
+        </div>
+      }
       @case ('ran') {
         <widget-range class="visual" inert aria-hidden="true" [widget]="display" [device]="displayDevice" [isDemo]="true"
           [style.--range-percent]="rangePercent + '%'" [style.--range-fraction]="rangePercent / 100" [style.--range-color]="display.clr" />

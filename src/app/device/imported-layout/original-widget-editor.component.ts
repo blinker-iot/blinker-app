@@ -134,7 +134,8 @@ export class OriginalWidgetEditorComponent implements OnChanges, AfterViewInit, 
     // be restored explicitly. Empty or invalid intermediate inputs never render.
     const preset = variants[w.lstyle];
     this.custom = undefined;
-    if (variants.length && (preset?.cols !== w.cols || preset?.rows !== w.rows) &&
+    // Dashboard sliders have a direction and an exact size, not layouter2 presets.
+    if ((variants.length || w.type === 'sli') && (preset?.cols !== w.cols || preset?.rows !== w.rows) &&
         Number.isInteger(w.cols) && w.cols >= 1 && w.cols <= 8 &&
         Number.isInteger(w.rows) && w.rows >= 1 && w.rows <= 200) {
       this.custom = { ...w };

@@ -36,6 +36,31 @@ describe('copy an existing 2.0 canvas', () => {
     expect(exportOriginalConfig(entriesOf(parsed), originalSkin(parsed))).toBe(encoded);
   });
 
+  it('round-trips the original Dashboard 2.6 horizontal and vertical slider JSON as ZIPSON', () => {
+    // src/app/view/dashboard/dashboard.ts dashboardData, including its repeated key.
+    const source = [
+      { type: 'sli', dir: 'x', tex: '测试', ico: 'fad fa-american-sign-language-interpreting', clr: '#389BEE',
+        min: 0, max: 100, uni: '次', bg: 0, cols: 4, rows: 2, key: 'num-abc', x: 0, y: 4, speech: [], lstyle: 1 },
+      { type: 'sli', dir: 'y', tex: '测试', ico: 'fad fa-american-sign-language-interpreting', clr: '#ff4f4f',
+        min: 0, max: 100, uni: '次', bg: 0, cols: 2, rows: 4, key: 'num-abc', x: 4, y: 2, speech: [], lstyle: 1 },
+    ];
+    const parsed = parseOriginalLayoutPaste(JSON.stringify(source)).document;
+    const entries = parsed.dashboard.map(pastedDraftEntry);
+    expect(entries.map(entry => entry.widget['dir'])).toEqual(['x', 'y']);
+    const encoded = exportOriginalConfig(entries, skin);
+    expect(encoded.startsWith('{´')).toBe(true);
+    const copy = parseOriginalLayoutPaste(encoded);
+    expect(JSON.parse(copy.json).dashboard).toEqual(source.map(({ speech, ...w }) => ({ ...w, t0: w.tex })));
+    expect(copy.document.dashboard.map(pastedDraftEntry)).toEqual(entries);
+    const raw = entriesOf(parsed);
+    Object.assign(raw[0].widget, { t0: '风扇', dir: 'y', value: 56, cmd: 'PRIVATE' });
+    const edited = parseOriginalLayoutPaste(exportOriginalConfig(raw, skin));
+    expect(JSON.parse(edited.json).dashboard[0]).toMatchObject({ t0: '风扇', tex: '风扇', dir: 'y' });
+    expect(edited.json).not.toMatch(/PRIVATE|"value"/);
+    expect(pastedDraftEntry(cell('sli', { dir: 'PRIVATE' })).widget).not.toHaveProperty('dir');
+    expect(pastedDraftEntry(cell('ran', { dir: 'y' })).widget).not.toHaveProperty('dir');
+  });
+
   it('projects sparse curves, tabs, text aliases and explicit empty edits onto portable fields', () => {
     const encoded = copy(
       cell('cha', { series: [null, { key: 'temp', label: '温度', color: '#aabbcc', data: 'PRIVATE' },

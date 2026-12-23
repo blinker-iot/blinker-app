@@ -77,6 +77,31 @@ describe('layouter2 component settings', () => {
     },
   );
 
+  it('edits the Dashboard slider direction in place without rotating the layout or enabling commands', async () => {
+    const doc = readOriginalDocument({ format: 'dashboard', data: [
+      { type: 'sli', key: 'num-abc', dir: 'y', tex: '测试', x: 4, y: 2, cols: 2, rows: 4, lstyle: 1, min: 0, max: 100 },
+    ] })!;
+    const t = render('sli', { ...doc.dashboard[0], t0: undefined });
+    expect(t.tiles()).toHaveLength(1);
+    expect(t.root.querySelector('.dashboard-slider.vertical')).not.toBeNull();
+    expect(t.root.querySelector('.dashboard-slider .text')?.textContent).toBe('测试');
+    await t.fixture.whenStable();
+    expect(t.root.querySelector<HTMLInputElement>('[name=title]')?.value).toBe('测试');
+    expect(t.root.querySelector('[data-field=dir] [aria-pressed=true]')?.textContent).toContain('纵向');
+    t.click('[data-field=dir] button:first-child');
+    expect(t.root.querySelector('.dashboard-slider.vertical')).toBeNull();
+    expect(t.tiles()[0].enabled).toBe(false);
+    t.input('[name=title]', '风扇');
+    expect(t.root.querySelector('.dashboard-slider .text')?.textContent).toBe('风扇');
+    const key = 'test-dashboard-sli-direction';
+    try {
+      const raw = storeOriginalDraft(key, doc, [{ index: 0, widget: t.widget }])!;
+      const restored = restoreOriginalDraft(raw, doc)![0].widget;
+      expect(restored).toMatchObject({ type: 'sli', dir: 'x', t0: '风扇', x: 4, y: 2, cols: 2, rows: 4, lstyle: 1 });
+      expect(doc.dashboard[0]['dir']).toBe('y');
+    } finally { localStorage.removeItem(key); }
+  });
+
   it('previews typed dimensions, reopens them and restores the preset only on explicit selection', () => {
     const doc = readOriginalDocument({ format: 'layouter', data: { dashboard: [{
       type: 'tex', key: 'caption', t0: '土壤湿度', x: 0, y: 0, cols: 2, rows: 1, lstyle: 0,

@@ -227,10 +227,13 @@ export class OriginalTileComponent implements DoCheck {
       }
       this.brightness = Math.min(255, Math.max(0, numeric(channels[3] ?? w['brightness']) ?? 0));
     }
-    const v = numeric(this.value ?? w?.['val'] ?? w?.['value']);
+    // The 2.6 Dashboard slider is display-only. A saved value is not a fresh
+    // reading, even if the same numeric field is writable on a newer device.
+    const slider = this.type === 'sli';
+    const v = numeric(slider ? this.value : this.value ?? w?.['val'] ?? w?.['value']);
     // The codec returns 64-bit counters outside the safe JS integer range
     // as bigint. Keep their exact digits in readouts, never in controls.
-    const readout = this.type === 'num' && typeof this.value === 'bigint' ? String(this.value) : v;
+    const readout = (this.type === 'num' || slider) && typeof this.value === 'bigint' ? String(this.value) : v;
     const style = numeric(w?.lstyle) ?? 0;
     const maxStyle = this.type === 'tex' ? 6 : this.type === 'btn' ? 4 : 5;
     const missingReading = this.type === 'tex' && style === 6 && field?.readable &&

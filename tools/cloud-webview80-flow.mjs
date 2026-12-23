@@ -1269,6 +1269,44 @@ try {
       const roundTrip = await openConfig();
       assert.ok(roundTrip.includes('btn-abc') && roundTrip.includes('tex-272') && roundTrip.includes('num-abc')
         && roundTrip.includes('btn-123'));
+      result.step = 'import horizontal and vertical Dashboard sliders with a private picture offer';
+      const privateImage = 'https://garden.example.invalid/bed.jpg?private=demo';
+      await replace(JSON.stringify({
+        config: { background: { img: privateImage, isFull: true } },
+        dashboard: [
+          { type: 'sli', dir: 'x', tex: '测试', clr: '#389BEE', min: 0, max: 100, cols: 4, rows: 2, key: 'num-abc', x: 0, y: 4 },
+          { type: 'sli', dir: 'y', tex: '测试', clr: '#ff4f4f', min: 0, max: 100, cols: 2, rows: 4, key: 'num-abc', x: 4, y: 2 },
+        ],
+      }));
+      await waitText(detail + ' .ieconfig [role=status]', '使用原背景');
+      await close();
+      await waitVisible(oldBoard + ' .dashboard-slider.vertical');
+      await page.waitForFunction(s => {
+        const a = document.querySelectorAll(s + ' .dashboard-slider');
+        return a.length === 2 && a[0].offsetWidth > a[0].offsetHeight && a[1].offsetHeight > a[1].offsetWidth;
+      }, {}, oldBoard);
+      const sliders = await page.$$eval(oldBoard + ' .dashboard-slider', list => Array.from(list, el => ({
+        vertical: el.classList.contains('vertical'), readOnly: el.closest('fieldset')?.disabled,
+        label: el.querySelector('.text')?.textContent.trim(),
+        fits: Array.from(el.querySelectorAll('.bar:first-child span')).every(span => {
+          const r = span.getBoundingClientRect(), p = el.getBoundingClientRect();
+          return r.width && r.height && r.left >= p.left - 1 && r.right <= p.right + 1 && r.top >= p.top - 1 && r.bottom <= p.bottom + 1;
+        }),
+      })));
+      assert.deepEqual(sliders, [false, true].map(vertical => ({ vertical, readOnly: true, label: '测试', fits: true })));
+      await tap(detail + ' .quick-edit');
+      await tap(detail + ' .edit-background');
+      const offer = detail + ' app-original-background-picker';
+      await waitText(offer + ' .original-picture', 'garden.example.invalid');
+      await tap(offer + ' .use-original');
+      await waitVisible(offer + ' .preview-original');
+      assert.equal(await page.$eval(detail, el => !!el.querySelector('img[src*="garden.example.invalid"]')), false);
+      await tap(offer + ' .skip-original');
+      await tap(offer + ' .actions button:first-child');
+      await tap(detail + ' .cancel-layout');
+      const exported = await openConfig();
+      assert.ok(exported.includes('sli') && !exported.includes('garden.example.invalid'));
+      result.originalSlidersAndOffer = sliders;
       await replace(initial);
       await waitText(detail + ' .ieconfig [role=status]', '配置已更新');
       await close();
@@ -1383,6 +1421,27 @@ try {
     const custom = await loaded(image, true);
     await tap(detail + ' .save-layout');
     await waitVisible(detail + ' .get-key');
+    if (!migrateBlank && !reopenOffline) {
+      result.step = 'round-trip an exported layout without stripping the custom picture';
+      await tap(detail + ' button.more');
+      await tap(detail + ' .open-config');
+      const zone = detail + ' .configzone';
+      await waitVisible(zone);
+      const exported = await page.$eval(zone, el => el.value);
+      assert.ok(exported.includes('当前温度') && !exported.includes('account.webp'));
+      await page.$eval(zone, el => {
+        el.value = el.value.replace('当前温度', '当前温度读数');
+        el.dispatchEvent(new Event('input', { bubbles: true }));
+      });
+      await tap(detail + ' .ieconfig .btn40');
+      await waitText(detail + ' .ieconfig [role=status]', '配置已更新');
+      await tap(detail + ' .menu-dismiss');
+      await waitVisible(detail + ' .open-config');
+      await tap(detail + ' .menu-dismiss');
+      await waitText(oldBoard, '当前温度读数');
+      await loaded(image, true);
+      result.preservedCustomPicture = true;
+    }
     await waitText(oldBoard, '当前温度');
     await tap(detail + ' ion-back-button');
     result.step = 'return home after picking a theme';
