@@ -1,6 +1,6 @@
-import { consoleLinkUnavailable, enteredShare, openPastedInvitation, pastedShare } from '../../../core/services/share-paste';
+import { consoleLinkUnavailable, enteredShare, openPastedInvitation, pastedShare, type PastedShare } from '../../../core/services/share-paste';
 import { ServiceRegion } from '../../../configs/service-region.config';
-import { ChangeDetectorRef, Component, NgZone, OnDestroy, OnInit } from '@angular/core';
+import { ChangeDetectorRef, Component, HostListener, NgZone, OnDestroy, OnInit } from '@angular/core';
 import { Router, RouterModule } from '@angular/router';
 
 import {
@@ -74,7 +74,8 @@ export class ShareManagerPage implements OnInit, OnDestroy {
   private receivedTicks = 0;
   private retiringReceivedCards = false;
   private receiveOnEntry = false;
-  private pasteOpening = false;
+  private entered = false;
+  private pasteOpening?: object;
   private fromHome = false;
   private lastNavigationId?: number;
   private inboxItems: DeviceV2PendingInvitation[] = [];
@@ -249,6 +250,7 @@ export class ShareManagerPage implements OnInit, OnDestroy {
 
   ionViewDidEnter(): void {
     if (!this.visible) return;
+    this.entered = true;
     this.watchMembers();
     if (!this.receiveOnEntry) return;
     this.receiveOnEntry = false;
@@ -527,6 +529,7 @@ export class ShareManagerPage implements OnInit, OnDestroy {
   }
 
   ionViewWillLeave(): void {
+    this.entered = false;
     this.visible = false;
     this.resetReceivedRefresh();
     this.stopMemberWatch();
@@ -540,6 +543,7 @@ export class ShareManagerPage implements OnInit, OnDestroy {
   }
 
   private closeDialogs(): void {
+    this.pasteOpening = undefined;
     if (this.leaveAlert) void this.leaveAlert.dismiss().catch(() => undefined);
     this.leaveAlert = undefined;
     if (this.pasteAlert) void this.pasteAlert.dismiss().catch(() => undefined);
@@ -573,7 +577,7 @@ export class ShareManagerPage implements OnInit, OnDestroy {
   async openPendingInvitation(invitationId: string): Promise<void> {
     const foreground = () => this.visibility?.active.value !== false;
     if (!environment.deployment.directedSharing || !this.visible || !this.authenticated
-      || !foreground()
+      || this.pasteOpening || this.pasteAlert || !foreground()
       || this.inboxEpoch !== this.dataService.sessionEpoch
       || !this.pendingInvitations.some(item => item.invitationId === invitationId)) return;
     const current = this.scope();
@@ -662,13 +666,60 @@ export class ShareManagerPage implements OnInit, OnDestroy {
     return role === 'operator' ? this.text('CONTROL') : this.text('READ_ONLY');
   }
 
+  private pastePageActive(): boolean {
+    return this.entered && this.visible && !document.hidden && !!this.visibility?.active.value
+      && this.router?.url?.split(/[?#]/, 1)[0] === '/share-manager' && !this.router.currentNavigation?.()
+      && this.authenticated && !!this.dataService.auth?.uuid && this.dataService.isAuthCommitted;
+  }
+
+  // A real paste carries its own data. Do not read the system clipboard on
+  // entry/resume, or consume text intended for an editor or another Ionic view.
+  @HostListener('document:paste', ['$event'])
+  async onSharePaste(event: ClipboardEvent): Promise<void> {
+    if (!event.isTrusted || event.defaultPrevented || !this.pastePageActive() || this.pasteOpening
+      || this.pasteAlert || this.leaveAlert || this.busyDeviceId || this.invitation.hasPending) return;
+    const path = event.composedPath?.() ?? [];
+    if ([event.target, document.activeElement, ...path].some(node => node instanceof HTMLElement &&
+      (node.isContentEditable || node.closest('input,textarea,select,ion-input,ion-textarea,ion-searchbar,[role="textbox"],[contenteditable]:not([contenteditable="false"])')))) return;
+    if (document.querySelector('ion-modal:not(.overlay-hidden),ion-alert:not(.overlay-hidden),ion-action-sheet:not(.overlay-hidden),ion-popover:not(.overlay-hidden),ion-loading:not(.overlay-hidden),dialog[open]')) return;
+
+    let link: PastedShare | null;
+    try {
+      const data = event.clipboardData;
+      link = pastedShare(data?.getData('text/plain') || data?.getData('Text'), environment.consoleWebBaseUrl);
+    } catch { return; } // Some WebViews deny access even on a paste event.
+    if (!link) return;
+    event.preventDefault();
+    const current = this.scope(), pause = this.inboxPause;
+    const attempt = this.pasteOpening = {};
+    try {
+      await this.previewShare(link, () => current() && pause === this.inboxPause && this.pastePageActive());
+    } finally {
+      if (this.pasteOpening === attempt) this.pasteOpening = undefined;
+    }
+  }
+
+  private async previewShare(link: PastedShare, active: () => boolean): Promise<boolean> {
+    if (link.kind === 'console' && !environment.deployment.consoleLinks) {
+      void this.notices.showToast(consoleLinkUnavailable);
+      return false;
+    }
+    try {
+      if (link.kind === 'console'
+        ? await this.nav.navigateForward(['/s', link.token])
+        : await openPastedInvitation(this.invitation, this.nav, link.code, 'manual')) return true;
+    } catch { /* A cancelled transition can be retried by the user. */ }
+    if (active()) void this.notices.showToast(this.text('CHANGED'));
+    return false;
+  }
+
   async showAcceptInvitation(): Promise<void> {
-    if (!this.visible || this.pasteAlert || this.pasteOpening) return;
-    this.pasteOpening = true;
+    if (!this.visible || this.pasteAlert || this.pasteOpening || this.busyDeviceId) return;
+    const attempt = this.pasteOpening = {};
     try {
       await this.presentInvitationDialog();
     } finally {
-      this.pasteOpening = false;
+      if (this.pasteOpening === attempt) this.pasteOpening = undefined;
     }
   }
 
@@ -684,25 +735,13 @@ export class ShareManagerPage implements OnInit, OnDestroy {
         if (source === 'button') void this.notices.showToast(this.text('INVALID'));
         return false;
       }
-      if (link.kind === 'console' && !environment.deployment.consoleLinks) {
-        void this.notices.showToast(consoleLinkUnavailable);
-        return false;
-      }
-
       opening = true;
       try {
-        const opened = link.kind === 'console'
-          ? await this.nav.navigateForward(['/s', link.token])
-          : await openPastedInvitation(this.invitation, this.nav, link.code, 'manual');
-        if (opened) {
-          // Ionic dismisses on a successful button click, but not on input.
-          if (source === 'paste' && this.pasteAlert === alert && !closing) await alert.dismiss().catch(() => undefined);
-          return true;
-        }
-      } catch { /* Keep the dialog open for retry. */ }
-      finally { opening = false; }
-      if (active()) void this.notices.showToast(this.text('CHANGED'));
-      return false;
+        if (!await this.previewShare(link, active)) return false;
+        // Ionic dismisses on a successful button click, but not on input.
+        if (source === 'paste' && this.pasteAlert === alert && !closing) await alert.dismiss().catch(() => undefined);
+        return true;
+      } finally { opening = false; }
     };
 
     // Some older WebViews omit inputType. Only pair the paste with the
@@ -741,7 +780,8 @@ export class ShareManagerPage implements OnInit, OnDestroy {
   }
 
   async leaveShare(logicalDeviceId: string, shareId: string): Promise<void> {
-    if (this.busyDeviceId || !this.visible || !this.authenticated || !this.dataService.auth.uuid) return;
+    if (this.busyDeviceId || this.pasteOpening || this.pasteAlert || !this.visible
+      || !this.authenticated || !this.dataService.auth.uuid) return;
 
     const current = this.scope();
     const epoch = this.dataService.sessionEpoch, account = this.dataService.auth.uuid, authority = API.BASE_URL;

@@ -47,6 +47,105 @@ describe('ShareManagerPage input and inventory', () => {
     const promise = new Promise<T>(done => { resolve = done; });
     return { promise, resolve };
   }
+  describe('foreground share manager paste', () => {
+    const code = 'A'.repeat(43), invite = 'diandeng://share/' + code;
+    function manager() {
+      const router = { url: '/share-manager?from=home', currentNavigation: vi.fn() };
+      const f = fixture(undefined, router);
+      Object.defineProperty(f.data, 'isAuthCommitted', { value: true, writable: true });
+      f.page.ngOnInit();
+      f.page.ionViewDidEnter();
+      return { ...f, router };
+    }
+    function paste(value = invite, props: Partial<ClipboardEvent> = {}) {
+      return {
+        isTrusted: true, preventDefault: vi.fn(), clipboardData: { getData: vi.fn(() => value) },
+        composedPath: () => [document.body, document], ...props,
+      } as unknown as ClipboardEvent;
+    }
+    it.each(['diandeng://share/', 'diandeng://console/', 'https://example.test/view/s/'])(
+      'opens only the preview for a complete %s link', async prefix => {
+        const f = manager();
+        environment.consoleWebBaseUrl = 'https://example.test/view';
+        const event = paste('  ' + prefix + code + '\n');
+        try {
+          await f.page.onSharePaste(event);
+          expect(event.preventDefault).toHaveBeenCalledOnce();
+          if (prefix === 'diandeng://share/') {
+            expect(f.invitation.preparePastedInvitation).toHaveBeenCalledExactlyOnceWith(code, 'manual');
+            expect(f.nav.navigateForward).toHaveBeenCalledExactlyOnceWith('/share-invitation');
+          } else {
+            expect(f.invitation.preparePastedInvitation).not.toHaveBeenCalled();
+            expect(f.nav.navigateForward).toHaveBeenCalledExactlyOnceWith(['/s', code]);
+          }
+          expect(f.sharing.acceptInvitation).not.toHaveBeenCalled();
+        } finally { f.page.ngOnDestroy(); }
+      });
+    it('ignores prose, bare codes and denied clipboard access, and respects disabled consoles', async () => {
+      const f = manager();
+      try {
+        for (const value of [code, '请查收 ' + invite, invite + '。', invite + ' ' + invite]) {
+          const event = paste(value);
+          await f.page.onSharePaste(event);
+          expect(event.preventDefault).not.toHaveBeenCalled();
+        }
+        const denied = paste();
+        vi.mocked(denied.clipboardData!.getData).mockImplementation(() => { throw new Error('denied'); });
+        await f.page.onSharePaste(denied);
+        expect(denied.preventDefault).not.toHaveBeenCalled();
+        environment.deployment = cloudBetaCapabilities;
+        await f.page.onSharePaste(paste('diandeng://console/' + code));
+        expect(f.notices.showToast).toHaveBeenCalledExactlyOnceWith(expect.stringContaining('未开放多人查看'));
+        expect(f.nav.navigateForward).not.toHaveBeenCalled();
+        expect(f.invitation.preparePastedInvitation).not.toHaveBeenCalled();
+      } finally { f.page.ngOnDestroy(); }
+    });
+    it.each(['untrusted', 'handled', 'editor', 'input', 'overlay', 'dialog', 'other route', 'leaving',
+      'background', 'account pending', 'invitation pending', 'busy'])('does not read paste data during %s', async reason => {
+      const f = manager(), overlay = document.createElement('ion-popover');
+      const editor = document.createElement('div');
+      editor.setAttribute('contenteditable', 'true');
+      const child = editor.appendChild(document.createElement('span'));
+      try {
+        const event = paste(invite, {
+          isTrusted: reason !== 'untrusted', defaultPrevented: reason === 'handled',
+          target: reason === 'editor' ? child : document.body,
+          composedPath: reason === 'input' ? () => [document.createElement('input')] : undefined,
+        });
+        if (reason === 'overlay') document.body.appendChild(overlay);
+        if (reason === 'dialog') await f.page.showAcceptInvitation();
+        if (reason === 'other route') f.router.url = '/share-manager/owned';
+        if (reason === 'leaving') f.page.ionViewWillLeave();
+        if (reason === 'background') f.active.next(false);
+        if (reason === 'account pending') f.data.isAuthCommitted = false;
+        if (reason === 'invitation pending') Object.assign(f.invitation, { hasPending: true });
+        if (reason === 'busy') Object.assign(f.page, { leaveOperation: { deviceId: 'lamp' } });
+        await f.page.onSharePaste(event);
+        expect(event.clipboardData!.getData).not.toHaveBeenCalled();
+        expect(event.preventDefault).not.toHaveBeenCalled();
+        expect(f.nav.navigateForward).not.toHaveBeenCalled();
+      } finally { overlay.remove(); f.page.ngOnDestroy(); }
+    });
+    it('serializes legacy WebView paste with menu taps and suppresses a late cancellation on leaving', async () => {
+      const f = manager(), transition = deferred<boolean>();
+      const legacy = paste(invite, { composedPath: undefined });
+      vi.mocked(legacy.clipboardData!.getData).mockImplementation(type => type === 'Text' ? invite : '');
+      f.nav.navigateForward.mockReturnValueOnce(transition.promise);
+      try {
+        const first = f.page.onSharePaste(legacy);
+        await f.page.onSharePaste(paste());
+        await f.page.showAcceptInvitation();
+        expect(f.nav.navigateForward).toHaveBeenCalledOnce();
+        expect(f.alerts.create).not.toHaveBeenCalled();
+        f.page.ionViewWillLeave();
+        transition.resolve(false);
+        await first;
+        expect(f.abandon).toHaveBeenCalledOnce();
+        expect(f.notices.showToast).not.toHaveBeenCalled();
+      } finally { f.page.ngOnDestroy(); }
+    });
+  });
+
   async function pasteDialog() {
     const f = fixture(), closing = deferred<void>(), closed = deferred<void>();
     const dismiss = vi.fn(async () => { closing.resolve(); closed.resolve(); return true; });
