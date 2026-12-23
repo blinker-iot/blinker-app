@@ -1,5 +1,5 @@
 // Offline smoke test for the unmodified cloud app in Chromium 80.
-// Usage: node tools/cloud-webview80-flow.mjs <managed build cache root> [relative browser directory] [--slow-start] [--original-history|--original-series|--widget-inputs|--paired-directory|--paired-ble-first|--first-device|--sharing-preview|--sharing-existing|--sharing-paste|--sharing-paste-legacy|--sharing-paste-console|--sharing-pair|--feedback-refresh|--feedback-recovery|--feedback-recovery-small|--catalog-offline|--sharing|--sharing-revoked|--alarm-retry|--alarm|--alarm-scroll|--migration|--migration-gateway|--migration-blank|--migration-offline|--migration-blank-offline|--migration-background-offline]
+// Usage: node tools/cloud-webview80-flow.mjs <managed build cache root> [relative browser directory] [--slow-start] [--original-history|--original-series|--widget-inputs|--paired-directory|--paired-ble-first|--first-device|--sharing-preview|--sharing-existing|--sharing-paste|--sharing-paste-legacy|--sharing-paste-console|--sharing-pair|--feedback-refresh|--feedback-recovery|--feedback-recovery-small|--catalog-offline|--sharing|--sharing-revoked|--alarm-retry|--alarm|--alarm-shortcut|--alarm-scroll|--migration|--migration-gateway|--migration-blank|--migration-offline|--migration-blank-offline|--migration-background-offline]
 // Blank profiles only, no existing sessions or real devices. The --sharing-pair
 // and --migration-gateway cases use a disposable loopback gateway.
 import assert from 'node:assert/strict';
@@ -53,7 +53,8 @@ const testRevokedExpiry = args.at(-1) === '--revoked-expiry';
 if (testRevokedExpiry) args.pop();
 const testAlarmScroll = args.at(-1) === '--alarm-scroll';
 const testAlarmRetry = args.at(-1) === '--alarm-retry';
-const testAlarm = testAlarmScroll || testAlarmRetry || args.at(-1) === '--alarm';
+const testAlarmShortcut = args.at(-1) === '--alarm-shortcut';
+const testAlarm = testAlarmShortcut || testAlarmScroll || testAlarmRetry || args.at(-1) === '--alarm';
 let rejectAlarmSwitch = testAlarmRetry;
 if (testAlarm) args.pop();
 const testRevoked = args.at(-1) === '--sharing-revoked';
@@ -837,6 +838,35 @@ try {
     await tap(dialog + '.demo');
     await waitVisible(dialog + '.tiles.moved');
     assert.deepEqual(await examples(), initial.slice().reverse());
+    if (!testHistory) {
+      result.step = 'reopen the walkthrough on the existing device without creating a second one';
+      await tap(dialog + 'header button');
+      await page.waitForFunction(() => !document.querySelector('app-first-panel-guide'));
+      result.step = 'open the active device theme picker from the header';
+      await page.evaluate(() => document.addEventListener('ionModalDidPresent', () => {
+        window.pickerShown = true;
+      }, { once: true }));
+      await tap('app-device:not(.ion-page-hidden) ion-button[title="设备主题"]');
+      await page.waitForFunction(() => window.pickerShown);
+      result.step = 'check that the eligible owner can reopen the guide';
+      await waitVisible('ion-modal.device-theme-modal .theme-replay');
+      await page.evaluate(() => {
+        document.addEventListener('ionModalDidDismiss', e => { window.dismissRole = e.detail.role; }, { once: true });
+        document.addEventListener('ionModalDidPresent', () => { window.replayShown = true; }, { once: true });
+      });
+      await tap('ion-modal.device-theme-modal .theme-replay');
+      result.step = 'wait for the theme picker to close';
+      await page.waitForFunction(() => window.dismissRole === 'replay-guide');
+      result.step = 'check the replay modal after the picker dismissed';
+      await page.waitForFunction(() => window.replayShown);
+      await waitVisible(dialog + '.walkthrough');
+      await waitText(dialog + '.sample-caption', '内置示例');
+      assert.deepEqual(await examples(), initial);
+      assert.equal(await page.$('app-first-panel-guide .invite'), null);
+      assert.equal(result.create, 1);
+      assert.equal(result.reveal, 1);
+      result.guideReplay = true;
+    }
     result.step = 'open the 2.0 editor with the modern home selected';
     await tap(dialog + 'footer .primary');
     await waitVisible(dialog + '.choices button:nth-child(2)');
@@ -1268,7 +1298,18 @@ try {
   }
   if (testAlarm) {
     result.step = 'alarm list';
-    await tap('ion-button.notice-button');
+    if (testAlarmShortcut) {
+      await page.goto(origin + '/message?category=device_alarm', { waitUntil: 'domcontentloaded' });
+      await waitVisible('.message-filters button:nth-child(3)[aria-pressed=true]');
+      await waitVisible('.message-item.is-unread .message-open');
+      assert.equal(result.filtered, true);
+      assert.equal(result.detailReads ?? 0, 0);
+      assert.equal(result.receipts ?? 0, 0);
+      await tap('.message-filters button:nth-child(2)');
+      await waitVisible('.message-filters button:nth-child(2)[aria-pressed=true]');
+      await waitVisible('[data-testid="message-empty"]');
+      result.alarmEntry = 'filtered with no read, sharing selectable';
+    } else await tap('ion-button.notice-button');
     if (testAlarmRetry) {
       result.step = 'retry the failed category without losing the current filter';
       await tap('.message-filters button:nth-child(2)');
