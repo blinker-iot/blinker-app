@@ -130,8 +130,29 @@ export class DeviceblockListComponent implements AfterViewInit, OnDestroy {
   };
 
   get deviceDataList(): string[] {
-    const ids = this.unprojectedList;
-    return this.directory && !this.editing ? this.directory.project(ids) : ids;
+    const ordered = this.unprojectedList;
+    if (this.editing) return ordered;
+    const ids = this.directory?.project(ordered) ?? ordered;
+    if (this.roomName !== undefined || ids.length < 2) return ids;
+    const imports = this.legacyCards?.artwork();
+    if (!imports?.size) return ids;
+
+    // Getting a cloud key replaces the source card before a board connects.
+    // Keep this a display-only partition, after grouping and saved ordering.
+    const waiting = new Set<string>();
+    for (const id of ids) {
+      if (!imports.get(id)) continue;
+      const card = this.deviceDataDict[id];
+      // Check the raw inventory too: DataService normalizes omitted fields
+      // to null in data. A cache restore or unknown presence is inconclusive.
+      if (card?.config?.isShared === false && !card.config.isPreview && card.cloudEnabled === true
+        && Number.isSafeInteger(card.credentialVersion) && card.credentialVersion > 0
+        && card.cloudReachable === false && card.cloudLastSeenAt === null
+        && card.manifestRevision === null && card.manifestFingerprint === null && card.manifestUpdatedAt === null
+        && card.data?.cloudReachable === false && card.data.cloudLastSeenAt === null
+        && !this.deviceUi.isOnline(id) && !this.directory?.alternate(id)) waiting.add(id);
+    }
+    return waiting.size ? [...ids.filter(id => !waiting.has(id)), ...waiting] : ids;
   }
 
   private get unprojectedList(): string[] {
