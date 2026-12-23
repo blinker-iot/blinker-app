@@ -80,9 +80,29 @@ async function leaveWhileOwnerWatches({ owner, guest, pair, result, tap, waitVis
   await sleep(21_000);
   assert.equal(await owner.evaluate(sameOverview, row), true);
   assert.equal(pair.counts.ownerReadsAfterLeave, 1, 'Polling must stop on an empty owner list');
-  result.step = 'only the owner keeps the card and receives the leave notice';
+  // This journey can outlast the test build's one-minute idle screen.
+  // Exercise its normal wake gesture without forwarding it to the page below.
+  const guard = '#blinker-lab-screen-guard';
+  result.guardWake = [];
+  result.step = 'keep the original roster on screen through idle protection';
+  if (await owner.$(guard)) {
+    await owner.waitForFunction(s => document.querySelector(s)?.offsetHeight > 0,
+      { timeout: 75000 }, guard);
+  }
   for (const target of [owner, guest]) {
-    result.step = target === owner ? 'owner returns home after leave' : 'guest returns home after leave';
+    const side = target === owner ? 'owner' : 'guest';
+    result.step = side + ' returns home after leave';
+    if (await target.evaluate(s => document.querySelector(s)?.offsetHeight > 0, guard)) {
+      await tap(guard, target);
+      await target.waitForFunction(s => document.querySelector(s)?.offsetHeight === 0, {}, guard);
+      assert.ok(await target.evaluate(() => location.pathname === '/share-manager' &&
+        window.initialManager === document.querySelector('app-share-manager')));
+      result.guardWake.push(side);
+    }
+    if (target === owner) {
+      assert.ok(await owner.evaluate(sameOverview, row));
+      assert.equal(pair.counts.ownerReadsAfterLeave, 1, 'Idle protection must not restart polling');
+    }
     await tap(manager + ' ion-back-button', target);
     await waitVisible('ion-button.notice-button', target);
     assert.equal(await target.evaluate(s => !!document.querySelector(s), card), target === owner,
