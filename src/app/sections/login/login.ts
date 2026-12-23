@@ -113,7 +113,7 @@ export class LoginPage implements OnDestroy {
     // returning to this tab. A zero deadline alone can mean an unknown TTL.
     const elapsed = this.codeHint === 'ACCOUNT.CODE_EXPIRED' || (deadline > 0 && deadline <= now);
     if (elapsed && (value || this.timedEntryMethod === this.method)) delete this.codeHints[this.method];
-    this.timedEntryMethod = /^\d{6}$/.test(value) && deadline > now ? this.method : undefined;
+    this.timedEntryMethod = this.completeCode(value) && deadline > now ? this.method : undefined;
     this.enteredCode = value;
   }
   get expiredEntry(): boolean {
@@ -310,6 +310,21 @@ export class LoginPage implements OnDestroy {
     return false;
   }
 
+  private completeCode(value: string): boolean {
+    if (this.method === 'phone') return /^\d{6}$/.test(value);
+    const length = value.trim().length;
+    return length >= 4 && length <= 6;
+  }
+
+  private validCodeEntry(): boolean {
+    // A tap or a keyboard submit may precede the next timer tick.
+    this.syncCountdown();
+    if (this.expiredEntry) return false;
+    if (this.completeCode(this.code)) return true;
+    void this.noticeService.showToast(this.method === 'phone' ? 'needSmsCode' : 'needVerifyCode');
+    return false;
+  }
+
   // 发送验证码
   async sendCode(event: Event) {
     event.preventDefault();
@@ -439,20 +454,11 @@ export class LoginPage implements OnDestroy {
     if (!this.validRecipient()) return;
 
     if (this.registering && !this.registrationAgreed) return;
-    // A tap or a keyboard submit may precede the next timer tick.
-    this.syncCountdown();
-    if (this.expiredEntry) return;
-    const sms = this.method === 'phone';
-    if (sms ? !/^\d{6}$/.test(this.code) : !this.code || this.code.length < 4) {
-      this.noticeService.showToast(sms ? 'needSmsCode' : 'needVerifyCode');
-
-      return;
-    }
-
     if (this.choosingEmail) {
       await this.completeWechatLogin(false);
       return;
     }
+    if (!this.validCodeEntry()) return;
     // A deliberate code login supersedes a pending provider preflight.
     await this.submitLogin(this.method);
   }
@@ -523,6 +529,7 @@ export class LoginPage implements OnDestroy {
       await this.noticeService.showToast('wechatAuthorizationExpired');
       return;
     }
+    if (!skipEmail && (!this.choosingEmail || !this.validCodeEntry())) return;
     await this.submitLogin(skipEmail ? 'skipEmail' : 'bindEmail');
   }
 

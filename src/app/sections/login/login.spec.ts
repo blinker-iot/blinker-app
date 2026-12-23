@@ -143,7 +143,7 @@ describe('Login code production template and lifecycle', () => {
     f.http.expectNone(API.AUTH.EMAIL_CODE);
   });
 
-  async function startBinding(step: 'bindWechat' | 'skipEmail' | 'bindEmail') {
+  async function prepareBinding(step: 'bindWechat' | 'skipEmail' | 'bindEmail') {
     TestBed.configureTestingModule({ providers: [
       { provide: HTTP_INTERCEPTORS, useClass: ServerInterceptor, multi: true },
     ] });
@@ -186,6 +186,11 @@ describe('Login code production template and lifecycle', () => {
         expect(f.element.querySelector('input[name="email"]')).toBeTruthy();
       }
     }
+    return { f, auth, authorize };
+  }
+
+  async function startBinding(step: 'bindWechat' | 'skipEmail' | 'bindEmail') {
+    const { f, auth, authorize } = await prepareBinding(step);
     f.page.code = '123456';
     const binding = vi.spyOn(auth, 'bindWechatForLogin');
     const submitted = step === 'bindWechat' ? f.page.bindWechatForLogin()
@@ -594,20 +599,43 @@ describe('Login code production template and lifecycle', () => {
     await login;
   });
 
-  it('checks the deadline before a timer tick and still accepts an externally issued replacement', async () => {
-    const f = await render();
-    f.button.click();
+  it.each([
+    ['login', '0123', '6543'],
+    ['login', '01234', '65432'],
+    ['login', '012345', '654321'],
+    ['register', '0123', '6543'],
+    ['bindEmail', '01234', '65432'],
+  ] as const)('checks %s email code %s before a timer tick and allows a replacement', async (step, code, replacement) => {
+    const binding = step === 'bindEmail';
+    const f = binding ? (await prepareBinding('bindEmail')).f : await render();
+    if (step === 'register') {
+      f.page.setRegistration(true);
+      f.page.registrationAgreed = true;
+      await f.settle();
+    }
+    f.element.querySelector<HTMLButtonElement>('.send-code-btn')!.click();
     (await f.issuedEmailRequest()).flush({ status: 200, data: { expires_in: 90 } }); await f.settle();
-    f.enter('code', '012345');
+    f.enter('code', code); await f.settle();
+    const submit = f.element.querySelector<HTMLButtonElement>('button[type=submit]')!;
+    expect(submit.disabled).toBe(false);
     vi.setSystemTime(Date.now() + 90_000);
-    await f.page.login(); await f.settle();
+    const blocked = f.page.login(); await f.settle();
     f.http.expectNone(API.AUTH.EMAIL_LOGIN);
+    f.http.expectNone(API.AUTH.WECHAT_MOBILE_COMPLETE);
+    await blocked;
     expect(f.page.expiredEntry).toBe(true);
-    f.enter('code', '654321'); await f.settle();
+    expect(submit.disabled).toBe(true);
+    if (binding) {
+      const direct = f.page.completeWechatLogin(false); await f.settle();
+      f.http.expectNone(API.AUTH.WECHAT_MOBILE_COMPLETE);
+      await direct;
+    }
+    f.enter('code', replacement); await f.settle();
+    expect(submit.disabled).toBe(false);
     expect(f.element.querySelector('.login-status')).toBeNull();
     const login = f.page.login(); await f.settle();
-    const request = f.http.expectOne(API.AUTH.EMAIL_LOGIN);
-    expect(request.request.body.code).toBe('654321');
+    const request = f.http.expectOne(binding ? API.AUTH.WECHAT_MOBILE_COMPLETE : API.AUTH.EMAIL_LOGIN);
+    expect(request.request.body.code).toBe(replacement);
     request.flush({ status: 401 }, { status: 401, statusText: 'Unauthorized' });
     await login;
   });
