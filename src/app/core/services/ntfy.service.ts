@@ -95,6 +95,12 @@ interface RecoverableSubscription {
   cursor?: string;
 }
 
+interface PausedTap {
+  messageId: string;
+  sequence: number;
+  sameInstallation: () => boolean;
+}
+
 @Injectable({ providedIn: 'root' })
 export class NtfyService {
   private static readonly LOGOUT_REVOKE_WAIT_MS = 2000;
@@ -127,6 +133,7 @@ export class NtfyService {
   private alarmCheckRevision?: number;
   private tapReadSequence = 0;
   private lastDeliveredTap = 0;
+  private pausedTap?: PausedTap;
   private storedInstallation: StoredInstallation | null = null;
   private pendingCleanup: PendingCleanup[] = [];
   private storageMutation: Promise<void> = Promise.resolve();
@@ -179,12 +186,15 @@ export class NtfyService {
     // Install this observer before the first native read. A temporary bridge
     // failure must not also remove the only opportunity to try on return.
     this.visibilityWatch ??= this.visibility.active.pipe(skip(1)).subscribe(active => {
+      // A native take can finish after pause. Only this immediate return may
+      // carry its undelivered ID into a fresh, authenticated status check.
+      const pausedTap = active ? this.pausedTap : undefined;
       this.invalidateStatus();
       if (!active) {
         this.pausedStream = this.verifiedStream;
         this.interruptedStream = null; // Foreground already refreshes the inbox.
       } else if (this.initialized) {
-        this.handleAuthStateChanged();
+        this.handleAuthStateChanged(pausedTap);
       } else if (this.isAndroid()) {
         void this.retryStartupOnReturn().catch(() => this.pending.set(true));
       }
@@ -258,7 +268,7 @@ export class NtfyService {
 
   // An inherited Android stream belongs to the native shell. start() writes
   // configuration and disconnects a running stream. Inspect before acting.
-  private async resumeSubscription(): Promise<void> {
+  private async resumeSubscription(pausedTap?: PausedTap): Promise<void> {
     const accountId = this.currentAccountId();
     const epoch = this.dataService.sessionEpoch;
     // Token renewal and user-data refresh can both fire during the same
@@ -303,7 +313,7 @@ export class NtfyService {
         // A profile refresh temporarily clears the verified destination. Keep
         // only a handoff hint, scoped to this read and this foreground visit.
         const wasLive = !this.pausedStream && previous?.epoch === epoch && previous.credentials === record.ntfy;
-        await this.verifyNativeStream(record, record.ntfy, epoch, false, wasLive);
+        await this.verifyNativeStream(record, record.ntfy, epoch, false, wasLive, undefined, pausedTap);
       }
       return;
     }
@@ -358,6 +368,7 @@ export class NtfyService {
   }
 
   private invalidateStatus(): void {
+    this.pausedTap = undefined;
     this.statusRevision++;
     this.tapVisit++;
   }
@@ -439,7 +450,7 @@ export class NtfyService {
 
   private async verifyNativeStream(
     record: StoredInstallation, credentials: NtfyCredentials, epoch: number, deliveryHint = false, wasLive = false,
-    rejection?: { error: string; cursor?: string },
+    rejection?: { error: string; cursor?: string }, pausedTap?: PausedTap,
   ): Promise<void> {
     const opening = { revision: ++this.statusRevision, credentials, epoch, ids: new Set<string>(), recheck: false, wasLive };
     this.opening = opening;
@@ -498,7 +509,7 @@ export class NtfyService {
         this.emitMessageId(id);
       }
       const lastTap = this.lastDeliveredTap;
-      if (current()) await this.consumeNotificationAction();
+      if (current()) await this.consumeNotificationAction(recheck ? undefined : pausedTap);
       // A gap can start and end while the WebView is paused. Only the
       // subscription worker has proof of that interval. Consult it on a
       // verified resume too, but never synthesize a gap on initial login.
@@ -1310,7 +1321,7 @@ export class NtfyService {
     };
   }
 
-  private async consumeNotificationAction(): Promise<void> {
+  private async consumeNotificationAction(pausedTap?: PausedTap): Promise<void> {
     const epoch = this.dataService.sessionEpoch;
     const accountId = this.currentAccountId();
     const record = this.storedInstallation;
@@ -1322,14 +1333,38 @@ export class NtfyService {
     this.tapReads.add(tap);
     try {
       const stream = this.verifiedStream;
-      const { message } = await firstValueFrom(from(Ntfy.consumeNotificationAction())
+      const clientId = record.installationId;
+      const sameInstallation = () => this.isCurrentSession(accountId, epoch) && this.storedInstallation === record
+        && record.state === 'active' && record.serverInstallationId === installationId && record.installationId === clientId
+        && record.ownerAccountId === accountId && record.ntfy === stream.credentials && !!record.scope && this.matchesScope(record);
+      const reply = await firstValueFrom(from(Ntfy.consumeNotificationAction())
         .pipe(timeout(NOTIFICATION_IO_TIMEOUT_MS)));
-      if (stream !== this.verifiedStream || !this.visibility.active.value || !this.isCurrentSession(accountId, epoch)
-        || installationId !== this.storedInstallation?.serverInstallationId || !message) return;
-      const messageId = this.currentMessageId(message);
+      if (stream !== this.verifiedStream || !sameInstallation()) return;
+      if (!reply.message) {
+        // The resumed native read owns precedence. Only an empty reply, never
+        // a malformed message, a failed read or a superseded check, can yield.
+        if (pausedTap && this.record(reply) && Object.keys(reply).length === 0
+          && tap.revision === this.statusRevision && this.visibility.active.value
+          && this.dataService.isAuthCommitted && pausedTap.sameInstallation()
+          && tap.sequence === this.tapReadSequence && pausedTap.sequence > this.lastDeliveredTap) {
+          this.lastDeliveredTap = pausedTap.sequence;
+          this.notificationActionSubject.next(pausedTap.messageId);
+        }
+        return;
+      }
+      const messageId = this.currentMessageId(reply.message);
       // A cold-start read can finish after a newer tap has already opened its
       // detail. Empty or unrelated replies must not suppress a valid pending tap.
       if (!messageId || tap.sequence <= this.lastDeliveredTap) return;
+      if (!this.visibility.active.value) {
+        // The plugin already removed the click. Keep no notification body,
+        // and never carry it across another pause, disconnect or logout.
+        if (this.dataService.isAuthCommitted && this.pausedStream === stream
+          && tap.revision + 1 === this.statusRevision && tap.sequence === this.tapReadSequence) {
+          this.pausedTap = { messageId, sequence: tap.sequence, sameInstallation };
+        }
+        return;
+      }
       this.lastDeliveredTap = tap.sequence;
       this.notificationActionSubject.next(messageId);
     } catch {
@@ -1364,9 +1399,9 @@ export class NtfyService {
     this.messageIdSubject.next(messageId);
   }
 
-  private handleAuthStateChanged(): void {
+  private handleAuthStateChanged(pausedTap?: PausedTap): void {
     if (!this.initialized || !this.visibility.active.value || this.sessionCleanupInFlight) return;
-    void this.resumeSubscription().catch(() => this.pending.set(true));
+    void this.resumeSubscription(pausedTap).catch(() => this.pending.set(true));
   }
 
   private handleAuthDataChanged(): void {

@@ -2426,6 +2426,100 @@ describe('NtfyService backend installation', () => {
     assertUntouched();
   });
 
+  // The Android plugin removes the tap before its bridge promise resolves.
+  // A later foreground read returns an empty object unless another card was tapped.
+  async function takeBeforePause() {
+    const route = attachTapRouter();
+    await startWithStoredInstallation();
+    let finish!: (value: { message: NtfyMessage }) => void;
+    vi.mocked(Ntfy.consumeNotificationAction).mockReturnValueOnce(new Promise(resolve => { finish = resolve; }));
+    actionListener?.();
+    expect(Ntfy.consumeNotificationAction).toHaveBeenCalledTimes(2);
+    active.next(false);
+    finish({ message: message('transport', { sequence_id: 'paused-alarm' }) });
+    await settle();
+    expect(route.router.navigate).not.toHaveBeenCalled();
+    return route;
+  }
+
+  it('delivers a tap taken just before pause once, only after verifying the returning stream and checking for a newer tap', async () => {
+    const { router } = await takeBeforePause();
+    let connected!: (status: NtfyStatus) => void;
+    let empty!: (value: { message?: NtfyMessage }) => void;
+    vi.mocked(Ntfy.getStatus).mockReturnValueOnce(new Promise(resolve => { connected = resolve; }));
+    vi.mocked(Ntfy.consumeNotificationAction).mockReturnValueOnce(new Promise(resolve => { empty = resolve; }));
+    active.next(true);
+    await settle();
+    expect(router.navigate).not.toHaveBeenCalled();
+    expect(Ntfy.consumeNotificationAction).toHaveBeenCalledTimes(2);
+    connected(running);
+    await settle();
+    expect(Ntfy.consumeNotificationAction).toHaveBeenCalledTimes(3);
+    expect(router.navigate).not.toHaveBeenCalled();
+    empty({});
+    await settle();
+    expect(router.navigate).toHaveBeenCalledExactlyOnceWith(['/message'], {
+      queryParams: { messageId: 'paused-alarm' }, replaceUrl: true,
+    });
+    active.next(false);
+    active.next(true);
+    await settle();
+    expect(router.navigate).toHaveBeenCalledOnce();
+    assertUntouched();
+  });
+
+  it.each(['switch', 'new-session', 'disconnect', 'wrong-topic', 'other-installation', 'other-subscription',
+    'offline', 'status-failure', 'tap-failure', 'invalid-reply', 'malformed-reply',
+  ] as const)('retires a tap taken before pause on %s, even after a later healthy check', async change => {
+    const { router } = await takeBeforePause();
+    if (change === 'switch' || change === 'new-session') {
+      dataService.sessionEpoch++;
+      dataService.auth = { accessToken: 'new-session', uuid: change === 'switch' ? 'account-b' : 'account-a' };
+      dataService.authDataChanged.next();
+      await settle();
+    }
+    if (change === 'disconnect') statusListener?.(disconnected);
+    if (change === 'wrong-topic') vi.mocked(Ntfy.getStatus).mockResolvedValueOnce({ ...running, topics: ['other'] });
+    const stored = (service as unknown as { storedInstallation: ReturnType<typeof storedActiveInstallation> }).storedInstallation;
+    if (change === 'other-installation') stored.serverInstallationId = 'replacement';
+    if (change === 'other-subscription') stored.ntfy = { ...stored.ntfy };
+    if (change === 'offline') vi.mocked(Ntfy.getStatus).mockResolvedValueOnce(disconnected);
+    if (change === 'status-failure') vi.mocked(Ntfy.getStatus).mockRejectedValueOnce(Error('no status'));
+    if (change === 'tap-failure') vi.mocked(Ntfy.consumeNotificationAction).mockRejectedValueOnce(Error('no reply'));
+    if (change === 'malformed-reply') vi.mocked(Ntfy.consumeNotificationAction).mockResolvedValueOnce([] as never);
+    if (change === 'invalid-reply') vi.mocked(Ntfy.consumeNotificationAction).mockResolvedValueOnce({
+      message: { ...message('other', { sequence_id: 'foreign-id' }), topic: 'other' },
+    });
+    active.next(true);
+    await settle();
+    active.next(false);
+    active.next(true);
+    await settle();
+    expect(router.navigate).not.toHaveBeenCalled();
+  });
+
+  it.each(['on return', 'during the return read'])('keeps only the newer tap %s when an earlier tap completed in pause', async when => {
+    const { router, tap } = await takeBeforePause();
+    let release!: (value: { message?: NtfyMessage }) => void;
+    if (when === 'on return') {
+      vi.mocked(Ntfy.consumeNotificationAction).mockResolvedValueOnce({
+        message: message('new', { sequence_id: 'new-share' }),
+      });
+    } else {
+      vi.mocked(Ntfy.consumeNotificationAction).mockReturnValueOnce(new Promise(resolve => { release = resolve; }));
+    }
+    active.next(true);
+    await settle();
+    if (when === 'during the return read') {
+      await tap('new-share');
+      release({});
+      await settle();
+    }
+    expect(router.navigate).toHaveBeenCalledExactlyOnceWith(['/message'], {
+      queryParams: { messageId: 'new-share' }, replaceUrl: true,
+    });
+  });
+
   it('ignores consumed taps for another topic, invalid business IDs, or a changed account session', async () => {
     const actions: string[] = [];
     service.notificationActions$.subscribe(id => actions.push(id));
