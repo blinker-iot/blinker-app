@@ -488,16 +488,27 @@ describe('original layout generation from visible capabilities', () => {
 
   it('counts serialized UTF-8 bytes at the inclusive 32 KiB limit and keeps the last preview', async () => {
     const t = await mount();
+    t.set('endpoints', Array.from({ length: 64 }, (_, i) => ({ ...num, key: 'sensor-' + i, id: i + 1 })));
     t.page.prompt = '灯光';
-    // Real titles are capped separately. Pad the anonymous test source only
-    // to exercise the request boundary without weakening the endpoint limits.
+    // JSON escapes each control character as six bytes. Exercise the full
+    // body limit without exceeding either the 64-byte title or prompt limit.
     const source = t.page['source'];
+    expect(source).toHaveLength(64);
+    for (const tile of source) tile.title = '\u0001'.repeat(64);
     const byteLength = () => new TextEncoder().encode(JSON.stringify(componentRequest(t.page.prompt, source, 'natural'))).length;
-    source[0].title += 'x'.repeat(32768 - byteLength());
+    const padding = 32768 - byteLength();
+    t.page.prompt += '\u0001'.repeat(Math.floor(padding / 6)) + 'x'.repeat(padding % 6);
+    expect(t.page.prompt.length + 1).toBeLessThanOrEqual(1200);
     expect(byteLength()).toBe(32768);
-    await generateOnce(t);
+    const pending = t.page.generate();
+    const request = t.http.expectOne(API.INTERFACE_GENERATE);
+    expect(new TextEncoder().encode(JSON.stringify(request.request.body)).length).toBe(32768);
+    const widgets = source.map(({ id }, i) => ({ id, title: '温度' + i, width: 4, emphasized: false }));
+    request.flush(JSON.stringify({ type: 'complete', data: { summary: '', widgets } }));
+    await pending;
+    expect(t.page.generated).toBe(true);
     const previous = t.page.entries;
-    source[0].title += 'x';
+    t.page.prompt += 'x';
     expect(byteLength()).toBe(32769);
     await t.page.generate();
     t.http.expectNone(API.INTERFACE_GENERATE);

@@ -11,9 +11,29 @@ import { generationDiagnostic } from './generation-diagnostics';
 
 export type InterfaceGenerationResult = ReturnType<typeof validateProposal> & { warning?: string };
 
+// The simple gateway counts UTF-8 bytes. Use a neutral label for unnamed
+// controls, never the endpoint key or the live reading.
+function componentTitle(title: string, index: number): string {
+  const encoder = new TextEncoder();
+  let hint = '';
+  let remaining = 64;
+  for (const char of title.trim()) {
+    const glyph = /[\uD800-\uDFFF]/u.test(char) ? '\uFFFD' : char;
+    remaining -= encoder.encode(glyph).length;
+    if (remaining < 0) break;
+    hint += glyph;
+  }
+  return hint.trimEnd() || '组件 ' + (index + 1);
+}
+
 /** The simple component route accepts only anonymous presentation fields. */
 export function componentRequest(prompt: string, tiles: InterfaceTile[], style: UiTheme) {
-  return { mode: 'component', prompt, style, widgets: tiles.map(({ id, title, type }) => ({ id, title, type })) };
+  // The simple gateway has a single input category for value entry. Keep
+  // picker types, choices and command bindings on the original local tiles.
+  const widgets = tiles.map(({ id, title, type }, index) => ({
+    id, title: componentTitle(title, index), type: type === 'color' || type === 'select' ? 'input' : type,
+  }));
+  return { mode: 'component', prompt, style, widgets };
 }
 
 export interface InterfaceGenerationOptions {
@@ -39,13 +59,23 @@ export class InterfaceGenerationService {
     if (options.signal?.aborted) return Promise.reject(fail('INTERFACE_AI_CANCELLED'));
     const report = generationDiagnostic(options.snapshot ? 'WORKFLOW' : 'GENERATE');
     let body: unknown;
+    const fullTitles = new Map<string, { hint: string; title: string }>();
     try {
-      body = options.snapshot ? {
-        mode: 'component', prompt, style,
-        ...(options.base ? { baseProposal: draftProposal(options.base.tiles, options.base.summary) } : {}),
-        // Device identifiers, live values, credentials and bindings remain local.
-        manifest: workflowManifest(tiles, options.snapshot), defaults: workflowDefaults(tiles, options.snapshot),
-      } : componentRequest(prompt, tiles, style);
+      if (options.snapshot) {
+        body = {
+          mode: 'component', prompt, style,
+          ...(options.base ? { baseProposal: draftProposal(options.base.tiles, options.base.summary) } : {}),
+          // Device identifiers, live values, credentials and bindings remain local.
+          manifest: workflowManifest(tiles, options.snapshot), defaults: workflowDefaults(tiles, options.snapshot),
+        };
+      } else {
+        const request = componentRequest(prompt, tiles, style);
+        body = request;
+        request.widgets.forEach(({ id, title: hint }, i) => {
+          const title = tiles[i].title.trim();
+          if (title && title.startsWith(hint) && title !== hint) fullTitles.set(id, { hint, title });
+        });
+      }
     } catch {
       const error = new GenerationInputError();
       report(error);
@@ -155,6 +185,13 @@ export class InterfaceGenerationService {
             })) throw fail('INTERFACE_AI_INVALID_RESPONSE');
             if (preview) {
               previewed = proposal.tiles.map(({ id, title, width, emphasized }) => ({ id, title, width, emphasized }));
+            }
+            // Compare streamed wire titles before restoring any shortened local labels.
+            for (const tile of proposal.tiles) {
+              const original = fullTitles.get(tile.id);
+              if (original && tile.title === original.hint) tile.title = original.title;
+            }
+            if (preview) {
               options.onPreview?.(proposal);
             } else {
               result = proposal;

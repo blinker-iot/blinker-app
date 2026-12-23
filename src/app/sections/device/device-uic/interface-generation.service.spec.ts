@@ -3,7 +3,10 @@ import { of, Subject, throwError } from 'rxjs';
 import { interfaceGenerationErrorMessage } from './interface-generation-error';
 import { InterfaceGenerationService } from './interface-generation.service';
 import { collectFeedbackDiagnosticSnapshot, resetFeedbackHistory } from '../../feedback/feedback-diagnostics';
-import { InterfaceTile, toPageLayout } from './interface-draft';
+import { capabilityTiles, InterfaceTile, toPageLayout } from './interface-draft';
+import { legacyPreviewCards } from './legacy-preview-cards';
+import { legacyCommand, readLegacyPanel, writeLegacyPanel } from '../../../core/device-v2/legacy-panel';
+import type { BlinkerDevice } from '../../../core/model/device.model';
 import type { DeviceUiSnapshot } from '../../../core/device-v2/device-ui.port';
 import { UI_THEME_IDS } from '../../../core/device-v2/ui-theme';
 
@@ -155,6 +158,66 @@ describe('component generation failure boundaries', () => {
 });
 
 describe('style generation transport', () => {
+  it('bounds layout hints by UTF-8 bytes and restores echoed long titles by id without leaking keys', async () => {
+    const prefix = '温'.repeat(20) + '🌡';
+    const source = [tile, { ...tile, id: 'long', title: prefix + '度' },
+      { ...tile, id: 'other', title: '传'.repeat(21) + '🌱' }, { ...tile, id: 'blank', title: '  ' }];
+    const hints = ['电源', prefix, '传'.repeat(21), '组件 4'];
+    const widgets = source.map(({ id }, i) => ({ id, title: hints[i], width: 4, emphasized: false })).reverse();
+    widgets[1].title = '湿度';
+    const result = { summary: 'ok', widgets };
+    const post = vi.fn().mockReturnValue(of(new HttpResponse({ body: line('preview', result) + line('complete', result) })));
+    const onPreview = vi.fn();
+    const layout = await new InterfaceGenerationService({ post } as never).generate('layout', source, 'natural', { onPreview });
+    expect(post.mock.calls[0][1].widgets).toEqual(source.map(({ id, type }, i) => ({ id, type, title: hints[i] })));
+    expect(layout.tiles.map(t => t.title)).toEqual(['组件 4', '湿度', prefix + '度', '电源']);
+    expect(onPreview).toHaveBeenCalledExactlyOnceWith(layout);
+    expect(source[3].title).toBe('  ');
+  });
+
+  it('uses simple layout hints while preserving MQTT colors, choices and commands through preview and save', async () => {
+    const device: BlinkerDevice = {
+      deviceName: 'private-device', config: { mode: 'mqtt', broker: 'test', customName: '灯', layouter: JSON.stringify({
+        dashboard: [{ type: 'col', key: 'rgb', t0: 'Lamp' }, { type: 'btn', mode: 2, key: 'go', t0: 'Run', cus: 'private-action' }],
+      }) },
+      data: { rgb: [10, 20, 30, 75], scene: 'day' }, storage: {}, subject: new Subject(),
+    };
+    const { document, bindings } = readLegacyPanel(device);
+    // A selector can come from a saved component board alongside the original controls.
+    document.widgets.push({ widgetId: 'choice', endpointKey: 'scene', type: 'select', variant: 'mode', title: 'Scene',
+      grid: { x: 0, y: 8, width: 4, height: 2 } });
+    bindings['choice'] = { field: { id: 2, key: 'scene', role: 'property', valueType: 'text',
+      readable: true, writable: true, notifies: false, choices: ['day', 'night'] }, source: { key: 'scene' } };
+    device.config.layouter = writeLegacyPanel(device.config.layouter, document, bindings);
+    const source = capabilityTiles(device);
+    const arranged = { summary: 'ok', widgets: [...source].reverse().map(({ id, title }) =>
+      ({ id, title, width: 4, emphasized: false })) };
+    const body = line('start') + line('preview', arranged) + line('complete', arranged);
+    const post = vi.fn().mockReturnValue(of(new HttpResponse({ body })));
+    const onPreview = vi.fn();
+    const result = await new InterfaceGenerationService({ post } as never).generate('layout', source, 'natural', { onPreview });
+    expect(post.mock.calls[0][1]).toEqual({ mode: 'component', prompt: 'layout', style: 'natural', widgets: [
+      { id: 'legacy-0', title: 'Lamp', type: 'input' },
+      { id: 'legacy-1', title: 'Run', type: 'button' },
+      { id: 'choice', title: 'Scene', type: 'input' },
+    ] });
+    expect(source.map(tile => tile.type)).toEqual(['color', 'button', 'select']);
+    expect(onPreview).toHaveBeenCalledExactlyOnceWith(result);
+    const cards = legacyPreviewCards(result.tiles, device);
+    expect(cards.map(card => [card.widget.type, card.widget.variant])).toEqual([
+      ['select', 'mode'], ['button', 'action'], ['color', 'picker'],
+    ]);
+    expect(cards[0].field?.choices).toEqual(['day', 'night']);
+    expect(cards[2].value).toBe(0x0a141e);
+    device.config.layouter = writeLegacyPanel(device.config.layouter,
+      { ...document, widgets: cards.map(card => card.widget) }, bindings);
+    const saved = readLegacyPanel(device);
+    expect(saved.document.widgets.map(widget => widget.endpointKey)).toEqual(['scene', 'go', 'rgb']);
+    expect(legacyCommand(saved.bindings['legacy-0'], device, 0x112233)).toEqual([17, 34, 51, 75]);
+    expect(legacyCommand(saved.bindings['legacy-1'], device, null, true)).toBe('private-action');
+    expect(legacyCommand(saved.bindings['choice'], device, 'night')).toBe('night');
+  });
+
   it('sends the selected style with descriptors only and keeps local bindings', async () => {
     const post = vi.fn().mockReturnValue(of(new HttpResponse({ body: JSON.stringify({ data: proposal }) })));
     const service = new InterfaceGenerationService({ post } as never);

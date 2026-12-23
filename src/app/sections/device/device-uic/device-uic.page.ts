@@ -1212,7 +1212,9 @@ export class DeviceUicPage implements OnInit, OnDestroy {
   private sameLegacyBindings(source: InterfaceTile[]): boolean {
     if (source.length !== this.sourceTiles.length) return false;
     // Preserve array order but ignore object key order after a JSONB round trip.
-    const sourceKey = (tile: InterfaceTile) => JSON.stringify(tile.legacy, (_, value) =>
+    // A secondary reading may have no separate card. Reordering or removing it
+    // in another session also changes the meaning of this draft.
+    const sourceKey = (tile: InterfaceTile) => JSON.stringify([tile.legacy, tile.extras ?? []], (_, value) =>
       value && typeof value === 'object' && !Array.isArray(value)
         ? Object.fromEntries(Object.keys(value).sort().map(key => [key, value[key]])) : value);
     const byId = new Map(source.map(tile => [tile.id, tile]));

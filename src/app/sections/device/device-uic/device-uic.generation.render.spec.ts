@@ -822,6 +822,34 @@ describe('QA5 AI component generation original template ownership', () => {
     expect(t.page.canApply).toBe(true);
   });
 
+  it('retires an MQTT draft when only the order of secondary readings changed', async () => {
+    const next = device();
+    Object.assign(next.config, { mode: 'mqtt', layouter: JSON.stringify({ dashboard: [
+      { type: 'num', key: 'temperature' }, { type: 'num', key: 'humidity' }, { type: 'num', key: 'pressure' },
+    ] }) });
+    const record = (revision: number, extraKeys: string[]): DevicePanelRecord => {
+      const { document, bindings } = readLegacyPanel(next);
+      document.widgets = document.widgets.slice(0, 1);
+      document.widgets[0].extraKeys = extraKeys;
+      return { panelId: 'fixture', revision, createdAt: 0, updatedAt: 1,
+        panel: { device: { protocol: 'mqtt', source: 'test', key: next.deviceName }, document, bindings, view: 'normal' } };
+    };
+    const get = vi.fn().mockResolvedValueOnce(record(6, ['humidity', 'pressure']))
+      .mockResolvedValueOnce(record(7, ['pressure', 'humidity']));
+    const t = await mount(false, get);
+    await vi.waitFor(() => expect(t.page.loading).toBe(false));
+    expect(t.page.sourceTiles[0].extras?.map(e => e.key)).toEqual(['humidity', 'pressure']);
+    await t.complete(t.click());
+    t.writes.save.mockRejectedValueOnce({ code: 'DEVICE_PANEL_CONFLICT' });
+    await t.page.apply(); t.fixture.detectChanges();
+    t.fixture.nativeElement.querySelector('.generate-feedback button').click();
+    await vi.waitFor(() => { t.fixture.detectChanges(); expect(t.page.loading).toBe(false); });
+    expect(t.page.sourceTiles[0].extras?.map(e => e.key)).toEqual(['pressure', 'humidity']);
+    expect(t.page.error).toContain('组件已变化');
+    expect(t.page.canApply).toBe(false);
+    expect(t.writes.save).toHaveBeenCalledOnce();
+  });
+
   it.each([false, true])('rechecks MQTT bindings after a conflict before applying the draft (changed: %s)', async changed => {
     const get = vi.fn(async (): Promise<DevicePanelRecord | null> => null);
     const t = await mount(false, get);
