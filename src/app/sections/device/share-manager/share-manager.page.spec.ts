@@ -285,6 +285,34 @@ describe('ShareManagerPage input and inventory', () => {
     } finally { f.page.ngOnDestroy(); vi.useRealTimers(); }
   });
 
+  it('resumes slow checks when the catalog drops the last unvisited owner in a push sweep', async () => {
+    const f = fixture();
+    const row = (id: string) => ({
+      logicalDeviceId: id, invitations: [], shares: [{ shareId: id, state: 'active', version: 1 }],
+    });
+    f.data.device.list = ['a', 'b'];
+    f.data.share.byDevice = { a: row('a'), b: row('b') };
+    f.sharing.listDevice.mockImplementation(async (id: string) => row(id));
+    f.page.ngOnInit();
+    f.page.ionViewDidEnter();
+    try {
+      const tick = f.sharing.watchOwnerChanges.mock.calls[0][0];
+      await tick(true, () => true); // Only A was reached before the catalog changed.
+      f.data.device.list = ['a'];
+      delete f.data.share.byDevice.b;
+      await f.page.loadShares();
+      expect(f.sharing.listDevice.mock.calls.flat()).toEqual(['a', 'a']);
+      f.sharing.listDevice.mockResolvedValue({ logicalDeviceId: 'a', invitations: [], shares: [] });
+      for (let i = 0; i < 3; i++) await tick(false, () => true);
+      expect(f.page.activeShareCount('a')).toBe(1);
+      await tick(false, () => true);
+      expect(f.page.activeShareCount('a')).toBe(0);
+      for (let i = 0; i < 8; i++) await tick(false, () => true);
+      expect(f.sharing.listDevice.mock.calls.flat()).toEqual(['a', 'a', 'a']);
+      expect(f.notices.showToast).not.toHaveBeenCalled();
+    } finally { f.page.ngOnDestroy(); }
+  });
+
   it('rotates active grants without doubling requests or starving pending invitations', async () => {
     const f = fixture();
     f.data.device.list = ['pending', 'a', 'b'];

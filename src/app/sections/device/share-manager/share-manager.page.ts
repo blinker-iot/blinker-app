@@ -355,7 +355,7 @@ export class ShareManagerPage implements OnInit, OnDestroy {
         void this.loadPendingInvitations(false, retry.current);
       }
     }
-    const wake = this.ownerWake;
+    let wake = this.ownerWake;
     const generation = this.loadGeneration;
     const ready = () => current() && active() && generation === this.loadGeneration && this.authenticated
       && this.tab === 'sharing' && !this.loading && !this.busyDeviceId && !this.pasteOpening && !this.pasteAlert;
@@ -363,7 +363,15 @@ export class ShareManagerPage implements OnInit, OnDestroy {
     // One owner read per tick, even for an account with hundreds of devices.
     if (wake || this.staleOwners.size) {
       const visible = new Set(ids);
-      if (wake) for (const id of wake.remaining) if (!visible.has(id)) wake.remaining.delete(id);
+      if (wake) {
+        for (const id of wake.remaining) if (!visible.has(id)) wake.remaining.delete(id);
+        // A catalog reload can remove every owner still queued for this push.
+        // Finish the sweep here so it cannot suppress all future active checks.
+        if (!wake.remaining.size) {
+          this.ownerWake = undefined;
+          wake = undefined;
+        }
+      }
       for (const id of this.staleOwners) if (!visible.has(id)) {
         this.staleOwners.delete(id);
         this.pollRetries.clear(id);
