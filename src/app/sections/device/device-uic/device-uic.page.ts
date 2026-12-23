@@ -410,8 +410,10 @@ export class DeviceUicPage implements OnInit, OnDestroy {
 
       const value = this.previewValue(field);
 
+      // Match DeviceV2Page.fieldTitle: a raw endpoint key leaves the title dynamic.
       return { widget: { ...widget, title: capabilityDisplayName(this.device,
-        { key: field.key, kind: field.manifestKind, type: field.manifestType, valueType: field.valueType }, widget.title) },
+        { key: field.key, kind: field.manifestKind, type: field.manifestType, valueType: field.valueType },
+        widget.title === field.key ? undefined : widget.title) },
         field, value, extras, history: this.previewHistory.get(field.key), display: displayValue(value),
         draft: value == null ? '' : String(value), error: '', disabled: false };
     });

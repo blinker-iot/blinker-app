@@ -2,7 +2,9 @@ import { BehaviorSubject, Subject } from 'rxjs';
 import { DeviceUicPage } from './device-uic.page';
 import { BlinkerDevice } from '../../../core/model/device.model';
 import { DeviceUiSnapshot } from '../../../core/device-v2/device-ui.port';
+import { DeviceV2EndpointKind, DeviceV2ValueType } from '../../../core/protocol/device-v2/types';
 import { capabilityTiles } from './interface-draft';
+import { validateWorkflowProposal } from './interface-workflow';
 
 const snapshot: DeviceUiSnapshot = {
   manifestAccepted: true, manifestFingerprint: 'a'.repeat(64), manifestRevision: 1, stateRevision: 1, stateFresh: true,
@@ -107,6 +109,30 @@ describe('interface studio workflow', () => {
     page.prompt = '开关在上面'; await page.generate(); expect(page.canApply).toBe(true); expect(page.tiles).toHaveLength(1);
 
     generate.mockRejectedValueOnce(new Error()); await page.generate(); expect(page.tiles).toHaveLength(1); expect(page.generated).toBe(true);
+  });
+
+  it.each([
+    { title: 'temperature', alias: undefined, expected: '温度' },
+    { title: 'temperature', alias: '棚内温度', expected: '棚内温度' },
+    { title: '温室温度', alias: '棚内温度', expected: '温室温度' },
+  ])('previews a combined AI reading as $expected without rewriting the proposal', async ({ title, alias, expected }) => {
+    const kind = DeviceV2EndpointKind.Property, type = DeviceV2ValueType.Float32;
+    const temperature = { ...snapshot.endpoints[1], manifestKind: kind, manifestType: type };
+    const humidity = { ...temperature, id: 3, key: 'humidity', value: 52, unit: '%' };
+    const readings = { ...snapshot, endpoints: [temperature, humidity] };
+    if (alias) device.displayMetadata = { logicalDeviceId: device.deviceName, name: '大棚', revision: 1,
+      capabilities: [{ key: temperature.key, kind, type, displayName: alias }] };
+    state.next(readings);
+    await select('ai');
+    const [primary, extra] = page.sourceTiles;
+    generate.mockResolvedValueOnce(validateWorkflowProposal({ summary: '温湿度', widgets: [
+      { id: primary.id, type: 'value', variant: 'number', title, width: 4, appearance: 'default', extras: [extra.id] },
+    ] }, page.sourceTiles, readings, 'natural'));
+    await page.generate();
+    expect(page.panelCards).toMatchObject([{ widget: { title: expected }, extras: [{ field: { key: 'humidity' }, value: 52 }] }]);
+    await page.apply();
+    expect(saveLayout).toHaveBeenCalledOnce();
+    expect(saveLayout.mock.calls[0][1].widgets).toMatchObject([{ title, endpointKey: 'temperature', extraKeys: ['humidity'] }]);
   });
 
   it('can generate from an accepted manifest while the device connection is still pending', async () => {
