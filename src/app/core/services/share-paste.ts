@@ -1,4 +1,5 @@
 import { Clipboard } from '@capacitor/clipboard';
+import { Capacitor } from '@capacitor/core';
 import type { NavController } from '@ionic/angular/standalone';
 import type { DeviceV2ShareInvitationService } from './device-v2-share-invitation.service';
 import { parseShareInvitation } from '../device-v2/sharing/invitation-link';
@@ -32,7 +33,13 @@ export function enteredShare(value: unknown, webBase: string): PastedShare | nul
   const link = pastedShare(value, webBase);
   if (link) return link;
   const code = parseShareInvitation(value);
-  return code ? { kind: 'invitation', code } : null;
+  if (code) return { kind: 'invitation', code };
+
+  // Only the explicit Open button may strip a short chat introduction.
+  // Match a single, final URL. Never scan arbitrary text for a bare code.
+  if (typeof value !== 'string' || value.length > 512) return null;
+  const message = /^[\p{L}\p{N} \t，、-]{1,80}(?:[：:]|\s)\s*((?:diandeng|https?):\/\/\S+)$/u.exec(value.trim());
+  return message ? pastedShare(message[1].replace(/[。！]$/, ''), webBase) : null;
 }
 
 export const consoleLinkUnavailable = '当前版本未开放多人查看。加入设备请让所有者发送邀请链接。';
@@ -59,10 +66,15 @@ export async function openPastedInvitation(
 export async function readPastedShare(webBase: string): Promise<PastedShare | null> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
+    // A browser clipboard item may list HTML before its plain text flavor.
+    // Make one read per gesture, including when the browser denies access.
+    const read = !Capacitor.isNativePlatform() && typeof navigator !== 'undefined' && navigator.clipboard?.readText
+      ? navigator.clipboard.readText().then(value => ({ type: 'text/plain', value }))
+      : Clipboard.read();
     const result = await Promise.race([
-      Clipboard.read(), new Promise<null>(resolve => { timer = setTimeout(() => resolve(null), 2500); }),
+      read, new Promise<null>(resolve => { timer = setTimeout(() => resolve(null), 2500); }),
     ]);
-    return result && (!result.type || result.type.startsWith('text/'))
+    return result && (!result.type || result.type === 'text/plain' || result.type === 'text')
       ? pastedShare(result.value, webBase) : null;
   } catch {
     return null;

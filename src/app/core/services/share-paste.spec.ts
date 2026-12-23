@@ -59,6 +59,39 @@ describe('home share paste', () => {
     expect(enteredShare(owner.invitationLink + '#wrong', base)).toBeNull();
   });
 
+  it('keeps forwarded messages out of automatic paste but can open one separated link on confirmation', () => {
+    for (const [message, expected] of [
+      ['请查收：\n' + invitation + '。', { kind: 'invitation', code }],
+      ['给你分享一个设备：' + consoleLink, { kind: 'console', token: code }],
+      ['查看设备 ' + base + '/s/' + code + '！', { kind: 'console', token: code }],
+    ] as const) {
+      expect(pastedShare(message, base)).toBeNull();
+      expect(enteredShare(message, base)).toEqual(expected);
+    }
+    for (const message of [
+      '请查收：' + code, '设备' + invitation, '请查收：' + invitation + '?extra',
+      '请查收：' + invitation + '#fragment', invitation + ' ' + consoleLink, 'http://outside.test ' + invitation,
+      '分享：' + invitation + ' 再打开其他页面', '分享：<a>' + invitation + '</a>',
+      '分享：' + base + '.outside.test/s/' + code, '查看：' + consoleLink + '/', '分享：' + invitation + '\u202e',
+    ]) expect(enteredShare(message, base)).toBeNull();
+    expect(enteredShare('分享：' + base + '/s/' + code, '')).toBeNull();
+  });
+
+  it('requests only the text flavor in the browser and does not prompt again after denial', async () => {
+    const readText = vi.fn().mockResolvedValueOnce(invitation).mockRejectedValueOnce(Error('denied'));
+    const original = Object.getOwnPropertyDescriptor(navigator, 'clipboard');
+    Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { readText } });
+    try {
+      expect(await readPastedShare(base)).toEqual({ kind: 'invitation', code });
+      expect(await readPastedShare(base)).toBeNull();
+      expect(readText).toHaveBeenCalledTimes(2);
+      expect(Clipboard.read).not.toHaveBeenCalled();
+    } finally {
+      if (original) Object.defineProperty(navigator, 'clipboard', original);
+      else Reflect.deleteProperty(navigator, 'clipboard');
+    }
+  });
+
   it('defers preview until arrival and never accepts, stores or puts the invitation in the route', async () => {
     const { component, flow, api, forward } = fixture();
     vi.mocked(Clipboard.read).mockResolvedValue({ value: invitation, type: 'text/plain' });
