@@ -282,6 +282,64 @@ describe('original Blinker document editing and safe endpoint binding', () => {
     return { data, record, view, root, board, send, generate, key, click, enterEditor };
   }
 
+  it('keeps a saved picture intact if the screen cannot display it and isolates late events on replacement and cancel', async () => {
+    const { view, root, board, record, enterEditor, click, key, send } = await mountPasteEditor();
+    const img = 'https://images.example.invalid/garden.jpg?expires=fixture';
+    const picture = () => root.querySelector<HTMLImageElement>('.device-bg img')!;
+    const expectPicture = (shown: boolean) => {
+      expect(root.querySelector('.device-page')!.classList.contains('image-ready')).toBe(shown);
+      expect(picture().style.visibility).toBe(shown ? '' : 'hidden');
+      const canvas = root.querySelector<HTMLElement>('app-original-board')!;
+      expect(canvas.style.getPropertyValue('--plain-caption-ink')).toBe(shown ? '' : '#333');
+    };
+    enterEditor();
+    board.openBackground();
+    board.finishBackground({ ...board.skin, headerStyle: 'dark', background: { img, isFull: true } });
+    view.detectChanges();
+    click('.save-layout');
+    const saved = localStorage.getItem(key);
+    expect(saved).toContain(img);
+    view.componentRef.setInput('record', { ...record });
+    view.detectChanges();
+    const old = picture();
+    expect(old.getAttribute('referrerpolicy')).toBe('no-referrer');
+    expectPicture(false);
+    old.dispatchEvent(new Event('error'));
+    view.detectChanges();
+    expectPicture(false);
+    expect(board.skin.background.img).toBe(img);
+
+    enterEditor();
+    click('.edit-background');
+    click('.popup [aria-label="顶部背景 1"]');
+    const preview = picture();
+    expect(preview).not.toBe(old);
+    loaded(old);
+    view.detectChanges();
+    expectPicture(false);
+    loaded(preview);
+    view.detectChanges();
+    expectPicture(true);
+    old.dispatchEvent(new Event('error'));
+    view.detectChanges();
+    expectPicture(true);
+
+    click('.popup .actions button:first-child');
+    const restored = picture();
+    expect(restored).not.toBe(preview);
+    expect(restored.getAttribute('src')).toBe(img);
+    expectPicture(false);
+    loaded(restored);
+    preview.dispatchEvent(new Event('error'));
+    view.detectChanges();
+    expectPicture(true);
+    click('.cancel-layout');
+    expect(picture()).toBe(restored);
+    expect(localStorage.getItem(key)).toBe(saved);
+    expect(send).not.toHaveBeenCalled();
+    view.destroy();
+  });
+
   it('retains an existing map placeholder on save but does not offer new maps', async () => {
     const { view, root, board, record, enterEditor, click, key } = await mountPasteEditor();
     const map = { type: 'map', key: 'site', t0: '旧位置', x: 0, y: 0, cols: 8, rows: 4, lstyle: 0 };

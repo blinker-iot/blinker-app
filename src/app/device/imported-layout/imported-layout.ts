@@ -3,6 +3,7 @@ import { ChangeDetectorRef, Component, ElementRef, EventEmitter, Input, OnChange
 import { OriginalBoardComponent, cell, positions, type Cell } from './original-board';
 import { OriginalWidgetEditorComponent } from './original-widget-editor.component';
 import { OriginalBackgroundPickerComponent } from './original-background-picker.component';
+import { OriginalBackdropDirective } from './original-backdrop.directive';
 import { originalStyles } from './original-editor-styles';
 import type { DeviceUiEndpoint } from '../../core/device-v2/device-ui.port';
 import { canStartLegacyCanvas, hasLegacyLayout, type LegacyImportRecord } from '../../core/model/legacy-import.model';
@@ -36,7 +37,8 @@ tools.splice(tools.findIndex(w => w.type === 'deb'), 0, { type: 'tim', name: 'хо
 @Component({
   standalone: true,
   selector: 'app-imported-layout',
-  imports: [HorizontalDragScrollDirective, OriginalBoardComponent, OriginalAiStudioComponent, OriginalWidgetEditorComponent, OriginalBackgroundPickerComponent, OriginalLayoutPasteComponent],
+  imports: [HorizontalDragScrollDirective, OriginalBoardComponent, OriginalAiStudioComponent, OriginalWidgetEditorComponent,
+    OriginalBackgroundPickerComponent, OriginalBackdropDirective, OriginalLayoutPasteComponent],
   templateUrl: './imported-layout.html',
   styleUrls: ['./imported-layout.scss'],
 })
@@ -101,6 +103,10 @@ export class ImportedLayoutComponent implements OnChanges, OnDestroy {
   @Input() allowReconnect = false;
   @Output() reconnect = new EventEmitter<void>();
   skin = originalSkin();
+  @ViewChild(OriginalBackdropDirective) private backdrop?: OriginalBackdropDirective;
+  protected get imageReady(): boolean {
+    return !!this.backdrop?.visibleFor(this.skin.background.img);
+  }
   private savedSkin = originalSkin();
   choosingSkin?: OriginalSkin;
   protected originalPicture?: OriginalSkin;

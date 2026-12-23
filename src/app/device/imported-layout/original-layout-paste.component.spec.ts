@@ -30,6 +30,34 @@ describe('original layout paste preview and confirmation', () => {
     return { fixture, root, confirmed, input, click };
   }
 
+  it('uses dark captions on a pasted canvas until its bundled backdrop loads, and never fetches a custom URL', async () => {
+    const t = await mount();
+    const setImage = (img: string) => {
+      t.fixture.componentRef.setInput('skin', { background: { img, isFull: true } });
+      t.fixture.detectChanges();
+    };
+    setImage('assets/img/bg/f1.jpg');
+    t.input(JSON.stringify(pasted));
+    t.click('.parse-paste');
+    const ink = () => t.root.querySelector<HTMLElement>('app-original-board')!.style.getPropertyValue('--plain-caption-ink');
+    const first = t.root.querySelector<HTMLImageElement>('.layout-backdrop')!;
+    expect(ink()).toBe('#333');
+    loaded(first);
+    t.fixture.detectChanges();
+    expect(ink()).toBe('');
+    setImage('assets/img/bg/f2.jpg');
+    const second = t.root.querySelector<HTMLImageElement>('.layout-backdrop')!;
+    expect(second).not.toBe(first);
+    second.dispatchEvent(new Event('error'));
+    t.fixture.detectChanges();
+    expect(ink()).toBe('#333');
+    expect(second.style.visibility).toBe('hidden');
+    setImage('https://images.example.invalid/ignored.jpg');
+    expect(t.root.querySelector('.layout-backdrop')).toBeNull();
+    expect(ink()).toBe('#333');
+    expect(t.confirmed).not.toHaveBeenCalled();
+  });
+
   it('parses and previews escaped data without saving, then confirms at most once and retains JSON', async () => {
     const t = await mount();
     t.input(JSON.stringify(pasted)); t.click('.parse-paste');

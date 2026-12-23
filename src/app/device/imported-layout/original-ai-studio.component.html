@@ -1,12 +1,14 @@
 <section aria-label="旧版组件预览">
   @if (entries.length) {
-    <div class="canvas" [class.standalone]="!offerApply"
+    <div class="canvas" [class.standalone]="!offerApply" [class.image-ready]="imageReady"
          [class.with-image]="!offerApply && !!skin.background.img && skin.headerStyle === 'dark'">
       @if (!offerApply) {
         @if (skin.background.img) {
           <div class="preview-frame" aria-hidden="true">
             <div class="preview-background" [class.full]="skin.background.isFull" [class.offline]="offline">
-              <img [src]="skin.background.img" alt="" referrerpolicy="no-referrer" />
+              @for (picture of [skin.background]; track picture.img) {
+                <img appOriginalBackdrop [src]="picture.img" alt="" referrerpolicy="no-referrer" />
+              }
             </div>
           </div>
         }
@@ -15,7 +17,7 @@
           <span>（预览）</span>
         </div>
       }
-      <app-original-board [style.--plain-caption-ink]="skin.background.img ? null : '#333'" [cells]="cells" [endpoints]="endpoints" [offline]="offline" />
+      <app-original-board [style.--plain-caption-ink]="imageReady ? null : '#333'" [cells]="cells" [endpoints]="endpoints" [offline]="offline" />
     </div>
     <div class="heading">
       <strong>{{ generated ? 'AI 布局' : '基础布局' }} · {{ entries.length }} 个组件</strong>

@@ -1,5 +1,6 @@
 import { Component, ElementRef, EventEmitter, Input, Output, signal, ViewChild } from '@angular/core';
 import { cell, type Cell, OriginalBoardComponent } from './original-board';
+import { OriginalBackdropDirective } from './original-backdrop.directive';
 import { isOriginalImagePath, type OriginalSkin } from './imported-document';
 import { pastedDraftEntry } from './original-draft';
 import { OriginalLayoutSlotError, parseOriginalLayoutPaste, type OriginalLayoutPaste } from './original-layout-paste';
@@ -13,7 +14,7 @@ export function pastedCells(paste: OriginalLayoutPaste): Cell[] {
 @Component({
   selector: 'app-original-layout-paste',
   standalone: true,
-  imports: [OriginalBoardComponent],
+  imports: [OriginalBoardComponent, OriginalBackdropDirective],
   template: `
     <details #panel>
       <summary>粘贴旧版 ZIPSON / JSON 布局</summary>
@@ -36,9 +37,11 @@ export function pastedCells(paste: OriginalLayoutPaste): Cell[] {
           </p>
           <div class="paste-canvas" role="region" aria-label="旧版画布预览" tabindex="0">
             @if (localImage; as image) {
-              <img class="layout-backdrop" [class.full]="skin?.background?.isFull" alt="" [src]="image" />
+              @for (picture of [{ src: image }]; track picture.src) {
+                <img appOriginalBackdrop class="layout-backdrop" [class.full]="skin?.background?.isFull" alt="" [src]="picture.src" />
+              }
             }
-            <app-original-board inert [style.--plain-caption-ink]="localImage ? null : '#333'" [cells]="previewCells" [offline]="offline" />
+            <app-original-board inert [style.--plain-caption-ink]="backdrop?.visibleFor(localImage) ? null : '#333'" [cells]="previewCells" [offline]="offline" />
           </div>
         } @else {
           <p class="paste-warning" role="status">这份布局没有组件。确认后将清空组件草稿，原布局尚未更改。</p>
@@ -96,6 +99,7 @@ export function pastedCells(paste: OriginalLayoutPaste): Cell[] {
 })
 export class OriginalLayoutPasteComponent {
   @Input() skin?: OriginalSkin;
+  @ViewChild(OriginalBackdropDirective) protected backdrop?: OriginalBackdropDirective;
   @Input() offline = false;
   previewCells: Cell[] = [];
 

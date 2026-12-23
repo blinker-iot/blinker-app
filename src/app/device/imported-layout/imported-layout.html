@@ -1,10 +1,13 @@
 <section #layoutTop class="original" aria-label="旧版点灯界面" [class.device-page]="devicePage"
   [class.with-image]="skin.background.img && skin.headerStyle === 'dark'"
+  [class.image-ready]="imageReady"
   [class.is-editing]="editing" (keydown.escape)="menuOpen = false; closeInfo(); finishBackground()">
   @if (devicePage) {
     @if (skin.background.img) {
       <div class="device-bg" [class.full]="skin.background.isFull" [class.offline]="!connected" aria-hidden="true">
-        <img [src]="skin.background.img" alt="" referrerpolicy="no-referrer" />
+        @for (picture of [skin.background]; track picture.img) {
+          <img appOriginalBackdrop [src]="picture.img" alt="" referrerpolicy="no-referrer" />
+        }
       </div>
     }
     @if (editing) { <span #editStart class="edit-start" aria-hidden="true"></span> }
@@ -96,11 +99,11 @@
     @if (studio; as request) {
       <app-original-ai-studio [endpoints]="request.endpoints" [active]="generationActive && canGenerate"
         [scopeKey]="request.scopeKey" [offerApply]="true" [replacementWarning]="request.replacementWarning"
-        [skin]="skin" [offline]="devicePage && !connected"
+        [skin]="skin" [parentImageReady]="imageReady" [offline]="devicePage && !connected"
         (accept)="applyGenerated(request, $event)" (closed)="closeStudio(request)" />
     } @else {
       @if (cells.length) {
-        <app-original-board [style.--plain-caption-ink]="skin.background.img ? null : '#333'"
+        <app-original-board [style.--plain-caption-ink]="imageReady ? null : '#333'"
           [chartLookup]="chartLookup" [cells]="cells" [endpoints]="endpoints" [hiddenKeys]="hiddenKeys" [pending]="pending"
           [offline]="devicePage && !connected" [editing]="editing" [showKeys]="showKeys && !choosingSkin"
           [enabled]="canControl" [controlScope]="controlScope" (command)="emit($event.item, $event.value)"

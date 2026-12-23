@@ -12,6 +12,7 @@ import { componentRequest, InterfaceGenerationService } from '../../sections/dev
 import { readOriginalDocument } from './imported-document';
 import type { DraftEntry } from './original-draft';
 import { OriginalAiStudioComponent } from './original-ai-studio.component';
+import { loaded } from './original-picture.testing';
 
 const sw: DeviceUiEndpoint = { id: 4, key: 'private-relay', role: 'property', valueType: 'boolean',
   manifestType: Type.Boolean, manifestKind: Kind.Property, readable: true, writable: true, notifies: true, value: true };
@@ -45,6 +46,45 @@ describe('original layout generation from visible capabilities', () => {
     return { page, fixture, http, data, copyText, set, adopt };
   }
   afterEach(() => TestBed.resetTestingModule());
+
+  it('uses a readable AI canvas until its own image or the embedded editor background is ready', async () => {
+    const { fixture, set, adopt, page } = await mount(false);
+    const root = fixture.nativeElement as HTMLElement;
+    const picture = () => root.querySelector<HTMLImageElement>('.preview-background img');
+    const expectBackground = (shown: boolean) => {
+      expect(root.querySelector('.canvas')!.classList.contains('image-ready')).toBe(shown);
+      const board = root.querySelector<HTMLElement>('app-original-board')!;
+      expect(board.style.getPropertyValue('--plain-caption-ink')).toBe(shown ? '' : '#333');
+    };
+    const skin = { headerColor: 'transparent', headerStyle: 'dark', background: { img: 'assets/img/bg/1.jpg', isFull: false } };
+    set('skin', skin);
+    const first = picture()!;
+    expectBackground(false);
+    loaded(first);
+    fixture.detectChanges();
+    expectBackground(true);
+    const remote = { ...skin, background: { img: 'https://images.example.invalid/expired.jpg', isFull: true } };
+    set('skin', remote);
+    expectBackground(false);
+    const expired = picture()!;
+    expect(expired).not.toBe(first);
+    expired.dispatchEvent(new Event('load')); // no decoded pixels
+    fixture.detectChanges();
+    expectBackground(false);
+    expired.dispatchEvent(new Event('error'));
+    fixture.detectChanges();
+    expectBackground(false);
+    expect(page.skin).toEqual(remote);
+    set('offerApply', true);
+    expect(picture()).toBeNull();
+    expectBackground(false);
+    set('parentImageReady', true);
+    expectBackground(true);
+    set('parentImageReady', false);
+    expectBackground(false);
+    expect(picture()).toBeNull();
+    expect(adopt).not.toHaveBeenCalled();
+  });
 
   function background(t: Awaited<ReturnType<typeof mount>>, paused: boolean) {
     t.fixture.componentRef.setInput('backgrounded', paused);

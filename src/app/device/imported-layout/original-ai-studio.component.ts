@@ -12,6 +12,7 @@ import { originalAiExport, ORIGINAL_COPY_MAX_ROWS } from './original-ai-export';
 import { originalAiArrangement, originalAiTiles } from './original-ai-layout';
 import type { DraftEntry } from './original-draft';
 import { OriginalBoardComponent, cell, type Cell } from './original-board';
+import { OriginalBackdropDirective } from './original-backdrop.directive';
 import { checkedOriginalSkin, isOriginalImagePath, originalSkin, type OriginalSkin } from './imported-document';
 
 // Keep the anonymous component request aligned with the gateway's default.
@@ -23,7 +24,7 @@ const interrupted = '已停止等待，保留当前预览。已发出的请求�
 @Component({
   selector: 'app-original-ai-studio',
   standalone: true,
-  imports: [FormsModule, OriginalBoardComponent, GenerationCreditsComponent],
+  imports: [FormsModule, OriginalBoardComponent, OriginalBackdropDirective, GenerationCreditsComponent],
   templateUrl: './original-ai-studio.component.html',
   styleUrls: ['./original-ai-studio.component.scss'],
   changeDetection: ChangeDetectionStrategy.OnPush,
@@ -37,6 +38,11 @@ export class OriginalAiStudioComponent implements OnChanges, OnDestroy {
   @Input() replacementWarning = '';
   @Input() allowAi = true;
   @Input() skin: OriginalSkin = originalSkin();
+  @Input() parentImageReady = false;
+  @ViewChild(OriginalBackdropDirective) private backdrop?: OriginalBackdropDirective;
+  protected get imageReady(): boolean {
+    return this.offerApply ? this.parentImageReady : !!this.backdrop?.visibleFor(this.skin.background.img);
+  }
   @Input() offline = false;
   @Input() deviceName = '';
   @Output() readonly accept = new EventEmitter<DraftEntry[]>();
