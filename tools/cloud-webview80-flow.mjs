@@ -59,6 +59,8 @@ const testRevoked = args.at(-1) === '--sharing-revoked';
 const withSharedCard = testRevoked || testCatalog;
 const testSharing = testRevoked || args.at(-1) === '--sharing';
 if (testSharing) args.pop();
+const testRegistration = args.at(-1) === '--registration';
+if (testRegistration) args.pop();
 let simulateAccepted = false;
 const slowStart = args.at(-1) === '--slow-start';
 if (slowStart) args.pop();
@@ -474,7 +476,7 @@ async function capture(label) {
 }
 async function openIsolatedTab(context = browser, who = 'owner') {
   const page = await context.newPage();
-  await page.setViewport({ width: smallRecovery ? 320 : 360, height: 720, isMobile: true, hasTouch: true });
+  await page.setViewport({ width: smallRecovery || testRegistration ? 320 : 360, height: 720, isMobile: true, hasTouch: true });
   page.setDefaultTimeout(9000);
   await page.setRequestInterception(true);
   const cdp = await page.target().createCDPSession();
@@ -573,6 +575,50 @@ try {
   assert.ok(methods.length && methods.every(Boolean), 'login methods must show each icon beside its label');
   if (await page.$('input[name=phone]')) await tap('button.email-login-link');
   await waitVisible('input[name=email]');
+  if (testRegistration) {
+    result.step = 'check narrow registration, email benefit and voluntary agreement before signing in';
+    assert.match(await page.$eval('.github-btn small', e => e.innerText), /Google.*Apple/);
+    assert.match(await page.$eval('.wechat-btn small', e => e.innerText), /微信快捷授权/);
+    const inspect = () => page.evaluate(() => {
+      const field = document.querySelector('input[name=email]');
+      const help = document.getElementById('email-field-benefits');
+      const code = document.querySelector('input[name=code]');
+      const box = code.closest('.input-box').getBoundingClientRect();
+      const text = help.getBoundingClientRect();
+      const input = field.closest('.input-box').getBoundingClientRect();
+      return {
+        single: document.querySelectorAll('#email-benefits, #email-field-benefits').length === 1,
+        brand: help.textContent.includes('aily') && help.textContent.includes('会员'),
+        fits: input.bottom <= text.top && text.bottom <= box.top &&
+          text.left >= 0 && text.right <= innerWidth && help.scrollWidth <= help.clientWidth + 1,
+        linked: field.getAttribute('aria-describedby') === help.id,
+        initial: code.placeholder === '验证码' && code.placeholder === code.getAttribute('aria-label'),
+      };
+    });
+    result.loginForm = await inspect();
+    assert.ok(Object.values(result.loginForm).every(Boolean));
+    await tap('form .registration-switch');
+    await waitVisible('.registration-intro');
+    result.registrationForm = await inspect();
+    assert.ok(Object.values(result.registrationForm).every(Boolean));
+    assert.equal(!!(await page.$('.social-buttons')), false);
+    const consent = 'form input[name=agreement]';
+    const disabled = () => page.$eval('form .login-btn', el => el.disabled);
+    assert.equal(await page.$eval(consent, el => el.checked), false);
+    assert.equal(await disabled(), true);
+    await tap(consent);
+    await page.waitForFunction(() => !document.querySelector('form .login-btn').disabled);
+    await tap('form .registration-switch');
+    await waitVisible('.social-buttons');
+    await tap('form .registration-switch');
+    await waitVisible(consent);
+    assert.equal(await page.$eval(consent, el => el.checked), false);
+    assert.equal(await disabled(), true);
+    await tap('form .registration-switch');
+    await waitVisible('.social-buttons');
+    assert.equal(result.loginCount, 0);
+    result.agreementReset = true;
+  }
   const deferred = await page.evaluate(() => {
     const meta = document.head.querySelector('meta[name="blinker-device-modules"]');
     return meta ? meta.content.split(' ') : [];
