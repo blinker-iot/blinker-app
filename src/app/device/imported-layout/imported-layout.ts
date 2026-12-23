@@ -16,7 +16,7 @@ import {
   restoreOriginalDraft, restoreOriginalSkin, storeOriginalDraft, type DraftEntry, type OriginalLayoutContext,
 } from './original-draft';
 import { OriginalAiStudioComponent } from './original-ai-studio.component';
-import { originalAiDraft } from './original-ai-layout';
+import { originalAiArrangement, originalAiDraft, originalAiTiles } from './original-ai-layout';
 import { hasNumericInput, originalRange, originalRangeSettings } from './original-range';
 import { OriginalLayoutPasteComponent } from './original-layout-paste.component';
 import { markOriginalEditing } from '../../sections/device/device-uic/original-layout-editing';
@@ -112,6 +112,7 @@ export class ImportedLayoutComponent implements OnChanges, OnDestroy {
   @Input() endpoints: readonly DeviceUiEndpoint[] = [];
   @Input() generationScope = '';
   @Input() generationActive = false;
+  @Input() liveManifest = false;
   @Input() allowBlank = false;
   @Input() controlScope = '';
   @Input() controlEnabled = false;
@@ -152,6 +153,8 @@ export class ImportedLayoutComponent implements OnChanges, OnDestroy {
   set status(text: string) { this.saveError = ''; this.feedback = text; }
   studio?: StudioSession;
   private generatedScope?: string;
+  private clearedDraft = false;
+  private example?: { scopeKey: string; entries: DraftEntry[] };
   private storageKey?: string;
   // Only advance alongside the displayed document or our own successful write.
   // null means no saved draft. undefined means we could not read the baseline.
@@ -252,6 +255,8 @@ export class ImportedLayoutComponent implements OnChanges, OnDestroy {
   }
 
   private resetBoard(editing: boolean): void {
+    this.clearedDraft = false;
+    this.example = undefined;
     this.relocationFor = undefined;
     this.studio = this.generatedScope = undefined;
     this.selected = this.form = undefined;
@@ -300,6 +305,7 @@ export class ImportedLayoutComponent implements OnChanges, OnDestroy {
     if (session !== this.editSession || !this.original || !this.canPasteInEditor
       || this.form || this.studio || this.choosingSkin) return;
     this.cells = paste.document.dashboard.map(widget => cell(pastedDraftEntry(widget)));
+    this.clearedDraft = !this.cells.length;
     this.originalPicture = originalBackgroundChoice(paste.document.config) ?? originalBackgroundChoice(this.original.config);
     this.generatedScope = undefined;
     this.status = '已替换组件草稿，尚未保存；取消编辑可恢复原布局。';
@@ -370,6 +376,33 @@ export class ImportedLayoutComponent implements OnChanges, OnDestroy {
     return this.endpoints.filter(field => !this.hiddenKeys.includes(field.key));
   }
 
+  // An empty saved board is a choice. Only offer an example on a new native
+  // canvas, never over a pending paste, a cleared draft or a migrated layout.
+  get canUseExample(): boolean {
+    if (!this.liveManifest || !this.allowBlank || this.loadedRaw !== null || this.clearedDraft
+      || this.cells.length || this.studio || this.infoOpen || this.menuOpen || this.destroyed
+      || !('kind' in this.record) || this.record.kind !== 'native-device'
+      || !this.canGenerate || this.hasUnsavedChanges) return false;
+    const scopeKey = this.currentScope();
+    if (!scopeKey) return false;
+    // Sample updates do not change the local arrangement or embed live values.
+    if (scopeKey !== this.example?.scopeKey) {
+      const fields = this.visibleEndpoints();
+      try {
+        const tiles = originalAiTiles(fields);
+        this.example = { scopeKey, entries: tiles.length ? originalAiArrangement(fields, tiles) : [] };
+      } catch { this.example = { scopeKey, entries: [] }; }
+    }
+    return this.example.entries.length > 0;
+  }
+
+  useExample(): void {
+    if (!this.canUseExample || !this.example) return;
+    const { scopeKey, entries } = this.example;
+    if (!this.editing) this.edit();
+    this.populateDraft(scopeKey, this.visibleEndpoints(), entries);
+  }
+
   openStudio(): void {
     if (!this.canGenerate || this.studio) return;
     if (!this.editing && !this.cells.length) this.edit();
@@ -390,7 +423,11 @@ export class ImportedLayoutComponent implements OnChanges, OnDestroy {
   applyGenerated(request: StudioSession, entries: DraftEntry[]): void {
     if (!request || this.studio !== request) return;
     this.closeStudio(request);
-    if (!this.editing || !this.canGenerate || request.scopeKey !== this.currentScope()) return;
+    this.populateDraft(request.scopeKey, request.endpoints, entries);
+  }
+
+  private populateDraft(scopeKey: string, endpoints: readonly DeviceUiEndpoint[], entries: DraftEntry[]): void {
+    if (!this.editing || !this.canGenerate || scopeKey !== this.currentScope()) return;
     const keys = new Set<string>();
     if (!entries.length || entries.some(({ index, widget }) => {
       if (index !== -1 || keys.has(widget.key) || !this.field(widget)) return true;
@@ -401,9 +438,9 @@ export class ImportedLayoutComponent implements OnChanges, OnDestroy {
       return;
     }
     this.revealPreview();
-    this.cells = originalAiDraft(entries, request.endpoints).map(cell);
+    this.cells = originalAiDraft(entries, endpoints).map(cell);
     this.editSession++; // A pending paste belonged to the board that was just replaced.
-    this.generatedScope = request.scopeKey;
+    this.generatedScope = scopeKey;
     this.status = '已应用到草稿，确认后请点保存。';
   }
 
@@ -448,6 +485,7 @@ export class ImportedLayoutComponent implements OnChanges, OnDestroy {
     this.skin = originalSkin(this.original);
     this.originalPicture = originalBackgroundChoice(this.original.config);
     this.cells = entriesOf(this.original).map(cell);
+    this.clearedDraft = !this.cells.length;
     this.form = this.selected = undefined;
     this.status = '已载入原布局，保存后生效。';
   }
@@ -621,6 +659,7 @@ export class ImportedLayoutComponent implements OnChanges, OnDestroy {
   remove(): void {
     if (!this.editing || !this.selected) return;
     this.cells = this.cells.filter(item => item !== this.selected);
+    this.clearedDraft = !this.cells.length;
     this.closeForm();
   }
 }

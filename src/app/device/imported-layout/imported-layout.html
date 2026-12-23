@@ -105,7 +105,12 @@
           [enabled]="canControl" [controlScope]="controlScope" (command)="emit($event.item, $event.value)"
           (press)="beginPress($event)" (inspect)="select($event.item, $event.event)" />
       } @else {
-        <p class="hint">这里还没有组件。</p>
+        @if (canUseExample) {
+          <p class="hint">用这台设备的功能搭一份示例。可以继续编辑，保存后生效，不消耗 AI 额度。</p>
+          <button class="use-example primary" type="button" (click)="useExample()">使用示例</button>
+        } @else {
+          <p class="hint">这里还没有组件。</p>
+        }
         @if (!editing && canGenerate) {
           <button class="generate-layout empty-generate" type="button" (click)="openStudio()">
             <i class="fal fa-wand-magic-sparkles"></i> 按设备能力生成

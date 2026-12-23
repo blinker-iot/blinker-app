@@ -97,6 +97,7 @@
       <app-imported-layout [chartLookup]="originalChart" [record]="originalContext!" [devicePage]="true" [connected]="connectionReady && !legacyRecord?.previewOnly"
         [allowReconnect]="showOriginalReconnect" (reconnect)="reconnectOriginal()"
         [generationScope]="originalGenerationScope" [generationActive]="originalGenerationActive" [allowBlank]="!hasOriginal"
+        [liveManifest]="snapshot.manifestAccepted && !snapshot.fromCache"
         [endpoints]="legacyRecord?.previewOnly ? [] : originalEndpoints"
         [editable]="!legacyRecord?.previewOnly && !legacyRecord?.snapshot?.disabled && canEdit && device.config.canEditConsole !== false"
         [controlEnabled]="!savedCanvasReadOnly && !legacyRecord?.previewOnly && !legacyRecord?.snapshot?.disabled && canControl"

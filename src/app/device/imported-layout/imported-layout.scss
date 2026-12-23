@@ -30,7 +30,7 @@ button {
   border-radius: 12px;
 }
 button:disabled { opacity: .48; }
-button.empty-generate {
+button.use-example, button.empty-generate {
   display: block;
   width: 100%;
   margin: 8px 0;

@@ -857,6 +857,95 @@ describe('original Blinker document editing and safe endpoint binding', () => {
     expect(page.canPasteFromInfo).toBe(false);
   });
 
+  async function mountNativeExample() {
+    const mounted = await mountPasteEditor();
+    const record = { kind: 'native-device' as const, logicalDeviceId: 'native-lamp',
+      snapshot: { displayName: '温室', layout: { format: 'none' as const } } };
+    const fields: DeviceUiEndpoint[] = [power, { ...power, id: 5, key: 'private' },
+      { ...power, id: 6, key: 'temperature', writable: false, valueType: 'number',
+        manifestType: DeviceV2ValueType.Float32, value: 21, unit: '°C' }];
+    const update = (changes: Record<string, unknown>) => {
+      for (const [name, value] of Object.entries(changes)) mounted.view.componentRef.setInput(name, value);
+      mounted.view.detectChanges();
+    };
+    update({ record, allowBlank: true, generationActive: true, generationScope: 'lamp-v1', liveManifest: true,
+      endpoints: fields, hiddenKeys: ['private'], controlEnabled: true, controlScope: 'active' });
+    return { ...mounted, record, update, key: originalDraftKey(record, mounted.data.auth)! };
+  }
+
+  it('loads real visible controls into a cancellable native example, saving only an explicit edit', async () => {
+    const { root, board, send, generate, click, key, record, update, enterEditor } = await mountNativeExample();
+    expect(root.querySelector('.use-example')?.textContent).toContain('使用示例');
+    click('.use-example');
+    expect(board.editing).toBe(true);
+    expect(board.hasUnsavedChanges).toBe(true);
+    expect(board.cells.map(c => c.widget)).toMatchObject([
+      { type: 'btn', mode: 1, key: 'power' }, { type: 'num', key: 'temperature' },
+    ]);
+    expect(board.cells[1].widget['uni']).toBeUndefined();
+    expect(root.querySelector('app-original-ai-studio')).toBeNull();
+    board.emit(board.cells[0], true);
+    expect(localStorage.getItem(key)).toBeNull();
+    click('.cancel-layout');
+    expect(board.cells).toEqual([]);
+    expect(localStorage.getItem(key)).toBeNull();
+    enterEditor();
+    click('.use-example');
+    board.select(board.cells[0]);
+    board.form!['t0'] = '补光';
+    board.apply();
+    click('.save-layout');
+    update({ record: { ...record } });
+    expect(board.cells[0].widget).toMatchObject({ key: 'power', t0: '补光' });
+    expect(board.customized).toBe(true);
+    expect(root.querySelector('.use-example')).toBeNull();
+    expect(send).not.toHaveBeenCalled();
+    expect(generate).not.toHaveBeenCalled();
+  });
+
+  it('leaves pending paste, cleared drafts and deliberately saved empty layouts alone', async () => {
+    const { root, board, click, key, record, update, enterEditor } = await mountNativeExample();
+    enterEditor();
+    const input = root.querySelector<HTMLTextAreaElement>('.paste-source')!;
+    input.value = '[{"type":"tex","key":"next"}]';
+    input.dispatchEvent(new Event('input'));
+    update({});
+    expect(root.querySelector('.use-example')).toBeNull();
+    board.useExample();
+    expect(board.cells).toEqual([]);
+    expect(input.value).toContain('next');
+    click('.cancel-layout');
+    click('.use-example');
+    click('nav .restore');
+    expect(board.cells).toEqual([]);
+    expect(root.querySelector('.use-example')).toBeNull();
+    click('.save-layout');
+    expect(localStorage.getItem(key)).not.toBeNull();
+    update({ record: { ...record } });
+    board.useExample();
+    expect(board.editing).toBe(false);
+    expect(board.cells).toEqual([]);
+    expect(root.querySelector('.use-example')).toBeNull();
+  });
+
+  it('rechecks the active owner, manifest and unambiguous visible bindings before applying a local example', async () => {
+    const { board, root, data, update } = await mountNativeExample();
+    for (const change of [{ liveManifest: false }, { generationActive: false }, { generationScope: '' },
+      { editable: false }, { hiddenKeys: ['power'] }, { endpoints: [power, { ...power }] },
+      { endpoints: [{ ...power, role: 'event' }] }]) {
+      update({ liveManifest: true, generationActive: true, generationScope: 'lamp-v1', editable: true,
+        hiddenKeys: [], endpoints: [power], ...change });
+      expect(root.querySelector('.use-example')).toBeNull();
+      board.useExample();
+      expect(board.editing).toBe(false);
+    }
+    update({ endpoints: [power] });
+    expect(root.querySelector('.use-example')).not.toBeNull();
+    data.sessionEpoch++;
+    board.useExample();
+    expect(board.editing).toBe(false);
+  });
+
   it('opens the actual studio on a linked empty layout and adopts visible capabilities without sending or saving', async () => {
     const data = { auth: { uuid: 'layout-owner', accessToken: 'fixture' }, sessionEpoch: 2 };
     const record = { sourceCollection: 'devices' as const, sourceId: 'b'.repeat(24), logicalDeviceId: 'lamp',
@@ -876,10 +965,11 @@ describe('original Blinker document editing and safe endpoint binding', () => {
     const page = view.componentInstance;
     page.control.subscribe(send);
     for (const [name, value] of Object.entries({
-      record, devicePage: true, generationActive: true, generationScope: 'lamp-v1', allowBlank: true,
+      record, devicePage: true, generationActive: true, generationScope: 'lamp-v1', allowBlank: true, liveManifest: true,
       endpoints: [power, { ...power, id: 8, key: 'private' }], hiddenKeys: ['private'],
     })) view.componentRef.setInput(name, value);
     view.detectChanges();
+    expect(view.nativeElement.querySelector('.use-example')).toBeNull();
     view.nativeElement.querySelector('.generate-layout').click();
     view.detectChanges();
     const studio: OriginalAiStudioComponent = view.debugElement.query(By.directive(OriginalAiStudioComponent)).componentInstance;
