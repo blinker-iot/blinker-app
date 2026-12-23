@@ -71,10 +71,150 @@ function inbox() {
     session.authDataExpire.next(true);
     server.items = [item('other')];
   };
-  return { enter, calls, session, active, messageIds$, inboxRecovered$, server, service, routeTo, changeAccount, router };
+  return { enter, calls, session, active, messageIds$, inboxRecovered$, server, service, routeTo, changeAccount, router, queryParamMap };
 }
 
 describe('MessagePage with MessageService', () => {
+  const alarms = convertToParamMap({ category: 'device_alarm' });
+
+  function alarmInbox() {
+    const f = inbox();
+    const lists: Array<string | null> = [];
+    f.server.items = [
+      { ...item('one'), type: 'device.alarm', category: 'device_alarm' },
+      { ...item('two'), type: 'device.alarm', category: 'device_alarm' },
+      { ...item('share'), type: 'share.invitation', category: 'device_sharing' },
+    ];
+    f.server.override = req => {
+      if (req.url === api.UNREAD_SUMMARY) return of(response({
+        total: 3, categories: { device_alarm: 2, device_sharing: 1 }, beforeCursor: 'before',
+      }));
+      if (req.url !== api.COLLECTION) return;
+      const category = req.params.get('category');
+      lists.push(category);
+      expect(req.params.get('limit')).toBe('15');
+      expect(req.params.keys().sort()).toEqual(category ? ['category', 'limit'] : ['limit']);
+      return of(response({ items: f.server.items.filter(row => !category || row.category === category), nextCursor: null }));
+    };
+    return { ...f, lists };
+  }
+
+  it('enters all device alarms once after restore, without opening, authorizing or reading anything', async () => {
+    const f = alarmInbox();
+    f.session.auth = null;
+    f.session.authRestoreCompleted.next(false);
+    f.queryParamMap.next(convertToParamMap({ category: 'device_alarm', deviceId: 'one', unread: 'true', limit: 1, action: 'accept' }));
+    const page = f.enter();
+    await tick();
+    expect(f.calls).toEqual([]);
+    f.session.auth = {};
+    f.session.sessionEpoch++;
+    f.session.authRestoreCompleted.next(true);
+    await tick();
+    expect(f.lists).toEqual(['device_alarm']);
+    expect(page.messages.map(row => row.id)).toEqual(['one', 'two']);
+    expect(page.sharingUnreadCount).toBe(1);
+    expect(page.unreadTotal).toBe(3);
+    expect(page.detailItem).toBeNull();
+    expect(f.calls.map(c => [c.method, c.url])).toEqual([['GET', api.COLLECTION], ['GET', api.UNREAD_SUMMARY]]);
+    page.ngOnDestroy();
+  });
+
+  it('defers a retained alarm shortcut until visible, overriding the old share filter only once', async () => {
+    const f = alarmInbox(), page = f.enter();
+    await tick();
+    await page.selectCategory('device_sharing');
+    page.ionViewWillLeave();
+    f.queryParamMap.next(alarms);
+    await tick();
+    expect(f.lists).toEqual([null, 'device_sharing']);
+    page.ionViewWillEnter();
+    await tick();
+    expect(page.messages.map(row => row.id)).toEqual(['one', 'two']);
+    await page.selectCategory('device_sharing');
+    f.queryParamMap.next(convertToParamMap({ category: 'device_alarm', unrelated: 'ignored' }));
+    await tick();
+    expect(f.lists).toEqual([null, 'device_sharing', 'device_alarm', 'device_sharing']);
+    expect(page.messages[0]).toMatchObject({ id: 'share', unread: true });
+    expect(f.calls.every(c => c.method === 'GET')).toBe(true);
+    page.ngOnDestroy();
+  });
+
+  it('keeps a notification detail ahead of the shortcut and returns to the original list', async () => {
+    const f = alarmInbox();
+    f.queryParamMap.next(convertToParamMap({ category: 'device_alarm', messageId: 'share' }));
+    const page = f.enter();
+    await tick();
+    expect(page.detailItem?.id).toBe('share');
+    expect(f.calls.filter(c => c.method !== 'GET').map(c => c.url)).toEqual([api.READ('share')]);
+    // The router merges query params on close. Only messageId is removed.
+    f.router.navigate.mockImplementationOnce(async () => { f.queryParamMap.next(alarms); return true; });
+    page.closeDetail();
+    await tick();
+    expect(f.router.navigate).toHaveBeenCalledWith([], expect.objectContaining({
+      queryParams: { messageId: null }, queryParamsHandling: 'merge', replaceUrl: true,
+    }));
+    expect(page.detailItem).toBeNull();
+    expect(f.lists).toEqual([null]);
+    page.ngOnDestroy();
+  });
+
+  it('retires the pending detail read when an alarm shortcut replaces it on a retained page', async () => {
+    const f = alarmInbox(), page = f.enter();
+    await tick();
+    const detail = new Subject<HttpEvent<unknown>>();
+    const respond = f.server.override;
+    f.server.override = req => req.url === api.DETAIL('share') ? detail : respond(req);
+    f.routeTo('share');
+    await tick();
+    expect(page.detailLoading).toBe(true);
+    f.queryParamMap.next(alarms);
+    detail.next(response(f.server.items[2]));
+    await tick();
+    expect(page.detailItem).toBeNull();
+    expect(f.lists).toEqual([null, 'device_alarm']);
+    expect(f.calls.every(c => c.method === 'GET')).toBe(true);
+    page.ngOnDestroy();
+  });
+
+  it('keeps the share list after a failed alarm shortcut, then retries just the filter', async () => {
+    const f = alarmInbox(), page = f.enter();
+    await tick();
+    await page.selectCategory('device_sharing');
+    const respond = f.server.override;
+    f.server.override = req => req.params.get('category') === 'device_alarm'
+      ? throwError(() => new HttpErrorResponse({ status: 503 })) : respond(req);
+    f.queryParamMap.next(alarms);
+    await tick();
+    expect(f.service.categoryFilter).toBe('device_sharing');
+    expect(page.messages[0]).toMatchObject({ id: 'share', unread: true });
+    expect(f.service.retryTarget).toEqual({ filters: { category: 'device_alarm', limit: 15 } });
+    f.server.override = respond;
+    await page.loadFirst('list');
+    expect(f.service.categoryFilter).toBe('device_alarm');
+    expect(page.sharingUnreadCount).toBe(1);
+    expect(f.calls.every(c => c.method === 'GET')).toBe(true);
+    page.ngOnDestroy();
+  });
+
+  it('ignores other categories, duplicate values and a stale account shortcut', async () => {
+    const f = alarmInbox(), page = f.enter();
+    await tick();
+    for (const category of ['device_sharing', ' device_alarm', 'DEVICE_ALARM', ['device_alarm', 'other']]) {
+      f.queryParamMap.next(convertToParamMap({ category }));
+    }
+    await tick();
+    page.ionViewWillLeave();
+    f.queryParamMap.next(alarms);
+    f.changeAccount();
+    page.ionViewWillEnter();
+    await tick();
+    expect(f.lists).toEqual([null, null]);
+    expect(page.messages.map(row => row.id)).toEqual(['other']);
+    expect(f.calls.every(c => c.method === 'GET')).toBe(true);
+    page.ngOnDestroy();
+  });
+
   it('keeps a revoked share in the authenticated inbox with its actor and device, never as a device link', async () => {
     const f = inbox(), page = f.enter();
     try {

@@ -13,7 +13,10 @@
   </div>
 }
 
-@if (style === 'pill') {
+@if (showAlarmInbox) {
+  <a class="alarm-inbox" routerLink="/message" [queryParams]="{ category: 'device_alarm' }"
+    aria-label="在消息中心查看所有设备报警">查看全部设备报警<span aria-hidden="true"></span></a>
+} @else if (style === 'pill') {
   <span class="st-pill" role="status"><ng-container *ngTemplateOutlet="dot" /><span [valueTransition]="reading.text">{{ reading.text }}</span>{{ reading.unit }}</span>
 } @else {
   <span class="st-line" role="status"><ng-container *ngTemplateOutlet="dot" /><span><span [valueTransition]="reading.text">{{ reading.text }}</span>{{ reading.unit }}</span></span>

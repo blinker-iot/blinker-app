@@ -1,5 +1,6 @@
 import { NgTemplateOutlet } from '@angular/common';
 import { Component } from '@angular/core';
+import { RouterLink } from '@angular/router';
 
 import { parsePairs } from '../../../../core/device-v2/page-widget';
 import { UiIconComponent } from '../icon/ui-icon';
@@ -17,11 +18,11 @@ const COLORS: Readonly<Record<Semantic, string>> = {
 
 // 状态徽章: a state as a dot, a pill or a whole tinted banner.
 // Bound to an event it shows the latest occurrence: its payload (or 已触发),
-// when it happened and how often today, from the card's history.
+// and when this page received it. The bounded history is not a daily total.
 @Component({
   selector: 'app-status-widget',
   standalone: true,
-  imports: [ValueTransitionDirective, UiIconComponent, NgTemplateOutlet],
+  imports: [ValueTransitionDirective, UiIconComponent, NgTemplateOutlet, RouterLink],
   templateUrl: './status-widget.html',
   styleUrls: ['./status-widget.scss'],
   host: {
@@ -34,22 +35,23 @@ export class StatusWidgetComponent extends ReadingWidgetBase {
   get style(): string { return this.options.style ?? 'dot'; }
   get event(): boolean { return this.card.field.role === 'event'; }
   get lastEvent(): HistoryPoint | undefined { return this.event ? this.card.history?.at(-1) : undefined; }
+  get showAlarmInbox(): boolean { return this.event && !!this.card.alarmInbox && !this.lastEvent; }
   get fresh(): boolean { return !!this.lastEvent && Date.now() - this.lastEvent.at < FRESH_MS; }
 
   override get reading(): { text: string; unit: string } {
     if (!this.event) return super.reading;
     const last = this.lastEvent;
-    if (!last) return { text: '尚未触发', unit: '' };
+    if (!last) return { text: '本页暂无记录', unit: '' };
     return last.value === null ? { text: '已触发', unit: '' } : this.describe(last.value);
   }
 
-  // The note line: for an event, when it last happened and how often today.
+  // This is receipt time, not a timestamp measured by the sensor.
   get note(): string {
     const last = this.lastEvent;
     if (!last) return this.options.caption ?? '';
-    const today = new Date().setHours(0, 0, 0, 0);
-    const count = this.card.history!.filter(point => point.at >= today).length;
-    return `${timeOf(last.at)} · 今日 ${count} 次`;
+    const day = new Date(last.at);
+    const prefix = day.toDateString() === new Date().toDateString() ? '' : day.toLocaleDateString('zh-CN') + ' ';
+    return '本页收到 ' + prefix + timeOf(last.at);
   }
 
   // Explicit mapping first, then thresholds, then on/off.

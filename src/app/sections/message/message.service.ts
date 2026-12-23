@@ -179,7 +179,7 @@ export class MessageService {
     return this.nextCursor !== null && !(retry && 'filters' in retry);
   }
 
-  async init(): Promise<void> {
+  async init({ deferList = false } = {}): Promise<void> {
     if (!this.available) return;
     // A cold notification/deep link can arrive before secure session restore.
     const restored = this.dataService.authRestoreCompleted;
@@ -197,7 +197,8 @@ export class MessageService {
     if (this.initialized) return;
     this.captureInitialSession();
     this.initialized = true;
-    if (!this.canRefreshInBackground()) return;
+    // A routed filter chooses its first page after restore and view entry.
+    if (deferList || !this.canRefreshInBackground()) return;
     await this.loadFirst();
   }
 

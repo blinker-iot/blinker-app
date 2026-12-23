@@ -1230,6 +1230,36 @@ describe('DeviceV2Page UI port lifecycle', () => {
     } finally { page.ngOnDestroy(); }
   });
 
+  it('offers the alarm inbox only for a reserved text event on the active owner device', async () => {
+    const context = previewContext();
+    const snap = snapshot();
+    const field = endpoint({ id: 5, key: 'alarm', role: 'event', valueType: 'text', readable: false,
+      writable: false, manifestKind: 2, manifestType: 5 });
+    snap.endpoints.push(field, { ...field, key: 'other', id: 6 });
+    const { page, appActive, port } = harness(snap, undefined, undefined, true, undefined, context);
+    try {
+      const links = () => page.panelCards.filter(c => c.alarmInbox).map(c => c.field.key);
+      await vi.waitFor(() => expect(links()).toEqual(['alarm']));
+      expect(page.panelCards.find(c => c.alarmInbox)?.disabled).toBe(false);
+      page.device.config.isShared = true;
+      expect(links()).toEqual([]);
+      page.device.config.isShared = false;
+      page.device.cloudEnabled = false;
+      expect(links()).toEqual([]);
+      page.device.cloudEnabled = true;
+      field.manifestType = 2;
+      expect(links()).toEqual([]);
+      field.manifestType = 5;
+      appActive.next(false);
+      expect(links()).toEqual([]);
+      appActive.next(true);
+      expect(links()).toEqual(['alarm']);
+      context.host.sessionVersion++;
+      expect(links()).toEqual([]);
+      expect(port.sendCommand).not.toHaveBeenCalled();
+    } finally { page.ngOnDestroy(); }
+  });
+
   it('uses only compatible current endpoint aliases for recent event names', () => {
     const initial = snapshot();
     initial.endpoints.push(endpoint({ id: 5, key: 'alarm', role: 'event', valueType: 'integer',

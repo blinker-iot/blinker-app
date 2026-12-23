@@ -145,6 +145,8 @@ export class MessagePage implements OnInit, DoCheck, OnDestroy {
   private readonly readAttempts = new Map<string, ReadAttempt>();
   private routeMessageId: string | null = null;
   private routeEpoch: number | null = null;
+  private alarmQuery = false;
+  private alarmEntry?: { epoch: number | null; ready: boolean };
   private linkOnEnter?: number;
   private readonly failedLink = signal<FailedNotification | undefined>(undefined);
   private routeSubscription: Subscription | null = null;
@@ -337,9 +339,29 @@ export class MessagePage implements OnInit, DoCheck, OnDestroy {
       }
     });
     this.refreshOnEnter = this.messageService.hasLoaded;
-    const initialization = this.initialize();
+    let initialization: Promise<void> | undefined;
     this.routeSubscription = this.route.queryParamMap.subscribe(params => {
       const messageId = normalizeMessageId(params.get('messageId'));
+      // This is a one-shot list shortcut, never a message action. A notification
+      // owns its route even when an alarm category was included alongside it.
+      const alarm = params.get('category') === DEVICE_ALARM_MESSAGE_CATEGORY && params.getAll('category').length === 1;
+      const enterAlarm = alarm && !this.alarmQuery && !params.has('messageId');
+      this.alarmQuery = alarm;
+      initialization ??= this.initialize(enterAlarm);
+      if (!alarm || params.has('messageId')) this.alarmEntry = undefined;
+      if (enterAlarm) {
+        this.cancelExpiry();
+        this.returnRow = undefined;
+        this.routeMessageId = null;
+        this.resetDetail();
+        const entry = { epoch: this.messageService.restoringSession ? null : this.messageService.sessionEpoch, ready: false };
+        this.alarmEntry = entry;
+        void initialization.then(() => {
+          entry.ready = true;
+          this.openAlarmEntry();
+        });
+        return;
+      }
       if (messageId === this.routeMessageId) return;
 
       this.cancelExpiry();
@@ -361,6 +383,26 @@ export class MessagePage implements OnInit, DoCheck, OnDestroy {
     });
   }
 
+  private openAlarmEntry(): boolean {
+    const entry = this.alarmEntry;
+    if (!entry || !this.visible || this.destroyed) return false;
+    const epoch = entry.epoch ?? this.messageService.restoredSessionEpoch;
+    // Leave the ordinary inbox refresh available when Ionic retained a
+    // shortcut for an account that has since signed out.
+    if (epoch != null && epoch !== this.messageService.sessionEpoch) {
+      this.alarmEntry = undefined;
+      return false;
+    }
+    if (!entry.ready || this.restoreFailed) return true;
+    this.alarmEntry = undefined;
+    if (epoch == null) return false;
+    this.actionError = '';
+    // A routed first page supersedes older list or cursor requests. The
+    // service retains the last good filter and an explicit retry on failure.
+    void this.messageService.loadFirst({ category: DEVICE_ALARM_MESSAGE_CATEGORY, limit: 15 }).catch(() => undefined);
+    return true;
+  }
+
   ionViewWillEnter(): void {
     this.visible = true;
     const link = this.linkOnEnter === this.detailRequestId ? this.currentLink : null;
@@ -369,6 +411,7 @@ export class MessagePage implements OnInit, DoCheck, OnDestroy {
     else this.scheduleExpiry();
     const refresh = this.refreshOnEnter;
     this.refreshOnEnter = true;
+    if (this.openAlarmEntry()) return;
     // Push is optional. Reconcile an existing list on return, without
     // competing with initial load, pagination or notification detail reads.
     if (refresh && !this.destroyed && !this.currentLink && !this.detailItem
@@ -380,6 +423,8 @@ export class MessagePage implements OnInit, DoCheck, OnDestroy {
 
   ionViewWillLeave(): void {
     this.visible = false;
+    this.alarmEntry = undefined;
+    this.alarmQuery = false;
     this.expiryRecovery?.unsubscribe();
     this.deferredRead = undefined;
     this.cancelExpiry();
@@ -401,15 +446,15 @@ export class MessagePage implements OnInit, DoCheck, OnDestroy {
     this.routeSubscription?.unsubscribe();
   }
 
-  private async initialize(): Promise<void> {
+  private async initialize(deferList: boolean): Promise<void> {
     try {
-      await this.messageService.init();
+      await this.messageService.init({ deferList });
     } catch (error) {
       // The service exposes a stable UI-safe error; the page renders it below.
       this.restoreFailed = error instanceof Error && error.message === 'MESSAGE_AUTH_RESTORE_UNAVAILABLE';
       return;
     }
-    if (!this.destroyed && this.visible && !this.messageService.hasLoaded && !this.messageService.loading) {
+    if (!this.destroyed && this.visible && !this.alarmEntry && !this.messageService.hasLoaded && !this.messageService.loading) {
       await this.loadFirst();
     }
   }
@@ -422,9 +467,13 @@ export class MessagePage implements OnInit, DoCheck, OnDestroy {
     this.actionError = '';
     try {
       if (this.restoreFailed) {
-        await this.messageService.init();
+        await this.messageService.init({ deferList: !!this.alarmEntry });
         if (this.destroyed) return;
         this.restoreFailed = false;
+        if (this.alarmEntry) {
+          this.openAlarmEntry();
+          return;
+        }
         if (this.currentLink) {
           await this.openMessageById(this.currentLink);
           return;
@@ -746,6 +795,7 @@ export class MessagePage implements OnInit, DoCheck, OnDestroy {
 
   async selectCategory(category?: 'device_sharing' | 'device_alarm'): Promise<void> {
     if (this.messageService.loading || this.messageService.loadingMore || this.retryBusy) return;
+    this.alarmEntry = undefined;
     this.returnRow = undefined;
     const epoch = this.messageService.sessionEpoch;
     this.actionError = '';

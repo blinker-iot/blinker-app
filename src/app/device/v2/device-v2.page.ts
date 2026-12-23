@@ -1,4 +1,5 @@
 import { Inject } from '@angular/core';
+import { environment } from 'src/environments/environment';
 import { LegacyDeviceThemeService } from '../../core/services/legacy-device-theme.service';
 import type { NativeOriginalContext, OriginalLayoutContext } from '../imported-layout/original-draft';
 import { SessionLayoutPreviews } from './session-layout-previews';
@@ -10,7 +11,7 @@ import { CustomPanelFrameComponent } from '../custom-panel/custom-panel-frame.co
 import type { ChartLookup } from '../imported-layout/original-history';
 import { EndpointHistory } from '../../core/device-v2/endpoint-history';
 import { ClientTimingTrace, clientTimings, clientTimingFailureCode, clientTimingSummary } from '../../core/device-v2/client-timings';
-import { Bbp2ErrorCode, DeviceV2CommandOutcomeUnknownError, DeviceV2RouteError, DeviceV2ValueType } from '../../core/protocol/device-v2';
+import { Bbp2ErrorCode, DeviceV2CommandOutcomeUnknownError, DeviceV2EndpointKind, DeviceV2RouteError, DeviceV2ValueType } from '../../core/protocol/device-v2';
 import { visiblePageWidgets } from '../../core/device-v2/page-layout';
 import { generateAutomaticPageLayout } from '../../core/device-v2/automatic-page-layout';
 import { PageLayoutPanelComponent, type PanelCard, type PanelAction } from './panel/page-layout-panel';
@@ -613,6 +614,20 @@ export class DeviceV2Page implements OnInit, OnChanges, OnDestroy {
     return this.endpointsByKey.get(widget.endpointKey);
   }
 
+  // The cloud broker moves the reserved text alarm to the owner's inbox.
+  // Other events (including a boolean named alarm) use page-local history.
+  private offersAlarmInbox(field: DeviceUiEndpoint): boolean {
+    const config = this.device.config;
+    return field.key === 'alarm' && field.role === 'event' && field.valueType === 'text'
+      && field.manifestKind === DeviceV2EndpointKind.Event && field.manifestType === DeviceV2ValueType.Text
+      && environment.deployment.messages && config.mode === 'bbp2' && this.device.cloudEnabled === true
+      && !config.isShared && !config.isPreview && !config.disabled && !this.customMode && !this.panelEditSession
+      && !this.legacyRecord?.previewOnly && !this.legacyRecord?.snapshot.disabled && !this.savedCanvasReadOnly
+      && !!this.logicalDeviceId && this.host.authenticated && this.historySession === this.host.sessionVersion
+      && this.pageVisible && this.appActive && !this.destroyed
+      && this.snapshot.manifestAccepted && !this.snapshot.accessInvalidated;
+  }
+
   get panelCards(): PanelCard[] {
     const widgets = this.widgets;
     return widgets.flatMap(widget => {
@@ -627,11 +642,13 @@ export class DeviceV2Page implements OnInit, OnChanges, OnDestroy {
         if (widget !== owner) error = '';
       }
 
+      const alarmInbox = !!field && this.offersAlarmInbox(field);
       return field ? [{ widget: { ...widget, title: this.fieldTitle(widget, field) }, field,
+        ...(alarmInbox ? { alarmInbox } : {}),
         value: this.value(field), extras: this.extras(widget),
         history: this.history?.points(field.key),
         display: this.display(field), draft: this.draft(field), error,
-        disabled: !this.readOnly && (this.pending.has(field.key) || !this.canControl || !this.allowedEndpoint(field)),
+        disabled: !alarmInbox && !this.readOnly && (this.pending.has(field.key) || !this.canControl || !this.allowedEndpoint(field)),
         controlScope: this.controlScope, controlAvailable: this.canControl && this.allowedEndpoint(field) }] : [];
     });
   }

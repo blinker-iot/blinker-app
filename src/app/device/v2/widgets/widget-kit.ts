@@ -16,6 +16,8 @@ export interface PanelCard {
   extras?: readonly { field: DeviceUiEndpoint; value: DeviceUiValue | undefined }[];
   // Oldest first. Absent when the host records no history.
   history?: readonly HistoryPoint[];
+  // Only the signed-in owner's live panel may link to account-wide alarms.
+  alarmInbox?: boolean;
 
   display: string;
   draft: string;

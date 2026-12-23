@@ -14,7 +14,8 @@ export class ValueTransitionDirective implements OnChanges, OnDestroy {
   private animation?: Animation;
 
   ngOnChanges(changes: SimpleChanges): void {
-    if (changes['valueTransition'].firstChange || matchMedia('(prefers-reduced-motion: reduce)').matches) return;
+    if (changes['valueTransition'].firstChange || typeof matchMedia !== 'function'
+      || typeof this.element.animate !== 'function' || matchMedia('(prefers-reduced-motion: reduce)').matches) return;
     // Continue the current transition when readings change on consecutive frames.
     if (this.animation?.playState === 'running') return;
 
