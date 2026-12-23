@@ -1,3 +1,4 @@
+import { observePictures, loaded } from './original-picture.testing';
 import { TestBed } from '@angular/core/testing';
 import { DataService } from '../../core/services/data.service';
 import { ImportedLayoutComponent } from './imported-layout';
@@ -93,6 +94,7 @@ describe('original layout paste preview and confirmation', () => {
 });
 
 describe('paste into the real original layout draft', () => {
+  afterEach(() => { vi.unstubAllGlobals(); });
   afterEach(() => { localStorage.clear(); TestBed.resetTestingModule(); });
 
   function fixture() {
@@ -202,6 +204,7 @@ describe('paste into the real original layout draft', () => {
     const f = fixture();
     const paste = new OriginalLayoutPasteComponent();
     paste.confirmed.subscribe(candidate => f.page.applyPastedLayout(candidate));
+    const images = observePictures();
     const openPicture = () => {
       f.page.openBackground();
       const picker = new OriginalBackgroundPickerComponent();
@@ -215,6 +218,7 @@ describe('paste into the real original layout draft', () => {
     const first = openPicture();
     first.custom('https://example.com/garden.jpg');
     first.confirm();
+    loaded(images[0]);
     const chosen = f.page.skin;
     expect(chosen.background.img).toBe('https://example.com/garden.jpg');
     paste.change('{¨config¨{¨background¨{¨img¨¨https://example.com/from-file.jpg¨}}¨dashboard¨|{¨type¨¨tex¨¨key¨¨mode¨¨tex¨¨工作模式¨}÷}');
@@ -229,6 +233,7 @@ describe('paste into the real original layout draft', () => {
     const second = openPicture();
     second.custom('https://example.com/preview.jpg');
     second.applyCustom();
+    loaded(images[1]);
     expect(f.page.skin.background.img).toBe('https://example.com/preview.jpg');
     second.cancel();
     expect(f.page.skin).toEqual(chosen);

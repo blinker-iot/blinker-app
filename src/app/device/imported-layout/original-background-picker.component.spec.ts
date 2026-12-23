@@ -1,8 +1,92 @@
-import { describe, it, expect } from 'vitest';
+import { observePictures, loaded } from './original-picture.testing';
+import { afterEach, describe, it, expect, vi } from 'vitest';
 import { OriginalBackgroundPickerComponent } from './original-background-picker.component';
 import { originalSkin } from './imported-document';
 
 describe('OriginalBackgroundPickerComponent', () => {
+  afterEach(() => { vi.unstubAllGlobals(); vi.useRealTimers(); });
+
+  it('does not replace a good picture when a well-formed address returns HTML, times out or has no pixels', () => {
+    vi.useFakeTimers();
+    const images = observePictures();
+    const c = new OriginalBackgroundPickerComponent();
+    const confirmed = vi.fn();
+    c.confirmed.subscribe(confirmed);
+    c.select('assets/img/bg/2.jpg');
+    c.custom('https://example.org/broken.webp');
+    c.confirm();
+    expect(confirmed).not.toHaveBeenCalled();
+    expect(c.draft.background.img).toBe('assets/img/bg/2.jpg');
+    expect(images[0].referrerPolicy).toBe('no-referrer');
+    images[0].dispatchEvent(new Event('error'));
+    expect(c.customError).toBeTruthy();
+    expect(c.customUrl).toBe('https://example.org/broken.webp');
+    c.confirm();
+    images[1].dispatchEvent(new Event('load'));
+    expect(c.customError).toBeTruthy();
+    c.confirm();
+    vi.advanceTimersByTime(12_000);
+    expect(c.customError).toContain('超时');
+    loaded(images[2]);
+    expect(confirmed).not.toHaveBeenCalled();
+    expect(c.draft.background.img).toBe('assets/img/bg/2.jpg');
+    c.confirm();
+    loaded(images[3]);
+    expect(confirmed).toHaveBeenCalledOnce();
+    expect(c.customError).toBe('');
+  });
+
+  it('drops a pending confirm on edits, preset selection, cancellation or destruction', () => {
+    const images = observePictures();
+    const c = new OriginalBackgroundPickerComponent();
+    const confirmed = vi.fn();
+    c.confirmed.subscribe(confirmed);
+    c.custom('https://example.org/one.png');
+    c.confirm();
+    c.confirm();
+    expect(images).toHaveLength(1);
+    c.custom('https://example.org/two.png');
+    c.confirm();
+    loaded(images[0]);
+    expect(c.checking()).toBe(true);
+    c.select('assets/img/bg/1.jpg');
+    loaded(images[1]);
+    expect(c.draft.background.img).toBe('assets/img/bg/1.jpg');
+    c.custom('https://example.org/three.png');
+    c.confirm();
+    c.cancel();
+    loaded(images[2]);
+    c.custom('https://example.org/four.png');
+    c.confirm();
+    c.ngOnDestroy();
+    loaded(images[3]);
+    expect(confirmed).not.toHaveBeenCalled();
+    expect(c.checking()).toBe(false);
+    expect(c.draft.background.img).toBe('assets/img/bg/1.jpg');
+  });
+
+  it('requires consent before checking the original image and never prints a signed address on failure', () => {
+    const images = observePictures();
+    const c = new OriginalBackgroundPickerComponent();
+    const preview = vi.fn();
+    c.preview.subscribe(preview);
+    c.originalPicture = { ...originalSkin(), background: { img: 'https://example.org/bg?sig=fixture', isFull: true } };
+    c.previewOriginal();
+    expect(images).toHaveLength(0);
+    c.confirmingOriginal = true;
+    c.previewOriginal();
+    images[0].dispatchEvent(new Event('error'));
+    expect(c.customError).toBeTruthy();
+    expect(c.customError + c.customUrl).not.toContain('fixture');
+    expect(preview).not.toHaveBeenCalled();
+    c.confirmingOriginal = true;
+    c.previewOriginal();
+    loaded(images[1]);
+    expect(preview).toHaveBeenCalledOnce();
+    expect(c.usingOriginal).toBe(true);
+    expect(c.customUrl).toBe('');
+  });
+
   it('copies input and emits separate preview/confirmation snapshots', () => {
     const c = new OriginalBackgroundPickerComponent(), input = originalSkin();
     c.skin = input;
@@ -32,7 +116,8 @@ describe('OriginalBackgroundPickerComponent', () => {
   it('previews a custom background without mutating input, and retains the last valid choice on invalid input', () => {
     const c = new OriginalBackgroundPickerComponent(), input = originalSkin();
     c.skin = input;
-    c.custom('https://example.com/background.jpg'); c.applyCustom(); c.position(true); c.style('dark');
+    const images = observePictures();
+    c.custom('https://example.com/background.jpg'); c.applyCustom(); loaded(images[0]); c.position(true); c.style('dark');
     const valid = structuredClone(c.draft);
     expect(input).toEqual(originalSkin());
     expect(valid.background.img).toBe('https://example.com/background.jpg');
@@ -76,8 +161,11 @@ describe('OriginalBackgroundPickerComponent', () => {
     picker.skin = initial;
     const confirmed: typeof initial[] = [];
     picker.confirmed.subscribe(value => confirmed.push(value));
+    const images = observePictures();
     picker.custom('  https://example.com/first.jpg  ');
     picker.confirm();
+    expect(confirmed).toHaveLength(0);
+    loaded(images[0]);
     expect(confirmed[0]).toMatchObject({
       headerStyle: 'dark', background: { img: 'https://example.com/first.jpg', isFull: true },
     });
@@ -87,6 +175,7 @@ describe('OriginalBackgroundPickerComponent', () => {
     picker.style('light');
     picker.custom('https://example.com/second.jpg');
     picker.confirm();
+    loaded(images[1]);
     expect(confirmed[1]).toMatchObject({
       headerStyle: 'light', background: { img: 'https://example.com/second.jpg', isFull: false },
     });
@@ -96,8 +185,10 @@ describe('OriginalBackgroundPickerComponent', () => {
     const picker = new OriginalBackgroundPickerComponent();
     const confirmed: ReturnType<typeof originalSkin>[] = [];
     picker.confirmed.subscribe(value => confirmed.push(value));
+    const images = observePictures();
     picker.custom('https://example.com/photo.jpg');
     picker.applyCustom();
+    loaded(images[0]);
     for (const bad of ['', 'javascript:alert(1)', 'https://user:pass@example.com/bg']) {
       picker.custom(bad);
       picker.confirm();

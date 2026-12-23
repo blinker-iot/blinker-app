@@ -1,4 +1,4 @@
-import { Component, EventEmitter, Input, Output } from '@angular/core';
+import { Component, EventEmitter, Input, OnDestroy, Output, signal } from '@angular/core';
 import { originalSkin, originalBackgroundChoice, checkedOriginalSkin, isOriginalBackgroundImage, isOriginalImagePath, type OriginalSkin } from './imported-document';
 
 export const originalImages = [
@@ -13,7 +13,11 @@ export const originalImages = [
   templateUrl: './original-background-picker.component.html',
   styleUrls: ['./original-background-picker.component.scss'],
 })
-export class OriginalBackgroundPickerComponent {
+export class OriginalBackgroundPickerComponent implements OnDestroy {
+  readonly checking = signal(false);
+  private stopCheck?: () => void;
+  ngOnDestroy(): void { this.stopCheck?.(); }
+
   draft = originalSkin();
   @Input() set skin(value: OriginalSkin) { this.draft = this.copy(value); this.resetAddress(); }
   private source?: OriginalSkin;
@@ -28,10 +32,9 @@ export class OriginalBackgroundPickerComponent {
     return !!this.source && this.draft.background.img === this.source.background.img;
   }
   previewOriginal(): void {
-    if (!this.confirmingOriginal || !this.source) return;
-    this.draft = this.copy(this.source);
-    this.resetAddress();
-    this.emitPreview();
+    if (this.checking() || !this.confirmingOriginal || !this.source) return;
+    this.confirmingOriginal = false;
+    this.checkPicture(this.source, false);
   }
   @Output() preview = new EventEmitter<OriginalSkin>();
   @Output() confirmed = new EventEmitter<OriginalSkin>();
@@ -45,29 +48,69 @@ export class OriginalBackgroundPickerComponent {
     return this.usingOriginal || img.includes('?') || isOriginalImagePath(img) ? '' : img;
   }
   private resetAddress(): void {
+    this.stopCheck?.();
     this.confirmingOriginal = false;
     this.customUrl = this.selectedAddress;
     this.customError = '';
   }
-  custom(value: string): void { this.customUrl = value; this.customError = ''; }
-  private useAddress(): boolean {
+  custom(value: string): void {
+    this.stopCheck?.();
+    this.customUrl = value;
+    this.customError = '';
+  }
+
+  // A well-formed URL may still serve an expired link, an HTML page or corrupt
+  // bytes. Only test a newly requested image, never a stored URL on open.
+  private checkPicture(candidate: OriginalSkin, confirm: boolean): void {
+    if (this.checking()) return;
+    const image = new Image();
+    image.referrerPolicy = 'no-referrer';
+    this.customError = '';
+    this.checking.set(true);
+    const finish = (error?: string) => {
+      if (this.stopCheck !== stop) return;
+      stop();
+      if (error) {
+        this.customError = error;
+        return;
+      }
+      this.draft = this.copy(candidate);
+      this.resetAddress();
+      if (confirm) this.confirmed.emit(this.copy(this.draft));
+      else this.emitPreview();
+    };
+    const deadline = setTimeout(() => finish('图片加载超时，请检查网络或更换地址。'), 10_000);
+    const stop = () => {
+      clearTimeout(deadline);
+      image.onload = image.onerror = null;
+      image.removeAttribute('src');
+      this.stopCheck = undefined;
+      this.checking.set(false);
+    };
+    this.stopCheck = stop;
+    const failed = () => finish('无法显示这张图片，请检查图片地址或换一张。');
+    image.onload = () => image.naturalWidth > 0 && image.naturalHeight > 0 ? finish() : failed();
+    image.onerror = failed;
+    try { image.src = candidate.background.img; } catch { failed(); }
+  }
+
+  private useAddress(confirm: boolean): void {
+    if (this.checking()) return;
     const img = this.customUrl.trim();
     if (!isOriginalBackgroundImage(img)) {
       this.customError = '请输入有效的 http 或 https 图片地址';
-      return false;
+      return;
     }
     // layouter2 starts a new custom picture full-screen with white title text.
     // Replacing a picture keeps the position and title style already chosen.
     const replacing = !!this.draft.background.img;
-    this.draft = this.copy({
+    this.checkPicture({
       ...this.draft,
       headerStyle: replacing ? this.draft.headerStyle : 'dark',
       background: { img, isFull: replacing ? this.draft.background.isFull : true },
-    });
-    this.resetAddress();
-    return true;
+    }, confirm);
   }
-  applyCustom(): void { if (this.useAddress()) this.emitPreview(); }
+  applyCustom(): void { this.useAddress(false); }
   select(img: string): void {
     const option = this.options.find(item => item.img === img);
     if (!option) return;
@@ -82,9 +125,9 @@ export class OriginalBackgroundPickerComponent {
   }
   style(style: 'dark' | 'light'): void { this.draft = this.copy({ ...this.draft, headerStyle: style }); this.emitPreview(); }
   confirm(): void {
-    if (this.confirmingOriginal) return;
+    if (this.confirmingOriginal || this.checking()) return;
     // Preview is optional. Never close with the old picture when the address changed.
-    if ((this.customUrl !== this.selectedAddress || this.customError) && !this.useAddress()) return;
+    if (this.customUrl !== this.selectedAddress || this.customError) return this.useAddress(true);
     this.confirmed.emit(this.copy(this.draft));
   }
   cancel(): void { this.resetAddress(); this.cancelled.emit(); }

@@ -1,3 +1,4 @@
+import { observePictures, loaded } from './original-picture.testing';
 import { TestBed } from '@angular/core/testing';
 import { Subject } from 'rxjs';
 import { AlertController } from '@ionic/angular';
@@ -75,7 +76,7 @@ describe('original Blinker document editing and safe endpoint binding', () => {
     expect(page.canDeactivate()).toBe(true); expect(alerts.create).toHaveBeenCalledTimes(2);
     page.ngOnDestroy();
   });
-  afterEach(() => { localStorage.clear(); TestBed.resetTestingModule(); });
+  afterEach(() => { vi.unstubAllGlobals(); localStorage.clear(); TestBed.resetTestingModule(); });
 
   it.each([{ min: null, max: null }, { min: undefined, max: null }, { min: null, max: undefined }])(
     'saves the previewed read-only gauge scale when clearing inherited bounds %o', bounds => {
@@ -352,6 +353,7 @@ describe('original Blinker document editing and safe endpoint binding', () => {
 
   it.each(['synced', 'pasted'])('loads the %s original HTTPS image only after explicit preview and saves separately', async mode => {
     const { view, root, board, record, key, click, enterEditor, send } = await mountPasteEditor();
+    const images = observePictures();
     const img = 'https://images.example.invalid/old-photo.jpg?private=sample';
     const config = { headerStyle: 'light', background: { img, isFull: true } };
     const layout = { format: 'layouter', data: { ...record.snapshot.layout.data, config } };
@@ -378,7 +380,12 @@ describe('original Blinker document editing and safe endpoint binding', () => {
     expect(address().value).toBe(typed);
     expect(picture()).toBeNull();
     click('.use-original');
+    expect(images).toHaveLength(0);
     click('.preview-original');
+    expect(picture()).toBeNull();
+    expect(images[0].src).toBe(img);
+    loaded(images[0]);
+    view.detectChanges();
     expect(picture()?.getAttribute('src')).toBe(img);
     expect(picture()?.getAttribute('referrerpolicy')).toBe('no-referrer');
     expect(address().value).toBe('');
@@ -389,6 +396,8 @@ describe('original Blinker document editing and safe endpoint binding', () => {
     click('.edit-background');
     click('.use-original');
     click('.preview-original');
+    loaded(images[1]);
+    view.detectChanges();
     click('.popup .actions button:last-child');
     expect(localStorage.getItem(key)).toBeNull();
     click('.save-layout');
@@ -430,6 +439,7 @@ describe('original Blinker document editing and safe endpoint binding', () => {
     view.detectChanges();
     click('.draft-paste .parse-paste');
     const json = root.querySelector<HTMLTextAreaElement>('.draft-paste .parsed-json')!.value;
+    const images = observePictures();
     const custom = 'https://example.invalid/garden.jpg';
     const openBackground = () => {
       click('.edit-background');
@@ -443,6 +453,9 @@ describe('original Blinker document editing and safe endpoint binding', () => {
     click('.draft-paste .confirm-paste');
     expect(board.cells[0].widget.key).toBe('old');
     click('.custom-picture button');
+    expect(board.skin.background.img).toBe('');
+    loaded(images[0]);
+    view.detectChanges();
     expect(board.skin.background.img).toBe(custom);
     click('.popup .actions button:first-child');
     expect(board.skin.background.img).toBe('');
@@ -453,6 +466,10 @@ describe('original Blinker document editing and safe endpoint binding', () => {
     expect(board.cells[0].widget.key).toBe('temp');
     openBackground();
     click('.popup .actions button:last-child');
+    expect(root.querySelector('.popup')).not.toBeNull();
+    loaded(images[1]);
+    view.detectChanges();
+    expect(root.querySelector('.popup')).toBeNull();
     const write = vi.spyOn(localStorage, 'setItem').mockImplementationOnce(() => { throw Error('quota'); });
     try { click('.save-layout'); } finally { write.mockRestore(); }
     expect(board.editing).toBe(true);
