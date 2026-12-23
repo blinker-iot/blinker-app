@@ -2,6 +2,7 @@ import { rememberNewDevice } from '../../../core/services/first-device-guide';
 import { ActivatedRoute } from '@angular/router';
 import { LegacyImportRecord, legacySource } from '../../../core/model/legacy-import.model';
 import { LegacyImportService } from '../../../core/services/legacy-import.service';
+import { legacyAccessRejection } from '../../legacy-device-migration/legacy-access-feedback';
 import { FormsModule } from '@angular/forms';
 import {
   ChangeDetectionStrategy,
@@ -161,6 +162,10 @@ export class BleDeviceGuidePage implements OnDestroy {
   get canStart(): boolean {
     return !this.sourceLoading && this.phase !== 'interrupted' && this.phase !== 'ready' && this.matchesSource() &&
       (!this.source || (!this.replayOnlyId && !this.pendingEnrollments.length));
+  }
+
+  protected get migrationUnavailable(): boolean {
+    return this.isMigration && !this.source && !!this.error;
   }
 
   private matchesSource(): boolean {
@@ -389,15 +394,34 @@ export class BleDeviceGuidePage implements OnDestroy {
     this.phase = 'enrolling';
     this.changeDetector.markForCheck();
 
-    const result = await this.ble.enroll(target, {
-      ...(this.source ? { legacySource: legacySource(this.source), replacePendingLogicalDeviceId: this.replacingPendingId } : {}),
-      displayName: this.deviceName.trim()
-        || this.translate.instant('DEVICE_GUIDE.DEFAULT_DEVICE_NAME'),
-    }, {
-      pendingCredentialSaved: async () => {
-        if (operation !== this.operation || !this.data.auth?.accessToken || !this.matchesSource()) throw Error('BLE_ENROLLMENT_RETIRED');
-      },
-    });
+    let pendingSaved = false;
+    let result: BleDirectEnrollmentResult;
+    try {
+      result = await this.ble.enroll(target, {
+        ...(this.source ? { legacySource: legacySource(this.source), replacePendingLogicalDeviceId: this.replacingPendingId } : {}),
+        displayName: this.deviceName.trim()
+          || this.translate.instant('DEVICE_GUIDE.DEFAULT_DEVICE_NAME'),
+      }, {
+        pendingCredentialSaved: async () => {
+          pendingSaved = true;
+          if (operation !== this.operation || !this.data.auth?.accessToken || !this.matchesSource()) throw Error('BLE_ENROLLMENT_RETIRED');
+        },
+      });
+    } catch (error) {
+      // Before the first grant, this conflict can refer to the selected
+      // board's existing registration, even when the source is still unbound.
+      if (operation === this.operation && this.source && this.matchesSource() && !this.source.logicalDeviceId
+        && !pendingSaved && !this.replacingPendingId && !this.pendingEnrollments.length
+        && error instanceof GatewayHttpError && error.httpStatus === 409 && error.code === 'LEGACY_DEVICE_TARGET_CONFLICT') {
+        this.phase = 'failed';
+        this.candidates = [];
+        this.error = '所选硬件与这份旧设备资料的关联不一致。请核对硬件后重新发现并选择设备，或返回迁入页面核对资料。';
+        this.changeDetector.markForCheck();
+        void this.loadPending(operation);
+        return;
+      }
+      throw error;
+    }
     await this.acceptEnrollment(result, operation);
   }
 
@@ -422,9 +446,19 @@ export class BleDeviceGuidePage implements OnDestroy {
 
   private fail(operation: number, error: unknown): void {
     if (operation !== this.operation) return;
-    console.error('[BLE_DIRECT_ENROLLMENT]', error instanceof Error ? error.message : 'UNKNOWN');
     this.phase = 'failed';
     this.candidates = [];
+    const rejection = this.source && legacyAccessRejection(error);
+    if (rejection) {
+      // Retire only the guide's actions. Do not replace or replay a local
+      // checkpoint until the user has returned and rechecked this source.
+      this.pendingEnrollments = [];
+      this.clearSource();
+      this.error = rejection;
+      this.changeDetector.markForCheck();
+      return;
+    }
+    console.error('[BLE_DIRECT_ENROLLMENT]', error instanceof Error ? error.message : 'UNKNOWN');
     this.cloudIdentityConflict = this.isCloudIdentityConflict(error);
     this.error = this.messageOf(error);
     this.changeDetector.markForCheck();

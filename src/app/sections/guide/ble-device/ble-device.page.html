@@ -116,7 +116,7 @@
       @if (!busy && !pendingEnrollments.length) {
         <p class="method-tip" role="status">本机没有待确认的蓝牙注册，请返回旧设备资料页面查看已注册设备。</p>
       }
-    } @else {
+    } @else if (!migrationUnavailable) {
     <section class="setup-card" aria-labelledby="ble-prepare-heading">
       <h2 id="ble-prepare-heading">{{ 'DEVICE_GUIDE.PREPARE_TITLE' | translate }}</h2>
       <ol class="setup-steps">

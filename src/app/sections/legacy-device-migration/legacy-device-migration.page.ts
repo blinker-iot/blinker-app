@@ -21,12 +21,14 @@ import { LegacyImportService } from '../../core/services/legacy-import.service';
 import { sameSource } from '../../core/services/legacy-layout-preview';
 import { ImportedLayoutComponent } from '../../device/imported-layout/imported-layout';
 import { requestLegacyKey, takeLegacyKeyRequest } from './legacy-key-request';
+import { inactiveOwnerHint } from './legacy-access-feedback';
 
 const ISSUE_LABELS: Record<string, string> = {
   source_unavailable: '来源已不可用，请重新核对旧账号设备归属',
   SOURCE_UNAVAILABLE: '来源已不可用，请重新核对旧账号设备归属',
   LEGACY_DEVICE_CONSUMED: '设备来源已注销，无法重复迁入',
   LEGACY_DEVICE_OWNERSHIP_CONFLICT: '与首次迁入时的账号不一致',
+  LEGACY_DEVICE_OWNER_INACTIVE: inactiveOwnerHint,
   LEGACY_DEVICE_TARGET_UNAVAILABLE: '已接入的设备不可用，请核对状态',
   LEGACY_SAVE_UNAVAILABLE: '暂时无法保存，请稍后重试',
   PARAMETER_OWNERSHIP_UNVERIFIED: '参数归属待核对，内容未迁入',
@@ -141,6 +143,10 @@ export class LegacyDeviceMigrationPage implements OnDestroy {
 
   get conflicts(): number {
     return this.syncResult?.results.filter(r => r.code === 'LEGACY_DEVICE_OWNERSHIP_CONFLICT').length ?? 0;
+  }
+
+  get ownerNotice(): string {
+    return this.syncResult?.results.some(r => r.code === 'LEGACY_DEVICE_OWNER_INACTIVE') ? inactiveOwnerHint : '';
   }
 
   private readonly previewNames = new Map<string, string>();
@@ -650,6 +656,10 @@ export class LegacyDeviceMigrationPage implements OnDestroy {
     if (code === 'LEGACY_DEVICE_OWNERSHIP_CONFLICT') {
       this.preview = undefined;
       return '请使用首次迁入时的新版账号和原点灯 2.0 账号，已迁入的设备可在首页查看。';
+    }
+    if (code === 'LEGACY_DEVICE_OWNER_INACTIVE') {
+      this.preview = undefined;
+      return inactiveOwnerHint;
     }
     if (status === 429) return '验证尝试过于频繁，请稍后重试';
     if (code === 'LEGACY_AUTH_EXPIRED' || code === 'LEGACY_AUTH_INVALID') {

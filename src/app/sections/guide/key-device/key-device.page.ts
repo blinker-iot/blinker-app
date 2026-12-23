@@ -7,6 +7,7 @@ import {
 } from '@angular/core';
 import { ActivatedRoute, Router } from '@angular/router';
 import { takeLegacyKeyRequest } from '../../legacy-device-migration/legacy-key-request';
+import { legacyAccessRejection } from '../../legacy-device-migration/legacy-access-feedback';
 import { LegacyImportRecord, legacySource } from '../../../core/model/legacy-import.model';
 import { LegacyImportService } from '../../../core/services/legacy-import.service';
 import { FormsModule } from '@angular/forms';
@@ -234,6 +235,14 @@ void loop() {
       };
     } catch (error) {
       if (!this.isOperationActive(operationGeneration, sessionEpoch)) return;
+      const rejection = this.source && legacyAccessRejection(error);
+      if (rejection) {
+        this.phase = 'create-blocked';
+        this.createBlockedTitleKey = 'DEVICE_GUIDE.KEY_CREATE_BLOCKED_TITLE';
+        this.keyError = rejection;
+        this.cd.markForCheck();
+        return;
+      }
       this.phase = this.isTerminalV2Error(error)
         || (error instanceof GatewayHttpError && [405, 410].includes(error.httpStatus))
         ? 'create-blocked'

@@ -43,6 +43,78 @@ describe('BleDeviceGuidePage', () => {
     return { ...fixture, id, source, target: page.candidates[0] };
   }
 
+  it.each([
+    [403, 'LEGACY_DEVICE_OWNER_INACTIVE', '核对新版账号'],
+    [409, 'LEGACY_DEVICE_OWNERSHIP_CONFLICT', '首次迁入'],
+    [409, 'LEGACY_DEVICE_TARGET_CONFLICT', '已有其他接入记录'],
+    [409, 'LEGACY_DEVICE_TARGET_UNAVAILABLE', '已关联的设备当前不可用'],
+  ] as const)('stops a rejected migration on %i %s without offering replacement or replay', async (httpStatus, code, hint) => {
+    const f = await migrationCandidate('ble_pending');
+    f.ble.enroll.mockRejectedValueOnce(new GatewayHttpError({ httpStatus, code, message: 'upstream detail' }));
+    await f.page.selectCandidate(f.target);
+    expect(f.page.error).toContain(hint);
+    expect(f.page.error).not.toMatch(/upstream detail|LEGACY_DEVICE_|重新注册/);
+    expect(f.page.canStart).toBe(false);
+    expect(f.page.pendingEnrollments).toEqual([]);
+    expect(f.page.candidates).toEqual([]);
+    await f.page.startDiscovery();
+    await f.page.startDiscovery('ble_pending');
+    await f.page.resumeEnrollment('ble_pending');
+    expect(f.ble.enroll).toHaveBeenCalledOnce();
+    expect(f.ble.discoverProvisioningDevices).toHaveBeenCalledOnce();
+    expect(f.ble.replayPendingCommit).not.toHaveBeenCalled();
+    expect(f.ble.resume).not.toHaveBeenCalled();
+    expect(f.imports.confirmEnrollment).not.toHaveBeenCalled();
+    f.page.ngOnDestroy();
+  });
+
+  it('lets the user reselect hardware after a first intent conflicts, without repeating discovery or registration', async () => {
+    const f = await migrationCandidate();
+    f.ble.enroll.mockRejectedValueOnce(new GatewayHttpError({
+      httpStatus: 409, code: 'LEGACY_DEVICE_TARGET_CONFLICT', message: 'upstream detail',
+    }));
+    await f.page.selectCandidate(f.target);
+    await vi.waitFor(() => expect(f.page.busy).toBe(false));
+    expect(f.page.error).toContain('核对硬件');
+    expect(f.page.error).not.toMatch(/已有其他接入记录|upstream detail/);
+    expect(f.page.canStart).toBe(true);
+    expect(f.page.candidates).toEqual([]);
+    expect(f.ble.pendingEnrollmentLogicalDeviceIds).toHaveBeenLastCalledWith(f.source);
+    expect(f.ble.discoverProvisioningDevices).toHaveBeenCalledOnce();
+    expect(f.ble.enroll).toHaveBeenCalledOnce();
+    expect(f.imports.confirmEnrollment).not.toHaveBeenCalled();
+
+    const next = { ...f.target, device: { deviceId: 'AA:BB:CC:00:00:03', name: 'Other' } };
+    f.ble.discoverProvisioningDevices.mockResolvedValueOnce([next]);
+    await f.page.startDiscovery();
+    expect(f.page.phase).toBe('selecting');
+    await f.page.selectCandidate(f.target);
+    expect(f.ble.enroll).toHaveBeenCalledOnce();
+    await f.page.selectCandidate(next);
+    expect(f.ble.enroll).toHaveBeenCalledTimes(2);
+    expect(f.ble.enroll).toHaveBeenLastCalledWith(next, expect.objectContaining({ legacySource: f.source }), expect.anything());
+    expect(f.page.phase).toBe('ready');
+    expect(f.page.error).toBe('');
+    f.page.ngOnDestroy();
+  });
+
+  it('keeps a target conflict after the first credential checkpoint blocked', async () => {
+    const f = await migrationCandidate();
+    f.ble.enroll.mockImplementationOnce(async (_target, _options, observer) => {
+      await observer.pendingCredentialSaved(f.id);
+      throw new GatewayHttpError({ httpStatus: 409, code: 'LEGACY_DEVICE_TARGET_CONFLICT', message: 'conflict' });
+    });
+    await f.page.selectCandidate(f.target);
+    expect(f.page.canStart).toBe(false);
+    expect(f.page.error).toContain('返回迁入页面');
+    await f.page.startDiscovery();
+    expect(f.ble.discoverProvisioningDevices).toHaveBeenCalledOnce();
+    expect(f.ble.enroll).toHaveBeenCalledOnce();
+    expect(f.ble.replayPendingCommit).not.toHaveBeenCalled();
+    expect(f.imports.confirmEnrollment).not.toHaveBeenCalled();
+    f.page.ngOnDestroy();
+  });
+
   it.each([undefined, 'ble_pending'])('requires an explicit migration choice for one board (replacement %s)', async pending => {
     const f = await migrationCandidate(pending);
     expect(f.page.phase).toBe('selecting');

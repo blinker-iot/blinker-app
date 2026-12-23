@@ -52,6 +52,40 @@ function pendingDetail() {
 }
 
 describe('legacy device automatic import', () => {
+  it('directs an inactive receiving account to the current profile and preserves the successful import and theme picker', async () => {
+    const { data, imports, page: unused, nav } = harness();
+    unused.ngOnDestroy();
+    const saved: LegacyImportRecord = { ...item, sourceCollection: 'devices' };
+    const other = { ...saved, sourceId: 'b'.repeat(24), snapshot: { displayName: '花架' } };
+    const failure = { sourceCollection: 'devices', sourceId: other.sourceId, code: 'LEGACY_DEVICE_OWNER_INACTIVE' };
+    imports.preview.mockResolvedValue({ ...previewPage(null), items: [saved, other], total: 2 });
+    imports.records.next([saved]);
+    imports.sync.mockResolvedValue({ results: [{ record: saved }, failure], nextOffset: null,
+      summary: { total: 2, processed: 2, failed: 1, saved: 1, complete: false, incomplete: 0 } });
+    await TestBed.configureTestingModule({ imports: [LegacyDeviceMigrationPage], providers: [
+      provideRouter([]), provideIonicAngular({ animated: false }),
+      { provide: DataService, useValue: data }, { provide: LegacyImportService, useValue: imports },
+      { provide: NavController, useValue: nav },
+    ] }).compileComponents();
+    const fixture = TestBed.createComponent(LegacyDeviceMigrationPage);
+    const page = fixture.componentInstance;
+    const root: HTMLElement = fixture.nativeElement;
+    page.phone = '13800000000';
+    page.password = 'fixture';
+    await page.sync();
+    fixture.detectChanges();
+    expect(page.conflicts).toBe(0);
+    expect(page.issueText(failure)).toContain('重新登录同一账号');
+    expect(root.querySelector('.ownership-help')?.textContent).toContain('核对新版账号');
+    expect(root.querySelector('.ownership-help a')?.getAttribute('href')).toBe('/home/profile');
+    expect(root.textContent).not.toMatch(/重新填写旧版账号|重新验证并同步|首次迁入|LEGACY_DEVICE_OWNER_INACTIVE/);
+    expect(root.querySelector('.primary')?.textContent).toContain('选择设备并设置主题');
+    expect((await firstValueFrom(page.pickerCards)).all).toEqual([saved]);
+    await page.sync();
+    expect(imports.sync).toHaveBeenCalledOnce();
+    fixture.destroy();
+  });
+
   it('shows the masked receiving profile and explains a partial ownership conflict without hiding the saved card', async () => {
     const { data, imports, page: unused, nav } = harness();
     unused.ngOnDestroy();

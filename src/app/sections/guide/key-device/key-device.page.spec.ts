@@ -231,6 +231,27 @@ describe('KeyDeviceGuidePage DeviceKey V2 flow', () => {
   const pending = { sourceCollection: 'devices' as const, sourceId: 'a'.repeat(24),
     snapshot: { deviceName: 'old', displayName: 'Lamp' } };
 
+  it.each([
+    [403, 'LEGACY_DEVICE_OWNER_INACTIVE', '核对新版账号'],
+    [409, 'LEGACY_DEVICE_OWNERSHIP_CONFLICT', '首次迁入'],
+    [409, 'LEGACY_DEVICE_TARGET_CONFLICT', '已有其他接入记录'],
+    [409, 'LEGACY_DEVICE_TARGET_UNAVAILABLE', '已关联的设备当前不可用'],
+  ] as const)('stops a migrated key request on %i %s without suggesting a new creation', async (httpStatus, code, hint) => {
+    const f = createHarness(pending);
+    f.imports.enrollmentSource.mockResolvedValue(pending);
+    f.deviceService.createDeviceKeyV2.mockRejectedValue(new GatewayHttpError({ httpStatus, code, message: 'upstream detail' }));
+    await f.page.ionViewWillEnter();
+    await f.page.createKeyDevice();
+    expect(f.page.phase).toBe('create-blocked');
+    expect(f.page.showsCreateForm).toBe(false);
+    expect(f.page.keyError).toContain(hint);
+    expect(f.page.keyError).not.toMatch(/upstream detail|LEGACY_DEVICE_|重新创建/);
+    await f.page.createKeyDevice();
+    expect(f.deviceService.createDeviceKeyV2).toHaveBeenCalledOnce();
+    expect(f.deviceService.revealDeviceKeyV2).not.toHaveBeenCalled();
+    expect(f.imports.confirmEnrollment).not.toHaveBeenCalled();
+  });
+
   it('consumes the detail tap once, then uses the normal reveal and waiting device page', async () => {
     const { page, imports, router, dataService, deviceService, navController } = createHarness(pending);
     const info = requestLegacyKey(dataService as any, pending);
