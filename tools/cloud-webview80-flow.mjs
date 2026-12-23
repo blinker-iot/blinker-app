@@ -25,8 +25,9 @@ if (browserPair) args.pop();
 const testExisting = args.at(-1) === '--sharing-existing';
 const legacyPaste = args.at(-1) === '--sharing-paste-legacy';
 const testBookmark = args.at(-1) === '--sharing-bookmark';
-const consolePaste = testBookmark || args.at(-1) === '--sharing-paste-console';
-const autoPaste = consolePaste || legacyPaste || args.at(-1) === '--sharing-paste';
+const chatPaste = ['--sharing-chat', '--sharing-chat-console'].includes(args.at(-1));
+const consolePaste = testBookmark || ['--sharing-paste-console', '--sharing-chat-console'].includes(args.at(-1));
+const autoPaste = chatPaste || consolePaste || legacyPaste || args.at(-1) === '--sharing-paste';
 const testPaste = autoPaste || testExisting || args.at(-1) === '--sharing-preview';
 if (testFirst || testPaste) args.pop();
 const manyWidgets = args.at(-1) === '--ai-large';
@@ -519,6 +520,10 @@ async function openIsolatedTab(context = browser, who = 'owner') {
   await page.evaluateOnNewDocument(language => {
     window.WebSocket = class { constructor() { throw Error('offline fixture'); } };
     window.open = () => null;
+    // Keep the browser fixture completely independent of the workstation clipboard.
+    Object.defineProperty(navigator, 'clipboard', { configurable: true, value: {
+      readText: async () => '', read: async () => [], writeText: async () => undefined,
+    } });
     if (location.origin === 'http://localhost') {
       localStorage.setItem('language', language);
       window.firstTabLabels = [];
@@ -1049,7 +1054,17 @@ try {
         field.value = link;
         field.dispatchEvent(legacy ? new Event('input', { bubbles: true })
           : new InputEvent('input', { bubbles: true, inputType: 'insertFromPaste', data: link }));
-      }, link, legacyPaste);
+      }, chatPaste ? '分享给你：' + link + '。' : link, legacyPaste);
+      if (chatPaste) {
+        result.step = 'a forwarded message must wait for the manual Open button';
+        await page.evaluate(() => new Promise(done => requestAnimationFrame(() => requestAnimationFrame(() => done()))));
+        assert.equal(await page.$eval('ion-alert input', el => el.value), '分享给你：' + link + '。');
+        assert.equal(result.pastePreview, undefined);
+        assert.equal(result.consoleViews, undefined);
+        assert.equal(await page.evaluate(() => location.pathname), '/share-manager');
+        await tap('ion-alert .alert-button:not(.alert-button-role-cancel)');
+        result.chatConfirmed = true;
+      }
     } else {
       result.step = 'type the synthetic link and keep manual confirmation';
       await page.type('ion-alert input', link);
