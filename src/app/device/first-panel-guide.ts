@@ -73,6 +73,14 @@ export class FirstPanelGuideComponent implements OnChanges, OnInit {
 
   start(): void {
     if (this.open || this.pending) return;
+    this.step = 1;
+    this.panel = 'modern';
+    this.home = homeCardStyle();
+    this.result = undefined;
+    // Preserve gesture state during live updates, but start a new walkthrough
+    // in the device's original order, including previews with identical labels.
+    this.tiles = [];
+    this.moved = false;
     this.refreshExamples();
     this.open = true;
   }
@@ -125,6 +133,7 @@ export class FirstPanelGuideComponent implements OnChanges, OnInit {
     const result = this.result;
     this.result = undefined;
     this.open = false;
+    this.pending = false;
     this.closed.emit(result);
   }
 }

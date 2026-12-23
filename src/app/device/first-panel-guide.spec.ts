@@ -191,6 +191,36 @@ describe('first panel after a new device is added', () => {
     }
   });
 
+  it('retires pending on dismissal and restarts a reused guide without stale choices', () => {
+    const panel = new FirstPanelGuideComponent();
+    panel.device = fixtureData().device;
+    panel.originalAvailable = true;
+    const closed = vi.fn();
+    panel.closed.subscribe(closed);
+    panel.start();
+    const initial = panel.tiles.slice();
+    panel.togglePlacement();
+    expect(panel.moved).toBe(true);
+    panel.step = 3;
+    panel.panel = 'legacy';
+    panel.finish(false);
+    expect(panel.pending).toBe(true);
+    panel.start();
+    expect(panel.open).toBe(false); // Do not reopen during the dismissal animation.
+    panel.dismissed();
+    expect(panel.pending).toBe(false);
+    panel.start();
+    expect(panel.open).toBe(true);
+    expect(panel.step).toBe(1);
+    expect(panel.moved).toBe(false);
+    expect(panel.tiles).toEqual(initial);
+    expect(panel.panel).toBe('modern');
+    expect(panel.home).toBe(homeCardStyle());
+    panel.skip();
+    panel.dismissed();
+    expect(closed).toHaveBeenLastCalledWith(undefined);
+  });
+
   it('keeps the animated offline example local and skips without committing either setting', () => {
     const panel = new FirstPanelGuideComponent();
     panel.device = fixtureData().device;
