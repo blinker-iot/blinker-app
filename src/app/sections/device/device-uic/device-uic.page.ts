@@ -775,6 +775,7 @@ export class DeviceUicPage implements OnInit, OnDestroy {
     };
     this.saving = true;
     this.error = '';
+    this.generationNotice = '';
 
     this.render();
 
@@ -845,9 +846,14 @@ export class DeviceUicPage implements OnInit, OnDestroy {
         if (!sameOwner()) return;
       }
       device.subject.next({ key: 'component', value: component, source: 'device-uic' });
-      await this.notice.showToast(switched ? '新界面已应用' : '新版布局已保存，请在设备主题中切换到新版。');
+      // The write is committed. A toast or route failure must not suggest repeating it.
+      const savedMessage = switched ? '新界面已应用' : '新版布局已保存，请在设备主题中切换到新版。';
+      try { await this.notice.showToast(savedMessage); } catch { /* Still open the device page. */ }
       if (!current()) return;
-      await this.nav.navigateRoot(`/device/${encodeURIComponent(this.id)}`);
+      try {
+        if (await this.nav.navigateRoot(`/device/${encodeURIComponent(this.id)}`) !== false) return;
+      } catch { /* The editor is still open. Keep the confirmed save visible here. */ }
+      if (current()) this.generationNotice = switched ? '新界面已应用，请返回设备页查看，无需再次保存。' : savedMessage;
     } catch (error) {
       if (!current()) return;
       const code = (error as { code?: string })?.code;

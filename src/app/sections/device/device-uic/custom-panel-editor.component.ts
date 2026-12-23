@@ -221,15 +221,18 @@ export class CustomPanelEditorComponent implements OnChanges, OnDestroy {
           if (response.length > 2 * 1024 * 1024) throw interfaceGenerationError('INTERFACE_AI_OUTPUT_TOO_LARGE');
 
           const lines = response.split('\n');
-          let first = true;
+          let stageSeen = false;
           let completed: { data: { html: string } } | undefined;
           for (const [index, raw] of lines.entries()) {
             const line = raw.trim();
             if (!line) continue;
             if (completed) throw interfaceGenerationError('INTERFACE_AI_INVALID_RESPONSE');
-            const event = readGenerationEvent(line, index === lines.length - 1, 'custom', first);
-            first = false;
-            if (event.type === 'stage' && (event.mode === undefined || event.mode === 'custom')) continue;
+            const event = readGenerationEvent(line, index === lines.length - 1, 'custom', !stageSeen);
+            // Both agents emit one HTML stage. Older responses can go straight to completion.
+            if (!stageSeen && event.type === 'stage' && event.stage === 'html') {
+              stageSeen = true;
+              continue;
+            }
             if (event.type !== 'complete' || event.mode !== 'custom') {
               throw interfaceGenerationError('INTERFACE_AI_INVALID_RESPONSE');
             }

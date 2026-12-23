@@ -1244,6 +1244,30 @@ describe('QA5 AI component generation original template ownership', () => {
     expect(t.selectModern).not.toHaveBeenCalled();
   });
 
+  it.each(['rejected', 'cancelled'])('keeps the save receipt when navigation is %s', async outcome => {
+    const t = await mount(true);
+    await t.complete(t.click());
+    if (outcome === 'rejected') t.nav.navigateRoot.mockRejectedValueOnce(new Error('navigation'));
+    else t.nav.navigateRoot.mockResolvedValueOnce(false);
+    await t.page.apply();
+    t.fixture.detectChanges();
+    expect(t.writes.save).toHaveBeenCalledOnce();
+    expect(t.page.consoleRevision).toBe(103);
+    expect(t.page.saving).toBe(false);
+    expect(t.page.error).toBe('');
+    expect(t.fixture.nativeElement.textContent).toContain('无需再次保存');
+  });
+
+  it('opens the saved AI panel even when the success toast fails', async () => {
+    const t = await mount(true);
+    await t.complete(t.click());
+    vi.mocked(TestBed.inject(NoticeService).showToast).mockRejectedValueOnce(new Error('toast'));
+    await t.page.apply();
+    expect(t.writes.save).toHaveBeenCalledOnce();
+    expect(t.nav.navigateRoot).toHaveBeenCalledExactlyOnceWith('/device/device-a');
+    expect(t.page.error).toBe('');
+  });
+
   it('Cloud AI adopts through one Console write with aggregate CAS and its actual returned version', async () => {
     const t = await mount(true); await t.complete(t.click());
     const apply = [...t.fixture.nativeElement.querySelectorAll('button.apply-button')].find((button: any) => button.textContent.includes('应用这个界面')) as HTMLButtonElement;

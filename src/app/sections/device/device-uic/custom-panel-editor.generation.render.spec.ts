@@ -127,6 +127,9 @@ describe('QA5 custom editor generation owner and cancellation production templat
 
   it.each([
     ['unknown-before', '{"type":"unexpected"}\n' + complete('<html>new</html>')],
+    ['unknown-stage', '{"type":"stage","mode":"custom","stage":"generate"}\n' + complete('<html>new</html>')],
+    ['missing-stage', '{"type":"stage","mode":"custom"}\n' + complete('<html>new</html>')],
+    ['duplicate-stage', '{"type":"stage","stage":"html"}\n'.repeat(2) + complete('<html>new</html>')],
     ['unknown-after', complete('<html>new</html>') + '\n{"type":"unexpected"}'],
     ['stage-after', complete('<html>new</html>') + '\n{"type":"stage","mode":"custom","stage":"html"}'],
     ['duplicate-complete', complete('<html>new</html>') + '\n' + complete('<html>other</html>')],
@@ -145,7 +148,24 @@ describe('QA5 custom editor generation owner and cancellation production templat
     http.expectNone(API.INTERFACE_WORKFLOW);
   });
 
-  it('accepts stages followed by one final custom completion', () => {
+  it('retains the last generated draft after a duplicated stage and accepts a fresh request', () => {
+    const t = render(), editor = t.f.componentInstance;
+    const stage = '{"type":"stage","mode":"custom","stage":"html","progress":1}\n';
+    t.generate().flush(complete('<html>draft-A</html>')); t.detect();
+    editor.prompt = '保留开关';
+    t.generate().flush(stage + stage + complete('<html>discard</html>')); t.detect();
+    expect(editor.error).toContain('未通过校验');
+    expect(t.preview()).toContain('draft-A');
+    expect(editor.prompt).toBe('保留开关');
+    http.expectNone(API.INTERFACE_WORKFLOW);
+    const retry = t.generate();
+    expect(retry.request.body.html).toContain('draft-A');
+    retry.flush(stage + complete('<html>draft-B</html>')); t.detect();
+    expect(t.preview()).toContain('draft-B');
+    expect(editor.error).toBe('');
+  });
+
+  it('accepts a single stage followed by one final custom completion', () => {
     const t = render();
     t.generate().flush('{"type":"stage","mode":"custom","stage":"html"}\n'
       + complete('<html>new-final</html>') + '\n'); t.detect();
