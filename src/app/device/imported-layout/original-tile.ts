@@ -184,7 +184,11 @@ export class OriginalTileComponent implements DoCheck {
     const state = this.value ?? w?.['swi'] ?? w?.['switch'];
     this.on = state === true || state === 'on' || state === 1;
     if (this.type === 'tim' && typeof state === 'string' && /^[01]{3}$/.test(state)) this.on = state !== '000';
-    if (this.type === 'btn' && this.toggle && this.on) this.label = this.subtitle || this.label;
+    // Both button factories seed t1 with a placeholder. Layouter2 kept
+    // showing t0 when switched on. Only a custom on-label should replace it.
+    if (this.type === 'btn' && this.toggle && this.on && w['t1'] !== '文本2') {
+      this.label = this.subtitle || this.label;
+    }
     const numericControl = this.type === 'ran' || this.numericInput;
     const range = originalRange(w, numericControl || this.type === 'num' ? field : undefined);
     this.min = range?.min ?? 0;

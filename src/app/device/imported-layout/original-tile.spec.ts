@@ -6,6 +6,8 @@ import { DeviceV2EndpointKind, DeviceV2ValueType } from '../../core/protocol/dev
 import { LayouterService } from '../layouter.service';
 import { WidgetButtonComponent } from '../layouter2/widgets/widget-button/widget-button';
 import type { OriginalWidget } from './imported-document';
+import { pastedDraftEntry } from './original-draft';
+import { parseOriginalLayoutPaste } from './original-layout-paste';
 import { OriginalTileComponent } from './original-tile';
 
 @Component({
@@ -99,6 +101,29 @@ describe('imported original Blinker tiles', () => {
     t.set('value', 10);
     expect(range.style.getPropertyValue('--range-percent')).toBe('50%');
     expect(t.host.querySelector<HTMLInputElement>('input[type="range"]')?.disabled).toBe(true);
+    expect(t.command).not.toHaveBeenCalled();
+  });
+
+  it('keeps the master ZIPSON button caption when converted to a switch, unless an on-label is set', () => {
+    // First button of Blinker master IeconfigPage.default. Switching modes
+    // in the original editor changed only mode, retaining the default t1.
+    const zipson = '{¨dashboard¨|{¨type¨¨btn¨¨ico¨¨fal fa-power-off¨¨mode¨É¨t0¨¨点我开关灯¨¨t1¨¨文本2¨¨bg¨É¨cols¨Ë¨rows¨Ë¨key¨¨btn-abc¨´x´Ï´y´Ê¨speech¨|÷¨lstyle¨É}÷}';
+    const { widget } = pastedDraftEntry(parseOriginalLayoutPaste(zipson).document.dashboard[0]);
+    const t = render('btn', { ...widget, mode: 1 }, false);
+    const caption = () => t.host.querySelector('widget-button .content')?.textContent;
+    const face = t.host.querySelector<HTMLButtonElement>('button.face')!;
+    expect(caption()).toBe('点我开关灯');
+    t.set('value', true);
+    expect(face.getAttribute('aria-pressed')).toBe('true');
+    expect(face.getAttribute('aria-label')).toBe('点我开关灯');
+    expect(caption()).toBe('点我开关灯');
+    expect(t.widget['t1']).toBe('文本2');
+    t.set('widget', { ...t.widget, t1: '文本2号灯已开启' });
+    expect(caption()).toBe('文本2号灯已开启');
+    t.set('value', false);
+    expect(caption()).toBe('点我开关灯');
+    t.set('widget', { ...t.widget, type: 'tex', lstyle: 2 });
+    expect(t.host.querySelector('.subtitle')?.textContent).toBe('文本2');
     expect(t.command).not.toHaveBeenCalled();
   });
 
