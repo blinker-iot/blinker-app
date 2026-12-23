@@ -24,7 +24,8 @@ const browserPair = args.at(-1) === '--sharing-pair';
 if (browserPair) args.pop();
 const testExisting = args.at(-1) === '--sharing-existing';
 const legacyPaste = args.at(-1) === '--sharing-paste-legacy';
-const consolePaste = args.at(-1) === '--sharing-paste-console';
+const testBookmark = args.at(-1) === '--sharing-bookmark';
+const consolePaste = testBookmark || args.at(-1) === '--sharing-paste-console';
 const autoPaste = consolePaste || legacyPaste || args.at(-1) === '--sharing-paste';
 const testPaste = autoPaste || testExisting || args.at(-1) === '--sharing-preview';
 if (testFirst || testPaste) args.pop();
@@ -327,16 +328,21 @@ async function intercept(request, who) {
     return ok({ logicalDeviceId: newId, locator: newDevice.locator, credentialVersion: 1, deviceKey: 'A'.repeat(43) });
   }
   if (consolePaste && method === 'POST' && name === '/api/v2/console-links:resolve') {
-    if (result.memberChecks || JSON.parse(request.postData()).token !== pastedCode) return deny();
-    result.memberChecks = 1;
+    if ((result.memberChecks ?? 0) >= (testBookmark ? 2 : 1) || JSON.parse(request.postData()).token !== pastedCode) return deny();
+    result.memberChecks = (result.memberChecks ?? 0) + 1;
     // Public viewers have no grant in their device directory.
     return request.respond({ status: 404, headers, body: JSON.stringify({ status: 404, code: 'DEVICE_NOT_FOUND' }) });
   }
   if (consolePaste && method === 'POST' && name === '/api/v2/console-view-sessions') {
-    if (result.consoleViews || JSON.parse(request.postData()).token !== pastedCode) return deny();
-    result.consoleViews = 1;
+    if ((result.consoleViews ?? 0) >= (testBookmark ? 2 : 1) || JSON.parse(request.postData()).token !== pastedCode) return deny();
+    result.consoleViews = (result.consoleViews ?? 0) + 1;
     return ok({ sessionToken: 'E'.repeat(43), expiresAt: Date.now() + 60000,
       console: { ...panel, name: '多人查看样例', logicalDeviceId: newId } });
+  }
+  if (testBookmark && method === 'DELETE' && name === '/api/v2/console-view-sessions/current') {
+    result.closedViews = (result.closedViews ?? 0) + 1;
+    if (result.closedViews > result.consoleViews) return deny();
+    return ok({});
   }
   if (consolePaste && method === 'GET' && name === '/api/v2/console-view-sessions/current/events') {
     result.streamRequested = true;
@@ -928,6 +934,35 @@ try {
       assert.equal(result.consoleViews, 1);
       assert.equal(result.streamRequested, true);
       assert.equal(result.pastePreview, undefined);
+      if (testBookmark) {
+        const viewer = 'app-shared-console:not(.ion-page-hidden)';
+        const list = 'app-share-manager:not(.ion-page-hidden) .local-bookmarks';
+        result.step = 'offer explicit local-only saving, then cancel removal';
+        await waitVisible(viewer + ' .bookmark-add');
+        assert.equal(!!(await page.$(viewer + ' .bookmark-saved')), false);
+        await tap(viewer + ' .bookmark-add');
+        await waitVisible(viewer + ' .bookmark-saved');
+        await tap(viewer + ' .bookmark-manage');
+        await tap(viewer + ' .bookmark-cancel');
+        await waitVisible(viewer + ' .bookmark-saved');
+        result.step = 'reopen the saved public view without a membership grant';
+        await tap(viewer + ' ion-back-button');
+        await waitText(list + ' a strong', '多人查看样例');
+        await tap(list + ' a.device-row');
+        await waitVisible(viewer + ' .bookmark-saved');
+        assert.equal(result.consoleViews, 2);
+        assert.equal(result.memberChecks, 2);
+        result.step = 'remove the bookmark locally, leaving the current read-only session intact';
+        await tap(viewer + ' .bookmark-manage');
+        await tap(viewer + ' .bookmark-confirm-remove');
+        await waitVisible(viewer + ' .bookmark-add');
+        await waitText(viewer + ' .state', '仅查看');
+        await tap(viewer + ' ion-back-button');
+        await waitVisible(list + ' .empty-state');
+        assert.equal(await page.$(list + ' .device-row'), null);
+        assert.equal(result.pastePreview, undefined);
+        result.bookmark = 'local add, cancel, reopen, confirm removal';
+      }
     } else {
       await waitText('.invitation-page #device-title', '分享预览样例');
       assert.equal(await page.evaluate(() => location.pathname + location.search + location.hash), '/share-invitation');

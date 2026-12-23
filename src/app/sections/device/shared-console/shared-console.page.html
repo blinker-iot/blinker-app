@@ -16,12 +16,6 @@
           </ion-button>
         }
 
-        <ion-button [disabled]="savingBookmark || bookmarked" (click)="addBookmark()"
-          [title]="bookmarked ? '已加入本机列表' : '加入本机列表'"
-          [attr.aria-label]="bookmarked ? '已加入本机列表' : '加入本机列表'">
-          <i [class]="bookmarked ? 'fa-solid fa-bookmark' : 'fa-light fa-bookmark'" aria-hidden="true"></i>
-        </ion-button>
-
         @if (!host.authenticated) {
           <ion-button aria-label="登录查看权限" title="登录查看权限" (click)="login()">
             <i class="fa-light fa-right-to-bracket" aria-hidden="true"></i>
@@ -49,6 +43,37 @@
         <button type="button" class="retry-button" (click)="load()">重新打开</button>
       </section>
     } @else if (console) {
+      @let saved = bookmarked;
+      <section class="bookmark-action" [class.confirming]="saved && confirmingRemoval" aria-label="本机收藏">
+        <div aria-live="polite" aria-atomic="true">
+          @if (saved && confirmingRemoval) {
+            <strong>移除本机收藏？</strong>
+            <p class="bookmark-hint">只移除这台手机上的收藏，不影响其他人查看。</p>
+          } @else {
+            <strong [class.bookmark-saved]="saved">{{ saved ? '已加入本机收藏' : '多人分享 · 仅查看' }}</strong>
+            <p class="bookmark-hint">收藏只保存在本机，不会加入账号共享。</p>
+          }
+        </div>
+        @if (bookmarks.loading()) {
+          <ion-spinner name="crescent" aria-label="正在读取本机收藏" />
+        } @else if (bookmarks.error()) {
+          <button type="button" (click)="bookmarks.load()">重试读取收藏</button>
+        } @else if (!saved) {
+          <button type="button" class="bookmark-add" [disabled]="savingBookmark" (click)="saveBookmark(true)">
+            {{ savingBookmark ? '正在保存…' : '加入本机收藏' }}
+          </button>
+        } @else if (confirmingRemoval) {
+          <div class="bookmark-options">
+            <button type="button" class="bookmark-cancel" [disabled]="savingBookmark" (click)="confirmingRemoval = false; bookmarkError = ''">取消</button>
+            <button type="button" class="bookmark-confirm-remove" [disabled]="savingBookmark" (click)="saveBookmark(false)">
+              {{ savingBookmark ? '正在移除…' : '确认移除' }}
+            </button>
+          </div>
+        } @else {
+          <button type="button" class="bookmark-manage" [disabled]="savingBookmark" (click)="confirmingRemoval = true">移除收藏</button>
+        }
+      </section>
+
       @if (bookmarkError) { <p class="notice error" role="alert">{{ bookmarkError }}</p> }
 
       @if (customPanel) {
