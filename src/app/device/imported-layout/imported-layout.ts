@@ -12,13 +12,13 @@ import { configList, widgetList } from '../layouter2/widgets/config';
 import { checkedOriginalSkin, originalBackgroundChoice, originalSkin, type OriginalSkin, readOriginalDocument, type OriginalDocument, type OriginalWidget } from './imported-document';
 import { acceptsOriginalCommand, canUseOriginalControl, originalField, type ImportedCommand } from './original-binding';
 import {
-  entriesOf, originalDraftKey, originalLinkedBlankDraftKey, originalPendingDraftKey, pastedDraftEntry,
+  entriesOf, originalDraftKey, originalLinkedBlankDraftKey, originalPendingDraftKey,
   restoreOriginalDraft, restoreOriginalSkin, storeOriginalDraft, type DraftEntry, type OriginalLayoutContext,
 } from './original-draft';
 import { OriginalAiStudioComponent } from './original-ai-studio.component';
 import { originalAiArrangement, originalAiDraft, originalAiTiles } from './original-ai-layout';
 import { hasNumericInput, originalRange, originalRangeSettings } from './original-range';
-import { OriginalLayoutPasteComponent } from './original-layout-paste.component';
+import { OriginalLayoutPasteComponent, pastedCells } from './original-layout-paste.component';
 import { markOriginalEditing } from '../../sections/device/device-uic/original-layout-editing';
 import { AlertController } from '@ionic/angular';
 import type { OriginalLayoutPaste } from './original-layout-paste';
@@ -304,7 +304,7 @@ export class ImportedLayoutComponent implements OnChanges, OnDestroy {
   applyPastedLayout(paste: OriginalLayoutPaste, session = this.editSession): void {
     if (session !== this.editSession || !this.original || !this.canPasteInEditor
       || this.form || this.studio || this.choosingSkin) return;
-    this.cells = paste.document.dashboard.map(widget => cell(pastedDraftEntry(widget)));
+    this.cells = pastedCells(paste);
     this.clearedDraft = !this.cells.length;
     this.originalPicture = originalBackgroundChoice(paste.document.config) ?? originalBackgroundChoice(this.original.config);
     this.generatedScope = undefined;

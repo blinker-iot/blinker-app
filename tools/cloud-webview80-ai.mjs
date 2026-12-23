@@ -165,6 +165,8 @@ export function createPreviewFixture({ panel, id, fixtures, api, manyWidgets = f
     await tap(inline + ' summary');
     await page.type(inline + ' .paste-source', draft);
     await tap(inline + ' .parse-paste');
+    await has(inline + ' .paste-canvas app-original-board', '待确认温度');
+    await tap(inline + ' .paste-list summary');
     await has(inline + ' ul', '待确认温度');
     await tap(editor + ' .generate-layout');
     result.step = 'warn before replacing a pending ZIPSON draft';
@@ -173,6 +175,7 @@ export function createPreviewFixture({ panel, id, fixtures, api, manyWidgets = f
     await tap(editor + ' .cancel-replace');
     result.step = 'return from original studio without clearing the draft';
     await tap(editor + ' .cancel-layout[aria-label="返回编辑"]');
+    await has(inline + ' .paste-canvas app-original-board', '待确认温度');
     await has(inline + ' ul', '待确认温度');
     assert.equal(await page.$eval(inline + ' .paste-source', e => e.value), draft);
     await has(editor + ' app-original-board', '旧读数1');

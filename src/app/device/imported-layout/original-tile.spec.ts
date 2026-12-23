@@ -17,7 +17,7 @@ import { OriginalTileComponent } from './original-tile';
     <button type="button" class="rename" (click)="editable['t1'] = '已开启'">更名</button>
     <button type="button" class="restyle" (click)="editable.lstyle = 3">更换样式</button>`,
 })
-class EditingHost {
+class EditingHostComponent {
   editable: OriginalWidget = {
     type: 'btn', key: 'lamp', x: 0, y: 1, cols: 4, rows: 2, lstyle: 0, mode: 1, t0: '照明',
   };
@@ -28,7 +28,7 @@ describe('imported original Blinker tiles', () => {
   beforeEach(async () => {
     vi.clearAllMocks();
     await TestBed.configureTestingModule({
-      imports: [OriginalTileComponent, EditingHost],
+      imports: [OriginalTileComponent, EditingHostComponent],
       providers: [
         { provide: LayouterService, useValue: { send: globalSend } },
         { provide: NativeService, useValue: { vibrate } },
@@ -47,7 +47,7 @@ describe('imported original Blinker tiles', () => {
     });
     const fixture = TestBed.createComponent(OriginalTileComponent);
     const command = vi.fn();
-    fixture.componentInstance.command.subscribe(command);
+    fixture.componentInstance.tileCommand.subscribe(command);
     function set(name: string, next: unknown) {
       fixture.componentRef.setInput(name, next);
       fixture.detectChanges();
@@ -128,11 +128,11 @@ describe('imported original Blinker tiles', () => {
   });
 
   it('updates the preview as the editor changes a widget in place', () => {
-    const fixture = TestBed.createComponent(EditingHost);
+    const fixture = TestBed.createComponent(EditingHostComponent);
     fixture.detectChanges();
     const root = fixture.nativeElement as HTMLElement;
     const command = vi.fn();
-    fixture.debugElement.query(By.directive(OriginalTileComponent)).componentInstance.command.subscribe(command);
+    fixture.debugElement.query(By.directive(OriginalTileComponent)).componentInstance.tileCommand.subscribe(command);
     expect(root.querySelector('widget-button .content')?.textContent).toBe('照明');
     root.querySelector<HTMLButtonElement>('.rename')!.click();
     fixture.detectChanges();

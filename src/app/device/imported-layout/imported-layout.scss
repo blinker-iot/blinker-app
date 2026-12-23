@@ -127,10 +127,11 @@ nav {
   }
   .hint, .device-info { background: #f5f5f5; }
   .hint { padding: 10px; border-radius: 5px; }
-  .device-info { position: relative; padding: 0 16px 20px; }
+  .device-info { position: relative; padding: 0 max(18px, var(--ion-safe-area-right, 0px)) 20px max(18px, var(--ion-safe-area-left, 0px)); }
   [hidden] { display: none !important; }
 }
 @media (max-width: 340px) {
+  .device-page .device-info { padding-inline: 5vw; }
   .device-page .device-box { padding-top: 4px; padding-inline: 5vw; }
   .device-page .device-bg:not(.full) { padding-bottom: calc(22.5% + 37.25px + var(--legacy-top)); }
 }

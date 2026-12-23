@@ -98,7 +98,7 @@ export class OriginalTileComponent implements DoCheck {
   @Input() chartEditing = false;
   @Input() interactive = false;
   @Input() controlScope = '';
-  @Output() readonly command = new EventEmitter<unknown>();
+  @Output() readonly tileCommand = new EventEmitter<unknown>();
 
   readonly displayDevice = { data: { display: {} } };
   type = '';
@@ -259,7 +259,7 @@ export class OriginalTileComponent implements DoCheck {
   }
 
   press(): void {
-    if (this.enabled && this.type === 'btn') this.command.emit(this.toggle ? !this.on : null);
+    if (this.enabled && this.type === 'btn') this.tileCommand.emit(this.toggle ? !this.on : null);
   }
 
   editNumber(): void {
@@ -286,7 +286,7 @@ export class OriginalTileComponent implements DoCheck {
     if (commit && this.endpoint && !acceptsOriginalCommand(this.widget, this.endpoint, value)) return;
     if (!commit && this.endpoint) this.binding.draft = value;
     if (!commit || !this.endpoint) this.display = { ...this.display, val: value };
-    if (commit) this.command.emit(value);
+    if (commit) this.tileCommand.emit(value);
   }
 
   adjust(direction: 1 | -1): void {
@@ -307,13 +307,13 @@ export class OriginalTileComponent implements DoCheck {
     event.preventDefault();
     event.stopPropagation();
     if (this.enabled && this.type === 'inp' && !this.numericInput && typeof draft === 'string' && draft.trim()) {
-      this.command.emit(draft);
+      this.tileCommand.emit(draft);
     }
   }
 
   chooseColor(hex: string): void {
     if (this.enabled && this.type === 'col' && /^#[a-f0-9]{6}$/i.test(hex)) {
-      this.command.emit(parseInt(hex.slice(1), 16));
+      this.tileCommand.emit(parseInt(hex.slice(1), 16));
     }
   }
 }

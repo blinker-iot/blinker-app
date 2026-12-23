@@ -4,7 +4,7 @@ import { DataService } from '../../core/services/data.service';
 import { ImportedLayoutComponent } from './imported-layout';
 import { originalDraftKey } from './original-draft';
 import { OriginalBackgroundPickerComponent } from './original-background-picker.component';
-import { OriginalLayoutPasteComponent } from './original-layout-paste.component';
+import { OriginalLayoutPasteComponent, pastedCells } from './original-layout-paste.component';
 import { parseOriginalLayoutPaste } from './original-layout-paste';
 import { OriginalTileComponent } from './original-tile';
 
@@ -46,6 +46,60 @@ describe('original layout paste preview and confirmation', () => {
     expect(t.root.querySelector('.confirm-paste')).toBeNull();
     expect(t.root.querySelector<HTMLTextAreaElement>('.parsed-json')!.value).toBe(json.value);
     expect(localStorage.length).toBe(0);
+  });
+
+  it('draws a read-only ZIPSON board using the exact editor projection and discards it on cancel', async () => {
+    const t = await mount();
+    const layout = '{¨dashboard¨|{¨type¨¨tex¨¨key¨¨temp¨¨t0¨¨当前温度¨¨cols¨Í¨rows¨Ê´x´É´y´É}÷}';
+    t.input(layout); t.click('.parse-paste');
+    const board = t.root.querySelector('.paste-canvas app-original-board')!;
+    expect(board.hasAttribute('inert')).toBe(true);
+    expect(board.querySelector('gridster-item')).not.toBeNull();
+    expect(board.querySelector('.original-handle')).toBeNull();
+    const preview = t.fixture.componentInstance.previewCells;
+    expect(preview).toEqual(pastedCells(parseOriginalLayoutPaste(layout)));
+    expect(preview[0].grid).toMatchObject({ x: 0, y: 0, cols: 4, rows: 1 });
+    preview[0].grid.x = 3;
+    expect(t.fixture.componentInstance.candidate?.document.dashboard[0].x).toBe(0);
+    t.click('.cancel-paste');
+    expect(t.root.querySelector('.paste-canvas')).toBeNull();
+    expect(t.fixture.componentInstance.previewCells).toEqual([]);
+    expect(t.confirmed).not.toHaveBeenCalled();
+    expect(t.fixture.componentInstance.source).toBe(layout);
+    expect(localStorage.length).toBe(0);
+  });
+
+  it('excludes old data, external artwork and command payloads before drawing, and clears on the first edit', async () => {
+    const t = await mount();
+    const image = 'https://example.invalid/picture.jpg';
+    t.fixture.componentRef.setInput('skin', { background: { img: image, isFull: true } });
+    t.input(JSON.stringify({ config: { background: { img: image } }, dashboard: [
+      { type: 'img', key: 'photo', list: [{ url: image }], cols: 4, rows: 2, x: 0, y: 0 },
+      { ...pasted.dashboard[0], x: 4, state: true, val: 127, cmd: 'old-command' },
+    ] }));
+    t.click('.parse-paste');
+    const preview = t.root.querySelector<HTMLElement>('.paste-canvas')!;
+    expect(preview.querySelector('img[src^="http"]')).toBeNull();
+    expect(JSON.stringify(t.fixture.componentInstance.previewCells)).not.toContain(image);
+    expect(t.fixture.componentInstance.previewCells[1].widget).not.toHaveProperty('val');
+    expect(t.fixture.componentInstance.previewCells[1].widget).not.toHaveProperty('cmd');
+    expect(t.fixture.componentInstance.previewCells[1].widget).not.toHaveProperty('state');
+    t.input('changed');
+    expect(t.root.querySelector('.paste-canvas')).toBeNull();
+    expect(t.root.querySelector('.confirm-paste')).toBeNull();
+    expect(t.confirmed).not.toHaveBeenCalled();
+  });
+
+  it('warns before clearing a board and retains the draft until explicit confirmation', async () => {
+    const t = await mount();
+    t.input('[]'); t.click('.parse-paste');
+    expect(t.root.querySelector('.paste-canvas')).toBeNull();
+    expect(t.root.querySelector('.paste-warning')?.textContent).toContain('清空组件草稿');
+    expect(t.root.querySelector('.confirm-paste')?.textContent).toContain('确认清空');
+    expect(t.confirmed).not.toHaveBeenCalled();
+    t.click('.confirm-paste');
+    expect(t.confirmed).toHaveBeenCalledOnce();
+    expect(t.confirmed.mock.calls[0][0].document.dashboard).toEqual([]);
   });
 
   it('keeps the decoded JSON when cancelling, without emitting a replacement', async () => {

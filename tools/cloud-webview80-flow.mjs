@@ -1137,7 +1137,7 @@ try {
     const info = detail + ' .device-info:not([hidden])';
     const title = first.snapshot.displayName;
     const picked = 'ion-modal .sheet a.source';
-    const oldBoard = detail + ' app-original-board';
+    const oldBoard = detail + ' .device-box > app-original-board';
     result.step = 'migration profile';
     await tap('ion-tab-button[tab=profile]');
     await tap('.profile-menu-group button .fa-file-import');
@@ -1176,15 +1176,67 @@ try {
     const paste = info + ' app-original-layout-paste';
     const draft = '{¨dashboard¨|{¨type¨¨tex¨¨key¨¨temp¨¨t0¨¨当前温度¨¨cols¨Í¨rows¨Ê´x´É´y´É}÷}';
     await tap(paste + ' summary');
+    // Original 2.0 entry example, including ZIPSON back-references, not translated JSON.
+    const sample = '{¨config¨{¨headerColor¨¨transparent¨¨headerStyle¨¨light¨¨background¨{¨img¨¨assets/img/headerbg.jpg¨¨isFull¨«}}¨dashboard¨|{¨type¨¨btn¨¨ico¨¨fal fa-power-off¨¨mode¨É¨t0¨¨点我开关灯¨¨t1¨¨文本2¨¨bg¨É¨cols¨Ë¨rows¨Ë¨key¨¨btn-abc¨´x´Ï´y´Ê¨speech¨|÷¨lstyle¨É}{ßA¨tex¨ßF¨blinker入门示例¨ßHßIßJËßC´´ßKÍßLÊßM¨tex-272¨´x´É´y´ÉßO|÷ßPÊ¨clr¨¨#FFF¨}{ßA¨num¨ßF¨点击按键¨ßC¨fal fa-comment-dots¨ßT¨#389BEE¨¨min¨É¨max¨¢1c¨uni¨´次´ßJÉßKËßLËßM¨num-abc¨´x´É´y´ÊßO|÷}{ßAßBßC¨fal fa-pencil-alt¨ßEÉßF¨点我计数¨ßHßIßJÉßKËßLËßM¨btn-123¨´x´Í´y´ÊßO|÷ßPÉßT¨#595959¨}÷}';
+    const pastedBoard = paste + ' .paste-canvas app-original-board';
+    await page.type(paste + ' .paste-source', sample);
+    await tap(paste + ' .parse-paste');
+    await waitText(pastedBoard, '点我开关灯');
+    const tileGeometry = async board => {
+      await page.waitForFunction(s => {
+        const tiles = document.querySelectorAll(s + ' gridster-item');
+        return tiles.length === 4 && Array.from(tiles).every(node => node.offsetWidth && node.offsetHeight);
+      }, {}, board);
+      return page.$eval(board, root => {
+        const origin = root.getBoundingClientRect();
+        return Array.from(root.querySelectorAll('gridster-item'), node => {
+          const rect = node.getBoundingClientRect();
+          return [node.dataset.key, ...[rect.left - origin.left, rect.top - origin.top, rect.width, rect.height].map(Math.round)];
+        });
+      });
+    };
+    const sampleGeometry = await tileGeometry(pastedBoard);
+    assert.deepEqual(sampleGeometry.map(tile => tile[0]), ['btn-abc', 'tex-272', 'num-abc', 'btn-123']);
+    assert.equal(sampleGeometry[0][1] > sampleGeometry[3][1], true);
+    assert.equal(sampleGeometry[1][2] < sampleGeometry[3][2], true);
+    await tap(paste + ' .confirm-paste');
+    await waitText(oldBoard, '点我开关灯');
+    assert.deepEqual(await tileGeometry(oldBoard), sampleGeometry);
+    await tap(detail + ' .cancel-layout');
+    await waitForOriginal();
+    result.pasteSample = sampleGeometry;
+    await tap(detail + ' button.more');
+    await tap(detail + ' .original-menu button:last-child');
+    await tap(paste + ' summary');
     await page.type(paste + ' .paste-source', draft);
     await tap(paste + ' .parse-paste');
+    const boundsOfTile = async board => {
+      await page.waitForFunction(s => {
+        const tile = document.querySelector(s + ' gridster-item');
+        return tile && tile.offsetWidth > 0 && tile.offsetHeight > 0;
+      }, {}, board);
+      return page.$eval(board, b => {
+        const tile = b.querySelector('gridster-item').getBoundingClientRect();
+        return [b.offsetWidth, Math.round(tile.width), Math.round(tile.height)];
+      });
+    };
+    await waitText(pastedBoard, '当前温度');
+    assert.equal(await page.$eval(pastedBoard, b => b.hasAttribute('inert') && !b.querySelector('.original-handle')), true);
+    assert.equal(stats.create, 0);
+    await tap(paste + ' .paste-list summary');
     await waitText(paste + ' ul', '当前温度');
     await tap(paste + ' .cancel-paste');
     assert.equal(!!(await page.$(paste + ' .confirm-paste')), false);
+    assert.equal(await page.$(pastedBoard), null);
     assert.equal(await page.$eval(paste + ' .paste-source', el => el.value), draft);
     await tap(paste + ' .parse-paste');
+    await waitText(pastedBoard, '当前温度');
+    const beforePaste = await boundsOfTile(pastedBoard);
     await tap(paste + ' .confirm-paste');
     await waitText(oldBoard, '当前温度');
+    const afterPaste = await boundsOfTile(oldBoard);
+    assert.deepEqual(afterPaste, beforePaste);
+    result.pasteTile = afterPaste;
     await tap(detail + ' .cancel-layout');
     await waitForOriginal();
     await tap(detail + ' button.more');
@@ -1200,6 +1252,10 @@ try {
     const replacement = draft.replace('当前温度', '待确认温度');
     await page.type(inline + ' .paste-source', replacement);
     await tap(inline + ' .parse-paste');
+    await waitText(inline + ' .paste-canvas app-original-board', '待确认温度');
+    await waitText(oldBoard, '当前温度');
+    assert.deepEqual(await boundsOfTile(inline + ' .paste-canvas app-original-board'), beforePaste);
+    await tap(inline + ' .paste-list summary');
     await waitText(inline + ' ul', '待确认温度');
     await tap(inline + ' summary');
     await tap(detail + ' .save-layout');

@@ -68,7 +68,7 @@
     <div class="device-info" [hidden]="!infoOpen">
       <button type="button" class="close-info" (click)="closeInfo()">返回界面</button>
       @if (canPasteFromInfo) {
-        <app-original-layout-paste (confirmed)="pasteFromInfo($event)" />
+        <app-original-layout-paste [skin]="skin" [offline]="devicePage && !connected" (confirmed)="pasteFromInfo($event)" />
       }
       <ng-content select="[originalInfo]" />
     </div>
@@ -124,7 +124,7 @@
       @let suspended = !!form || !!choosingSkin || !!studio;
       @for (session of [editSession]; track session) {
         <fieldset class="draft-paste" [hidden]="suspended" [disabled]="suspended">
-          <app-original-layout-paste (confirmed)="applyPastedLayout($event, session)" />
+          <app-original-layout-paste [skin]="skin" [offline]="devicePage && !connected" (confirmed)="applyPastedLayout($event, session)" />
         </fieldset>
       }
     }
