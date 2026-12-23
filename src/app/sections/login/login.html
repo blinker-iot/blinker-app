@@ -82,8 +82,9 @@
             }
           </div>
         }
-      } @else if (canRestoreSession && !wechatNeedsBinding) {
+      } @else if ((canRestoreSession || canRetryProfile) && !wechatNeedsBinding) {
         <button type="button" class="retry-session" [disabled]="socialPending" (click)="restoreSession()">
+          @if (canRetryProfile) { <i class="fa-light fa-cloud-exclamation" aria-hidden="true"></i> }
           {{ 'ACCOUNT.RETRY_SESSION' | translate }}
         </button>
       }

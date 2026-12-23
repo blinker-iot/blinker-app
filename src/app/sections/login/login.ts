@@ -4,7 +4,8 @@ import { emailSuggestions } from './email-suggestions';
 import { wechatAvailability } from './social-login-availability';
 import { returnAfterLogin } from '../../core/services/login-return';
 import { ActivatedRoute } from '@angular/router';
-import { Subscription } from 'rxjs';
+import { HttpErrorResponse } from '@angular/common/http';
+import { Subscription, TimeoutError } from 'rxjs';
 
 import {
   ChangeDetectorRef,
@@ -28,7 +29,8 @@ import {
 
 import { UserService } from 'src/app/core/services/user.service';
 import { AuthService, LoginGuard } from 'src/app/core/services/auth.service';
-import { captureAuthSessionScope, isAuthSessionScopeCurrent } from '../../core/services/auth-session-scope';
+import { captureAuthSessionScope, getAuthSessionBinding, isAuthSessionScopeCurrent } from '../../core/services/auth-session-scope';
+import { GatewayHttpError } from '../../core/model/response.model';
 import { CONFIG } from 'src/app/configs/app.config';
 import { getServiceRegion } from 'src/app/configs/service-region.config';
 import { DocPage } from 'src/app/core/pages/doc/doc.page';
@@ -45,10 +47,17 @@ const CODE_COOLDOWN_MS = 60_000;
 const SMS_VALIDITY_SECONDS = 300;
 type CodeMethod = 'phone' | 'email';
 type LoginRequest = {
-  provider: CodeMethod | 'wechat' | 'github' | 'bindWechat' | 'bindEmail' | 'skipEmail' | 'restore';
+  provider: CodeMethod | 'wechat' | 'github' | 'bindWechat' | 'bindEmail' | 'skipEmail' | 'restore' | 'profile';
   epoch: number;
   resume?: () => void;
 };
+
+function canRetryProfileRead(error: unknown): boolean {
+  if (error instanceof TimeoutError) return true;
+  const transient = [0, 408, 502, 503, 504];
+  if (error instanceof GatewayHttpError) return error.retryAfterSeconds == null && transient.includes(error.httpStatus);
+  return error instanceof HttpErrorResponse && !error.headers.has('Retry-After') && transient.includes(error.status);
+}
 
 @Component({
   selector: 'app-login',
@@ -183,6 +192,7 @@ export class LoginPage implements OnDestroy {
 
   private loginRequest?: LoginRequest;
   private loadingRequest?: LoginRequest;
+  private profileFailure?: { epoch: number; cause: unknown };
   choosingEmail = false;
   get socialPending(): boolean { return !!this.loginRequest || this.sendingCode; }
   // Keep code login available during a native WeChat preflight, including a hung plugin.
@@ -253,6 +263,15 @@ export class LoginPage implements OnDestroy {
       // A browser callback can finish on the existing /login route. Navigating
       // to that same route after expiry may never trigger another Ionic entry.
       subscriptions.add(this.dataService.authDataChanged.subscribe(() => this.showExpiryIfNeeded()));
+      // The GitHub callback can commit credentials before the first /me read fails.
+      // Keep a cached error tied to that login even across Ionic page re-entry.
+      subscriptions.add(this.dataService.userLoadError?.subscribe(cause => {
+        if (cause !== this.profileFailure?.cause) {
+          this.profileFailure = canRetryProfileRead(cause) && this.currentProfileSession() && !this.dataService.auth?.uuid
+            ? { epoch: this.dataService.sessionEpoch, cause } : undefined;
+        }
+        this.cd.markForCheck();
+      }));
       this.showExpiryIfNeeded();
     }
     this.syncCountdown();
@@ -525,6 +544,7 @@ export class LoginPage implements OnDestroy {
   async loginWithGithub(): Promise<void> {
     if (!this.canPresent || this.socialPending || this.emailNeedsWechatBinding || this.wechatNeedsBinding) return;
     if (this.registering) return;
+    if (this.canRetryProfile) return this.restoreSession();
     if (!this.authService.githubLoginSupported) {
       this.socialMessage = 'ACCOUNT.GITHUB_NATIVE_ONLY';
       this.cd.markForCheck();
@@ -584,10 +604,23 @@ export class LoginPage implements OnDestroy {
     return this.dataService.canRetryAuthRestore;
   }
 
+  private currentProfileSession(): boolean {
+    const auth = this.dataService.auth;
+    const binding = auth && getAuthSessionBinding(auth);
+    return !!binding && this.dataService.isAuthCommitted && this.authService.isLogin()
+      && binding.isCurrent() && isAuthSessionScopeCurrent(binding.scope);
+  }
+
+  get canRetryProfile(): boolean {
+    return !!this.profileFailure && this.profileFailure.epoch === this.dataService.sessionEpoch
+      && !this.dataService.auth?.uuid && this.currentProfileSession();
+  }
+
   async restoreSession(): Promise<void> {
-    if (!this.canPresent || !this.canRestoreSession || this.socialPending
+    if (!this.canPresent || this.socialPending || this.registering
       || this.emailNeedsWechatBinding || this.wechatNeedsBinding) return;
-    await this.submitLogin('restore');
+    if (this.canRetryProfile) await this.submitLogin('profile');
+    else if (this.canRestoreSession) await this.submitLogin('restore');
   }
 
   private cancelPendingLogin(): void {
@@ -639,6 +672,17 @@ export class LoginPage implements OnDestroy {
       this.loadingRequest = request;
       await this.noticeService.showLoading(provider === 'bindWechat' ? 'wechatBinding' : 'login');
       if (!current()) return;
+      if (provider === 'profile') {
+        if (!this.canRetryProfile) return;
+        // This is a read on the original epoch, with no new login or authorization.
+        const loaded = await this.userService.getAllInfo();
+        await this.dismissLogin(request);
+        if (!this.visibility.active.value) await this.waitForForeground(request);
+        if (loaded && current() && this.currentProfileSession() && this.dataService.auth?.uuid?.trim()) {
+          this.returnAfterLogin();
+        }
+        return;
+      }
       if (provider === 'github') {
         // The browser callback completes authentication in ViewService.
         if (!await this.authService.loginWithGithub() && current()) {
@@ -727,7 +771,7 @@ export class LoginPage implements OnDestroy {
         if (!this.visibility.active.value) await this.waitForForeground(request);
         if (current(true)) this.returnAfterLogin();
       }
-    } catch {
+    } catch (error) {
       if (current()) {
         if (provider === 'wechat') {
           this.socialMessage = '微信登录暂不可用，请稍后重试或使用邮箱验证码登录。';
@@ -735,6 +779,8 @@ export class LoginPage implements OnDestroy {
           this.loginStatus = 'ACCOUNT.EMAIL_LOGIN_FAILED';
         } else if (provider === 'restore') {
           this.loginStatus = 'ACCOUNT.SESSION_RESTORE_FAILED';
+        } else if (provider === 'profile') {
+          if (canRetryProfileRead(error)) this.profileFailure = { epoch: request.epoch, cause: error };
         } else {
           await this.noticeService.showToast({
             phone: 'phoneLoginFailed', github: 'githubLoginFailed', bindWechat: 'wechatBindingFailed',
