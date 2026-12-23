@@ -20,6 +20,7 @@ interface InvitationState {
 export class DeviceV2ShareInvitationService {
   readonly state = signal<InvitationState>({ phase: 'empty' });
   private reference: ShareInvitationReference | null = null;
+  private navigation?: object;
   private generation = 0;
   private previewEpoch = -1;
 
@@ -65,13 +66,7 @@ export class DeviceV2ShareInvitationService {
     // Never bind a paste to a replacement account still being saved.
     const anonymous = (source === 'manual' || source === 'native') && !this.data.auth;
     if (!code || this.reference || this.busy || (!anonymous && (!this.data.isAuthCommitted || !this.data.auth?.uuid))) return;
-    const generation = ++this.generation;
-    this.reference = code;
-    this.previewEpoch = -1;
-    this.state.set({ phase: 'empty' });
-    return () => {
-      if (generation === this.generation && this.reference === code) this.clear();
-    };
+    return this.reserveNavigation(code);
   }
 
   stage(input: unknown): boolean {
@@ -93,21 +88,26 @@ export class DeviceV2ShareInvitationService {
   prepareDirectedInvitation(input: unknown): (() => void) | undefined {
     const invitationId = parseShareInvitationId(input);
     if (!invitationId || this.reference || this.busy || !this.data.isAuthCommitted || !this.data.auth?.uuid) return;
-    const reference = { invitationId };
+    return this.reserveNavigation({ invitationId });
+  }
+
+  private reserveNavigation(reference: ShareInvitationReference): () => void {
+    // Early page entry can start and finish a preview before navigation settles.
+    // Keep the visit distinct across refreshes and retries with the same code.
+    const visit = this.navigation = {};
     this.generation++;
     this.reference = reference;
     this.previewEpoch = -1;
     this.state.set({ phase: 'empty' });
     return () => {
-      // A refresh on arrival may advance generation. Object identity still
-      // distinguishes this visit from a later attempt with the same ID.
-      if (this.reference === reference) this.clear();
+      if (this.navigation === visit && this.reference) this.clear();
     };
   }
 
   private stageReference(reference: ShareInvitationReference): boolean {
     if (JSON.stringify(this.reference) === JSON.stringify(reference) && this.busy) return true;
 
+    this.navigation = undefined;
     this.generation++;
 
     this.reference = reference;
@@ -122,6 +122,7 @@ export class DeviceV2ShareInvitationService {
   private get busy(): boolean { return ['loading', 'accepting', 'declining'].includes(this.state().phase); }
 
   clear(): void {
+    this.navigation = undefined;
     this.generation++;
 
     this.reference = null;
@@ -160,6 +161,8 @@ export class DeviceV2ShareInvitationService {
 
     const reference = this.reference, epoch = this.data.sessionEpoch, generation = ++this.generation;
 
+    // An explicit decision now owns the result, even if navigation cancels late.
+    this.navigation = undefined;
     this.state.set({ ...view, phase: 'accepting' });
 
     try {
@@ -184,6 +187,7 @@ export class DeviceV2ShareInvitationService {
 
     const epoch = this.data.sessionEpoch, generation = ++this.generation;
 
+    this.navigation = undefined;
     this.state.set({ ...view, phase: 'declining' });
 
     try {

@@ -1,6 +1,7 @@
 import { Subject } from 'rxjs';
 import { DataService } from './data.service';
 import { DeviceV2ShareInvitationService, openDirectedInvitation } from './device-v2-share-invitation.service';
+import { openPastedInvitation } from './share-paste';
 
 const previewFixture = {
   invitationId: 'invitation', logicalDeviceId: 'device-one', deviceName: 'Lamp', deviceType: 'diy',
@@ -106,6 +107,69 @@ describe('one share invitation flow', () => {
     f.changeAccount('other'); expect(f.flow.hasPending).toBe(false); expect(f.flow.state().phase).toBe('empty');
     f.flow.stage('A'.repeat(43)); f.changeAccount(null); await tick();
     expect(f.flow.state().phase).toBe('empty');
+  });
+
+  it('releases a cancelled home paste during preview without disturbing a later visit to the same code', async () => {
+    const f = fixture(), code = 'A'.repeat(43);
+    let finish!: (value: unknown) => void;
+    f.api.previewInvitation.mockReturnValueOnce(new Promise(done => { finish = done; }));
+    const navigateForward = vi.fn(async () => { void f.flow.refresh(); return false; });
+    expect(await openPastedInvitation(f.flow, { navigateForward }, code, 'home')).toBe(false);
+    expect(f.flow.hasPending).toBe(false);
+    expect(f.flow.preparePastedInvitation(code, 'manual')).toBeTypeOf('function');
+    finish(previewFixture);
+    await tick();
+    expect(f.flow.code).toBe(code);
+    expect(f.flow.state().phase).toBe('empty');
+    expect(f.api.acceptInvitation).not.toHaveBeenCalled();
+  });
+
+  it('releases a manual paste when navigation rejects after preview completion', async () => {
+    const f = fixture(), code = 'A'.repeat(43);
+    const navigateForward = vi.fn(async () => {
+      await f.flow.refresh();
+      expect(f.flow.state().phase).toBe('preview');
+      throw new Error('navigation rejected');
+    });
+    await expect(openPastedInvitation(f.flow, { navigateForward }, code, 'manual')).rejects.toThrow('navigation rejected');
+    expect(f.flow.hasPending).toBe(false);
+    expect(f.flow.state().phase).toBe('empty');
+    expect(f.flow.prepareDirectedInvitation('A'.repeat(22))).toBeTypeOf('function');
+  });
+
+  it('drops only the failed native visit after refresh, even when the link is reopened', async () => {
+    const f = fixture(), link = 'diandeng://share/' + 'A'.repeat(43);
+    const cancel = f.flow.preparePastedInvitation(link, 'native')!;
+    f.api.previewInvitation.mockRejectedValueOnce(new Error('network'));
+    await f.flow.refresh();
+    expect(f.flow.state().phase).toBe('error');
+    cancel();
+    expect(f.flow.hasPending).toBe(false);
+    expect(f.flow.preparePastedInvitation(link, 'native')).toBeTypeOf('function');
+    await f.flow.refresh();
+    cancel();
+    expect(f.flow.state().phase).toBe('preview');
+    expect(f.api.acceptInvitation).not.toHaveBeenCalled();
+  });
+
+  it.each(['accept', 'decline'] as const)('does not cancel an explicit %s when the navigation fails late', async action => {
+    const f = fixture();
+    f.api.previewInvitation.mockResolvedValue({ ...previewFixture, targeted: true });
+    const cancel = action === 'accept' ? f.flow.preparePastedInvitation('A'.repeat(43), 'home')!
+      : f.flow.prepareDirectedInvitation('A'.repeat(22))!;
+    await f.flow.refresh();
+    let finish!: (result: unknown) => void;
+    const call = action === 'accept' ? f.api.acceptInvitation : f.api.declineInvitation;
+    call.mockReturnValue(new Promise(done => { finish = done; }));
+    const task = f.flow[action]();
+    cancel();
+    expect(f.flow.state().phase).toBe(action === 'accept' ? 'accepting' : 'declining');
+    expect(f.flow.preparePastedInvitation('A'.repeat(43))).toBeUndefined();
+    finish(action === 'accept' ? { logicalDeviceId: 'device-one', share: { state: 'active' } } : { state: 'declined' });
+    await task;
+    expect(f.flow.state().phase).toBe(action === 'accept' ? 'accepted' : 'declined');
+    expect(call).toHaveBeenCalledOnce();
+    expect(f.flow.hasPending).toBe(false);
   });
 
   it.each(['cancel', 'reject', 'throw'])('releases a directed invitation on navigation %s before preview', async mode => {
