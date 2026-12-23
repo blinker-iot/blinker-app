@@ -1,5 +1,5 @@
 // Offline smoke test for the unmodified cloud app in Chromium 80.
-// Usage: node tools/cloud-webview80-flow.mjs <managed build cache root> [relative browser directory] [--slow-start] [--original-history|--original-series|--widget-inputs|--paired-directory|--paired-ble-first|--first-device|--sharing-preview|--sharing-existing|--sharing-paste|--sharing-paste-legacy|--sharing-paste-console|--sharing-pair|--sharing-pair-leave|--feedback-refresh|--feedback-recovery|--feedback-recovery-small|--catalog-offline|--sharing|--sharing-revoked|--alarm-retry|--alarm|--alarm-shortcut|--alarm-scroll|--migration|--migration-gateway|--migration-blank|--migration-offline|--migration-blank-offline|--migration-background-offline]
+// Usage: node tools/cloud-webview80-flow.mjs <managed build cache root> [relative browser directory] [--slow-start] [--original-history|--original-series|--widget-inputs|--paired-directory|--paired-ble-first|--first-device|--sharing-preview|--sharing-existing|--sharing-accepted|--sharing-paste|--sharing-paste-legacy|--sharing-paste-console|--sharing-pair|--sharing-pair-leave|--feedback-refresh|--feedback-recovery|--feedback-recovery-small|--catalog-offline|--sharing|--sharing-revoked|--alarm-retry|--alarm|--alarm-shortcut|--alarm-scroll|--migration|--migration-gateway|--migration-blank|--migration-offline|--migration-blank-offline|--migration-background-offline]
 // Blank profiles only, no existing sessions or real devices. The --sharing-pair,
 // --sharing-pair-leave and --migration-gateway cases use a disposable loopback gateway.
 import assert from 'node:assert/strict';
@@ -23,7 +23,8 @@ const testFirst = testHistory || args.at(-1) === '--first-device';
 const leavePair = args.at(-1) === '--sharing-pair-leave';
 const browserPair = leavePair || args.at(-1) === '--sharing-pair';
 if (browserPair) args.pop();
-const testExisting = args.at(-1) === '--sharing-existing';
+const testAccepted = args.at(-1) === '--sharing-accepted';
+const testExisting = testAccepted || args.at(-1) === '--sharing-existing';
 const legacyPaste = args.at(-1) === '--sharing-paste-legacy';
 const testBookmark = args.at(-1) === '--sharing-bookmark';
 const chatPaste = ['--sharing-chat', '--sharing-chat-console'].includes(args.at(-1));
@@ -383,7 +384,7 @@ async function intercept(request, who) {
   if (testPaste && !consolePaste && method === 'POST' && name === '/api/v2/share-invitations:preview') {
     if (result.pastePreview || url.search || JSON.parse(request.postData()).invitationCode !== pastedCode) return deny();
     result.pastePreview = 1;
-    return ok({ invitationId: 'invite', state: 'pending', role: 'viewer', commandEndpointKeys: null,
+    return ok({ invitationId: 'invite', state: testAccepted ? 'accepted' : 'pending', role: 'viewer', commandEndpointKeys: null,
       expiresAt: Date.now() + 300000, logicalDeviceId: newId, deviceName: '分享预览样例', deviceType: 'diy',
         currentShare: testExisting ? { shareId: 'grant-viewer', role: 'viewer', commandEndpointKeys: null,
           version: 1, state: 'active', createdAt: now, updatedAt: now, revokedAt: null } : null });
@@ -1164,7 +1165,8 @@ try {
       result.step = 'open an existing grant without using another invitation';
       const actions = '.invitation-page .invitation-actions';
       await waitText(actions, '直接进入设备');
-      await waitText(actions, '接受并用掉邀请');
+      if (testAccepted) assert.equal((await page.$$(actions + ' ion-button')).length, 1);
+      else await waitText(actions, '接受并用掉邀请');
       // The refreshed fixture directory no longer lists the shared device.
       // Opening must fail closed, with no accept/decline or second preview.
       await tap(actions + ' ion-button');

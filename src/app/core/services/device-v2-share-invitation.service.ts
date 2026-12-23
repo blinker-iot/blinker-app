@@ -1,5 +1,6 @@
 import { Injectable, signal } from '@angular/core';
 import { DeviceV2ShareMutation, DeviceV2SharePreview } from '../model/response.model';
+import { invitationPastDeadline } from '../device-v2/sharing/invitation-expiry';
 import { parseShareInvitation, parseShareInvitationId } from '../device-v2/sharing/invitation-link';
 import { DataService } from './data.service';
 import { DeviceV2SharingService, ShareInvitationReference } from './device-v2-sharing.service';
@@ -11,6 +12,7 @@ interface InvitationState {
   preview?: DeviceV2SharePreview;
   result?: DeviceV2ShareMutation;
   message?: string;
+  invalidatedEpoch?: number;
 }
 
 // One memory-only invitation flow shared by paste, native links and future
@@ -65,8 +67,20 @@ export class DeviceV2ShareInvitationService {
     // Explicit native links and manual input may continue through login.
     // Never bind a paste to a replacement account still being saved.
     const anonymous = (source === 'manual' || source === 'native') && !this.data.auth;
-    if (!code || this.reference || this.busy || (!anonymous && (!this.data.isAuthCommitted || !this.data.auth?.uuid))) return;
+    if (!code || this.busy || (!anonymous && (!this.data.isAuthCommitted || !this.data.auth?.uuid))) return;
+    if (this.reference && (source !== 'native' || code === this.reference || !this.canReplaceInvitation())) return;
     return this.reserveNavigation(code);
+  }
+
+  // Only an explicit new link can replace an unusable invitation. A network
+  // error leaves the original invitation available for retry.
+  private canReplaceInvitation(): boolean {
+    if (!this.data.auth?.uuid) return false;
+    const { phase, preview, invalidatedEpoch } = this.state();
+    if (phase === 'error') return invalidatedEpoch === this.data.sessionEpoch;
+    if (phase !== 'preview' || !preview || this.previewEpoch !== this.data.sessionEpoch) return false;
+    return preview.state === 'pending' ? invitationPastDeadline(preview)
+      : preview.state === 'accepted' && preview.currentShare?.state === 'revoked';
   }
 
   stage(input: unknown): boolean {
@@ -155,9 +169,8 @@ export class DeviceV2ShareInvitationService {
   async accept(): Promise<void> {
     const view = this.state();
 
-    if (view.phase !== 'preview' || !view.preview || !this.reference) return;
+    if (view.phase !== 'preview' || view.preview?.state !== 'pending' || !this.reference) return;
     if (this.previewEpoch !== this.data.sessionEpoch || !this.data.auth?.uuid) { await this.refresh(); return; }
-    if (view.preview.state === 'accepted' && view.preview.currentShare?.state !== 'active') return;
 
     const reference = this.reference, epoch = this.data.sessionEpoch, generation = ++this.generation;
 
@@ -214,7 +227,9 @@ export class DeviceV2ShareInvitationService {
       this.state.set({ phase: 'consumed' });
       return;
     }
-    this.state.set({ phase: 'error', message: invitationError(code) });
+    const invalidated = code === 'DEVICE_V2_SHARE_INVITATION_EXPIRED' ||
+      code === 'DEVICE_V2_SHARE_INVITATION_NOT_FOUND' || code === 'DEVICE_V2_SHARE_INVITATION_CONSUMED';
+    this.state.set({ phase: 'error', message: invitationError(code), invalidatedEpoch: invalidated ? epoch : undefined });
   }
 
   private current(generation: number, epoch: number): boolean {

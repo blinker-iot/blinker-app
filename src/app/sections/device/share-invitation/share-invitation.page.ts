@@ -70,9 +70,26 @@ export class ShareInvitationPage implements OnInit, DoCheck, OnDestroy {
     private readonly zone?: NgZone) {}
 
   ngOnInit(): void {
+    let paused: { visit: object; epoch: number; preview: DeviceV2SharePreview } | undefined;
     this.visibilitySubscription = this.visibility?.active.subscribe(active => {
       this.stopWatching();
-      if (active && this.visit) this.cd?.markForCheck();
+      const { phase, preview } = this.invitation.state();
+      if (!active) {
+        paused = this.visit && phase === 'preview' && preview
+          ? { visit: this.visit, epoch: this.data.sessionEpoch, preview } : undefined;
+        return;
+      }
+      const previous = paused;
+      paused = undefined;
+      if (!this.visit) return;
+      this.cd?.markForCheck();
+      // Only recheck the preview that was actually backgrounded. Never
+      // interrupt a newer link, a decision or the directory check on entry.
+      if (previous?.visit !== this.visit || previous.epoch !== this.data.sessionEpoch ||
+          phase !== 'preview' || !preview || previous.preview !== preview || this.opening || this.previewExpired) return;
+      if (preview.state === 'pending' || (preview.state === 'accepted' && preview.currentShare?.state === 'active')) {
+        void this.invitation.refresh();
+      }
     });
   }
 
@@ -159,6 +176,7 @@ export class ShareInvitationPage implements OnInit, DoCheck, OnDestroy {
     const visit = this.visit;
     if (!visit || this.opening || this.previewExpired) return;
     const { preview } = this.invitation.state();
+    if (preview?.state === 'accepted') return this.openDevice();
     const epoch = this.data.sessionEpoch;
     await this.invitation.accept();
 
@@ -174,7 +192,7 @@ export class ShareInvitationPage implements OnInit, DoCheck, OnDestroy {
     // Opening an existing grant must never consume the pending invitation.
     // Both paths recheck the same grant against the refreshed directory.
     const target = view.phase === 'accepted' ? view.result
-      : view.phase === 'preview' && view.preview?.state === 'pending'
+      : view.phase === 'preview' && (view.preview?.state === 'pending' || view.preview?.state === 'accepted')
         ? { logicalDeviceId: view.preview.logicalDeviceId, share: view.preview.currentShare } : null;
     if (target?.share?.state !== 'active') return;
     const { logicalDeviceId, share } = target;

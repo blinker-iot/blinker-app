@@ -45,7 +45,7 @@ describe('ShareInvitationPage opens only current accepted devices', () => {
       f.flow.state.set({ phase: 'preview', preview: { ...preview, state: 'accepted', currentShare: f.result.share } });
       expect(f.page.previewExpired).toBe(false);
       await f.page.accept();
-      expect(f.flow.accept).toHaveBeenCalledOnce();
+      expect(f.flow.accept).not.toHaveBeenCalled();
     } finally { f.page.ngOnDestroy(); vi.useRealTimers(); }
   });
 
@@ -72,6 +72,59 @@ describe('ShareInvitationPage opens only current accepted devices', () => {
       expect(f.cd.markForCheck).not.toHaveBeenCalled();
     } finally { f.page.ngOnDestroy(); vi.useRealTimers(); }
   });
+  it.each(['pending', 'accepted'])('rechecks a %s preview once after a real background interval', state => {
+    const f = existingShare();
+    f.flow.state.set({ phase: 'preview', preview: { ...f.preview, state } });
+    f.page.ngOnInit();
+    try {
+      f.active.next(true);
+      expect(f.flow.refresh).not.toHaveBeenCalled();
+      f.active.next(false);
+      f.active.next(false);
+      f.active.next(true);
+      f.active.next(true);
+      expect(f.flow.refresh).toHaveBeenCalledOnce();
+      expect(f.flow.accept).not.toHaveBeenCalled();
+      expect(f.flow.decline).not.toHaveBeenCalled();
+    } finally { f.page.ngOnDestroy(); }
+  });
+
+  it.each(['left', 'different session', 'accepting', 'declining', 'expired', 'new invitation', 'opening'])
+    ('never replays a decision or supersedes a newer flow on resume (%s)', async reason => {
+      const f = existingShare(true);
+      f.page.ngOnInit();
+      let opening: Promise<void> | undefined;
+      try {
+        if (reason === 'opening') opening = f.page.openDevice();
+        if (reason === 'expired') f.preview.expiresAt = 1;
+        f.active.next(false);
+        if (reason === 'left') f.page.ionViewWillLeave();
+        if (reason === 'different session') f.data.sessionEpoch++;
+        if (reason === 'accepting' || reason === 'declining') f.flow.state.set({ phase: reason, preview: f.preview });
+        if (reason === 'new invitation') f.flow.state.set({ phase: 'preview', preview: { ...f.preview, invitationId: 'another' } });
+        f.active.next(true);
+        expect(f.flow.refresh).not.toHaveBeenCalled();
+        expect(f.flow.accept).not.toHaveBeenCalled();
+        expect(f.flow.decline).not.toHaveBeenCalled();
+        await opening;
+      } finally { f.page.ngOnDestroy(); }
+    });
+
+  it.each(['active', 'revoked', 'stale', 'offline'])('reopens accepted invitations only through current catalog (%s)', async reason => {
+    const f = existingShare();
+    f.flow.state.set({ phase: 'preview', preview: { ...f.preview, state: 'accepted', expiresAt: 1 } });
+    if (reason === 'revoked') f.data.share.received[0].share.state = 'revoked';
+    if (reason === 'stale') f.data.share.received[0].share.version--;
+    if (reason === 'offline') f.users.getAllInfo.mockResolvedValueOnce(false);
+    await f.page.openDevice();
+    expect(f.users.getAllInfo).toHaveBeenCalledOnce();
+    expect(f.nav.navigateForward).toHaveBeenCalledTimes(reason === 'active' ? 1 : 0);
+    expect(f.flow.clear).toHaveBeenCalledTimes(reason === 'active' ? 1 : 0);
+    expect(f.flow.accept).not.toHaveBeenCalled();
+    expect(f.flow.decline).not.toHaveBeenCalled();
+    if (reason !== 'active') expect(f.page.openError).toBeTruthy();
+  });
+
   function existingShare(targeted = false) {
     const f = fixture();
     const preview = { state: 'pending', targeted, expiresAt: Date.now() + 60_000,
