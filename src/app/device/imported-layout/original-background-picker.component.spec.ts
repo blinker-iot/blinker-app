@@ -49,6 +49,27 @@ describe('OriginalBackgroundPickerComponent', () => {
     const c = new OriginalBackgroundPickerComponent(); c.skin = selected;
     expect(c.draft).toEqual(selected);
   });
+  it('never offers unsafe or non-HTTPS imports and drops consent when the source changes', () => {
+    const picker = new OriginalBackgroundPickerComponent();
+    const skin = (img: string) => ({ ...originalSkin(), background: { img, isFull: true } });
+    const previews: unknown[] = [];
+    picker.preview.subscribe(next => previews.push(next));
+    for (const value of ['assets/img/bg/1.jpg', 'http://images.example.org/p.jpg', '//images.example.org/p.jpg',
+      'https:images.example.org/p.jpg', 'https://user:pass@images.example.org/bg', 'https://example.org/p#x',
+      'https://example.org/one two', 'https://127.0.0.1/a', 'https://[::1]/a', 'https://lamp.local/a',
+      'https://example.org/' + 'a'.repeat(2048), 'javascript:alert(1)']) {
+      picker.originalPicture = skin(value);
+      expect(picker.originalHost).toBe('');
+    }
+    picker.originalPicture = skin('https://a.example.org/p.jpg?private=1');
+    picker.confirmingOriginal = true;
+    picker.originalPicture = skin('https://b.example.org/p.jpg');
+    expect(picker.confirmingOriginal).toBe(false);
+    picker.previewOriginal();
+    expect(previews).toEqual([]);
+    expect(picker.originalHost).toBe('b.example.org');
+    expect(picker.customUrl).toBe('');
+  });
   it('uses the typed address on confirm without requiring a preview and preserves explicit positioning on replacement', () => {
     const picker = new OriginalBackgroundPickerComponent();
     const initial = originalSkin();

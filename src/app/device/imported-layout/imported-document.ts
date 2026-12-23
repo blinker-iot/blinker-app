@@ -64,6 +64,19 @@ export function originalSkin(document?: OriginalDocument): OriginalSkin {
   return skinFrom(dataField(document, 'config'));
 }
 
+// For the editor's opt-in action only. Imported skins, thumbnails and widgets
+// must continue to ignore remote URLs until the user selects a background.
+export function originalBackgroundChoice(config: unknown): OriginalSkin | undefined {
+  const skin = skinFrom(config, true);
+  const img = skin.background.img;
+  if (!/^https:\/\/[^/?#@]+(?:[/?]|$)/i.test(img) || img.includes('#')) return;
+  const { hostname } = new URL(img); // Already parsed by isOriginalBackgroundImage.
+  // Offer named HTTPS origins, not IP literals, single-label or local names.
+  if (!hostname.includes('.') || hostname.endsWith('.') ||
+    /\.(?:\d+|localhost|local|lan|internal|home\.arpa)$/i.test(hostname)) return;
+  return skin;
+}
+
 // Legacy imports tolerate missing settings. A new edit or a copied preview
 // must instead reproduce the chosen appearance exactly and contain no extras.
 export function checkedOriginalSkin(source: unknown): OriginalSkin | undefined {

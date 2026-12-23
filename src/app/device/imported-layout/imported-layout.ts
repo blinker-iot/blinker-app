@@ -9,7 +9,7 @@ import { canStartLegacyCanvas, hasLegacyLayout, type LegacyImportRecord } from '
 import { DataService } from '../../core/services/data.service';
 import { HorizontalDragScrollDirective } from '../layouter2/horizontal-drag-scroll.directive';
 import { configList, widgetList } from '../layouter2/widgets/config';
-import { checkedOriginalSkin, originalSkin, type OriginalSkin, readOriginalDocument, type OriginalDocument, type OriginalWidget } from './imported-document';
+import { checkedOriginalSkin, originalBackgroundChoice, originalSkin, type OriginalSkin, readOriginalDocument, type OriginalDocument, type OriginalWidget } from './imported-document';
 import { acceptsOriginalCommand, canUseOriginalControl, originalField, type ImportedCommand } from './original-binding';
 import {
   entriesOf, originalDraftKey, originalLinkedBlankDraftKey, originalPendingDraftKey, pastedDraftEntry,
@@ -103,6 +103,7 @@ export class ImportedLayoutComponent implements OnChanges, OnDestroy {
   skin = originalSkin();
   private savedSkin = originalSkin();
   choosingSkin?: OriginalSkin;
+  protected originalPicture?: OriginalSkin;
   showKeys = false;
   editorEndpoints: readonly DeviceUiEndpoint[] = [];
   readonly canControl = (widget: OriginalWidget, field?: DeviceUiEndpoint) => this.enabled(widget, field);
@@ -257,6 +258,7 @@ export class ImportedLayoutComponent implements OnChanges, OnDestroy {
     this.cells = this.saved.map(entry => cell({ index: entry.index, widget: { ...entry.widget } }));
     this.choosingSkin = undefined;
     this.skin = this.savedSkin;
+    this.originalPicture = editing ? originalBackgroundChoice(this.original?.config) : undefined;
     this.showKeys = false;
     this.editing = editing;
     markOriginalEditing(this, editing ? this.record.logicalDeviceId ?? undefined : undefined);
@@ -298,6 +300,7 @@ export class ImportedLayoutComponent implements OnChanges, OnDestroy {
     if (session !== this.editSession || !this.original || !this.canPasteInEditor
       || this.form || this.studio || this.choosingSkin) return;
     this.cells = paste.document.dashboard.map(widget => cell(pastedDraftEntry(widget)));
+    this.originalPicture = originalBackgroundChoice(paste.document.config) ?? originalBackgroundChoice(this.original.config);
     this.generatedScope = undefined;
     this.status = '已替换组件草稿，尚未保存；取消编辑可恢复原布局。';
   }
@@ -443,6 +446,7 @@ export class ImportedLayoutComponent implements OnChanges, OnDestroy {
     if (!this.editable || !this.editing || !this.original || this.studio) return;
     this.generatedScope = undefined;
     this.skin = originalSkin(this.original);
+    this.originalPicture = originalBackgroundChoice(this.original.config);
     this.cells = entriesOf(this.original).map(cell);
     this.form = this.selected = undefined;
     this.status = '已载入原布局，保存后生效。';

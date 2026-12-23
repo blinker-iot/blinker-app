@@ -350,6 +350,74 @@ describe('original Blinker document editing and safe endpoint binding', () => {
     view.destroy();
   });
 
+  it.each(['synced', 'pasted'])('loads the %s original HTTPS image only after explicit preview and saves separately', async mode => {
+    const { view, root, board, record, key, click, enterEditor, send } = await mountPasteEditor();
+    const img = 'https://images.example.invalid/old-photo.jpg?private=sample';
+    const config = { headerStyle: 'light', background: { img, isFull: true } };
+    const layout = { format: 'layouter', data: { ...record.snapshot.layout.data, config } };
+    const original = mode === 'synced' ? { ...record, snapshot: { ...record.snapshot, layout } } : record;
+    view.componentRef.setInput('record', original);
+    view.detectChanges();
+    const picture = () => root.querySelector<HTMLImageElement>('.device-bg img');
+    const address = () => root.querySelector<HTMLInputElement>('.image-address input')!;
+    expect(picture()).toBeNull();
+    enterEditor();
+    if (mode === 'pasted') board.applyPastedLayout(parseOriginalLayoutPaste(JSON.stringify(layout.data)));
+    click('.edit-background');
+    expect(root.querySelector('.original-picture bdi')?.textContent).toBe('images.example.invalid');
+    expect(root.querySelector('.popup')?.textContent).not.toContain('private=sample');
+    expect(address().value).toBe('');
+    const typed = 'https://images.example.invalid/my-own.jpg';
+    address().value = typed;
+    address().dispatchEvent(new Event('input'));
+    click('.use-original');
+    expect(picture()).toBeNull();
+    expect(root.querySelector('.image-address')).toBeNull();
+    expect(root.querySelector<HTMLButtonElement>('.popup .actions button:last-child')?.disabled).toBe(true);
+    click('.skip-original');
+    expect(address().value).toBe(typed);
+    expect(picture()).toBeNull();
+    click('.use-original');
+    click('.preview-original');
+    expect(picture()?.getAttribute('src')).toBe(img);
+    expect(picture()?.getAttribute('referrerpolicy')).toBe('no-referrer');
+    expect(address().value).toBe('');
+    expect(board.skin).toMatchObject(config);
+    click('.popup .actions button:first-child');
+    expect(picture()).toBeNull();
+    expect(localStorage.getItem(key)).toBeNull();
+    click('.edit-background');
+    click('.use-original');
+    click('.preview-original');
+    click('.popup .actions button:last-child');
+    expect(localStorage.getItem(key)).toBeNull();
+    click('.save-layout');
+    view.componentRef.setInput('record', { ...original });
+    view.detectChanges();
+    expect(board.skin).toMatchObject(config);
+    enterEditor();
+    click('.edit-background');
+    expect(address().value).toBe('');
+    expect(root.querySelector('.popup')?.textContent).not.toContain('private=sample');
+    expect(send).not.toHaveBeenCalled();
+    view.destroy();
+  });
+
+  it('withdraws the original picture offer on account change without loading the image', async () => {
+    const { data, board, root, key, enterEditor, view, click } = await mountPasteEditor();
+    enterEditor();
+    board.applyPastedLayout(parseOriginalLayoutPaste('{"dashboard":[],"config":{"background":{"img":"https://images.example.invalid/p.jpg"}}}'));
+    click('.edit-background');
+    click('.use-original');
+    data.sessionEpoch++;
+    data.authDataChanged.next();
+    view.detectChanges();
+    expect(root.querySelector('.original-picture')).toBeNull();
+    expect(root.querySelector('.device-bg img')).toBeNull();
+    expect(localStorage.getItem(key)).toBeNull();
+    view.destroy();
+  });
+
   it('suspends a parsed ZIPSON draft while previewing a background and keeps both choices through a failed save', async () => {
     const { record, view, root, board, send, key, click, enterEditor } = await mountPasteEditor();
     enterEditor();

@@ -1,5 +1,5 @@
 import { Component, EventEmitter, Input, Output } from '@angular/core';
-import { originalSkin, checkedOriginalSkin, isOriginalBackgroundImage, isOriginalImagePath, type OriginalSkin } from './imported-document';
+import { originalSkin, originalBackgroundChoice, checkedOriginalSkin, isOriginalBackgroundImage, isOriginalImagePath, type OriginalSkin } from './imported-document';
 
 export const originalImages = [
     { img: '', thumbnail: 'assets/img/bg/thumbnail/99.jpg', label: '无背景', full: false },
@@ -16,6 +16,23 @@ export const originalImages = [
 export class OriginalBackgroundPickerComponent {
   draft = originalSkin();
   @Input() set skin(value: OriginalSkin) { this.draft = this.copy(value); this.resetAddress(); }
+  private source?: OriginalSkin;
+  @Input() set originalPicture(value: OriginalSkin | undefined) {
+    this.source = originalBackgroundChoice(value);
+    this.originalHost = this.source ? new URL(this.source.background.img).host : '';
+    this.resetAddress();
+  }
+  originalHost = '';
+  confirmingOriginal = false;
+  get usingOriginal(): boolean {
+    return !!this.source && this.draft.background.img === this.source.background.img;
+  }
+  previewOriginal(): void {
+    if (!this.confirmingOriginal || !this.source) return;
+    this.draft = this.copy(this.source);
+    this.resetAddress();
+    this.emitPreview();
+  }
   @Output() preview = new EventEmitter<OriginalSkin>();
   @Output() confirmed = new EventEmitter<OriginalSkin>();
   @Output() cancelled = new EventEmitter<void>();
@@ -24,9 +41,14 @@ export class OriginalBackgroundPickerComponent {
   customError = '';
   private get selectedAddress(): string {
     const img = this.draft.background.img;
-    return isOriginalImagePath(img) ? '' : img;
+    // A saved or imported signed URL must not reappear in the address field.
+    return this.usingOriginal || img.includes('?') || isOriginalImagePath(img) ? '' : img;
   }
-  private resetAddress(): void { this.customUrl = this.selectedAddress; this.customError = ''; }
+  private resetAddress(): void {
+    this.confirmingOriginal = false;
+    this.customUrl = this.selectedAddress;
+    this.customError = '';
+  }
   custom(value: string): void { this.customUrl = value; this.customError = ''; }
   private useAddress(): boolean {
     const img = this.customUrl.trim();
@@ -60,6 +82,7 @@ export class OriginalBackgroundPickerComponent {
   }
   style(style: 'dark' | 'light'): void { this.draft = this.copy({ ...this.draft, headerStyle: style }); this.emitPreview(); }
   confirm(): void {
+    if (this.confirmingOriginal) return;
     // Preview is optional. Never close with the old picture when the address changed.
     if ((this.customUrl !== this.selectedAddress || this.customError) && !this.useAddress()) return;
     this.confirmed.emit(this.copy(this.draft));

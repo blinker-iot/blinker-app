@@ -12,6 +12,7 @@ button { font: inherit; cursor: pointer; touch-action: manipulation; }
   display: flex; justify-content: space-between; align-items: center; margin-bottom: 12px;
 }
 .actions button { min-height: 44px; padding: 8px; border: 0; background: none; color: #389bee; }
+.actions button:disabled { opacity: .45; }
 .scroll { overflow-x: auto; padding-bottom: 12px; }
 .item-box { display: flex; width: max-content; }
 .item + .item { margin-inline-start: 12px; }
@@ -24,6 +25,12 @@ button { font: inherit; cursor: pointer; touch-action: manipulation; }
 fieldset { border: 0; padding: 0; margin: 12px 0 0; min-width: 0; }
 legend { font-size: 13px; margin-bottom: 8px; }
 .custom-picture {
+  .original-picture {
+    margin-bottom: 10px;
+    p { margin: 0 0 6px; font-size: 13px; line-height: 1.5; overflow-wrap: anywhere; }
+    bdi { font-weight: 600; }
+    .skip-original { background: #f4f4f4; color: #555; margin-inline-end: 8px; }
+  }
   .image-address { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: end; column-gap: 8px; }
   label { display: block; font-size: 13px; }
   input {

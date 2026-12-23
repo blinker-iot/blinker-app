@@ -4,7 +4,7 @@
   @if (devicePage) {
     @if (skin.background.img) {
       <div class="device-bg" [class.full]="skin.background.isFull" [class.offline]="!connected" aria-hidden="true">
-        <img [src]="skin.background.img" alt="" />
+        <img [src]="skin.background.img" alt="" referrerpolicy="no-referrer" />
       </div>
     }
     @if (editing) { <span #editStart class="edit-start" aria-hidden="true"></span> }
@@ -161,7 +161,7 @@
     </div>
   }
   @if (choosingSkin; as initialSkin) {
-    <app-original-background-picker [skin]="initialSkin" (preview)="skin = $event"
+    <app-original-background-picker [skin]="initialSkin" [originalPicture]="canPasteInEditor ? originalPicture : undefined" (preview)="skin = $event"
       (confirmed)="finishBackground($event)" (cancelled)="finishBackground()" />
   }
 </section>
