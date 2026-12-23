@@ -1,7 +1,7 @@
 // Offline smoke test for the unmodified cloud app in Chromium 80.
-// Usage: node tools/cloud-webview80-flow.mjs <managed build cache root> [relative browser directory] [--slow-start] [--original-history|--original-series|--widget-inputs|--paired-directory|--paired-ble-first|--first-device|--sharing-preview|--sharing-existing|--sharing-paste|--sharing-paste-legacy|--sharing-paste-console|--sharing-pair|--feedback-refresh|--feedback-recovery|--feedback-recovery-small|--catalog-offline|--sharing|--sharing-revoked|--alarm-retry|--alarm|--alarm-shortcut|--alarm-scroll|--migration|--migration-gateway|--migration-blank|--migration-offline|--migration-blank-offline|--migration-background-offline]
-// Blank profiles only, no existing sessions or real devices. The --sharing-pair
-// and --migration-gateway cases use a disposable loopback gateway.
+// Usage: node tools/cloud-webview80-flow.mjs <managed build cache root> [relative browser directory] [--slow-start] [--original-history|--original-series|--widget-inputs|--paired-directory|--paired-ble-first|--first-device|--sharing-preview|--sharing-existing|--sharing-paste|--sharing-paste-legacy|--sharing-paste-console|--sharing-pair|--sharing-pair-leave|--feedback-refresh|--feedback-recovery|--feedback-recovery-small|--catalog-offline|--sharing|--sharing-revoked|--alarm-retry|--alarm|--alarm-shortcut|--alarm-scroll|--migration|--migration-gateway|--migration-blank|--migration-offline|--migration-blank-offline|--migration-background-offline]
+// Blank profiles only, no existing sessions or real devices. The --sharing-pair,
+// --sharing-pair-leave and --migration-gateway cases use a disposable loopback gateway.
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { createRequire } from 'node:module';
@@ -20,7 +20,8 @@ if (testPair) args.pop();
 const testSeries = args.at(-1) === '--original-series';
 const testHistory = testSeries || args.at(-1) === '--original-history';
 const testFirst = testHistory || args.at(-1) === '--first-device';
-const browserPair = args.at(-1) === '--sharing-pair';
+const leavePair = args.at(-1) === '--sharing-pair-leave';
+const browserPair = leavePair || args.at(-1) === '--sharing-pair';
 if (browserPair) args.pop();
 const testExisting = args.at(-1) === '--sharing-existing';
 const legacyPaste = args.at(-1) === '--sharing-paste-legacy';
@@ -46,6 +47,7 @@ const migrationGateway = args.at(-1) === '--migration-gateway';
 const reopenOffline = migrationGateway || onlyBackground || ['--migration-offline', '--migration-blank-offline'].includes(args.at(-1));
 const testMigration = migrateBlank || reopenOffline || args.at(-1) === '--migration';
 let offlineGateway = false;
+let expireLinkedPicture = false;
 let failedReceived = false;
 const testCatalog = args.at(-1) === '--catalog-offline';
 if (testCatalog) args.pop();
@@ -237,6 +239,10 @@ async function intercept(request, who) {
     return request.abort();
   };
   if (url.origin === origin && method === 'GET' && !name.startsWith('/api/')) {
+    if (expireLinkedPicture && name === '/img/legacy-import/account.webp' && request.resourceType() === 'image') {
+      result.expiredPictureReads = (result.expiredPictureReads ?? 0) + 1;
+      return request.respond({ status: 200, headers: { 'Content-Type': 'image/webp' }, body: 'expired picture' });
+    }
     if (onlyBackground && name === '/img/legacy-import/unreadable.webp' && request.resourceType() === 'image') {
       result.badPictureReads = (result.badPictureReads ?? 0) + 1;
       return request.respond({ status: 200, headers: { 'Content-Type': 'image/webp' }, body: 'not image data' });
@@ -549,7 +555,7 @@ try {
   assert.match(result.engine, /^HeadlessChrome\/80\./);
   if (browserPair) {
     const { startSharePair } = await import('./cloud-webview80-sharing-pair.mjs');
-    pairPeer = await startSharePair();
+    pairPeer = await startSharePair({ leave: leavePair });
   } else if (migrationGateway) {
     const { startMigrationGateway } = await import('./cloud-webview80-migration.mjs');
     migrationPeer = await startMigrationGateway({ migration, device, result });
@@ -1470,6 +1476,41 @@ try {
       await tap(detail + ' ion-back-button');
       await waitText(garden, second.snapshot.displayName);
       result.pendingCanvasOffline = true;
+      if (onlyBackground) {
+        // The same locally saved URL can stop loading while the gateway is offline.
+        result.step = 'keep the 2.0 header readable when a saved background expires';
+        const surface = 'app-device:not(.ion-page-hidden) .original.device-page';
+        await page.setCacheEnabled(false);
+        for (const broken of [true, false]) {
+          expireLinkedPicture = broken;
+          await page.goto(origin + '/', { waitUntil: 'domcontentloaded' });
+          await waitText(linked, title);
+          await tap(linked);
+          await waitText(board, '当前温度');
+          await page.waitForFunction((target, src, bad) => {
+            const picture = document.querySelector(target + ' .device-bg img');
+            return picture && picture.src === src && picture.complete && (picture.naturalWidth === 0) === bad;
+          }, {}, surface, image, broken);
+          const paint = await page.$eval(surface, el => ({
+            header: getComputedStyle(el.querySelector('.original-header')).color,
+            image: getComputedStyle(el.querySelector('.device-bg img')).visibility,
+            ink: getComputedStyle(el.querySelector('app-original-board')).getPropertyValue('--plain-caption-ink').trim(),
+          }));
+          if (broken) {
+            assert.deepEqual(paint, { header: 'rgb(85, 85, 85)', image: 'hidden', ink: '#333' });
+            assert.ok(result.expiredPictureReads > 0);
+            result.expiredStyle = paint;
+            result.step = 'restore the original background when the same URL works again';
+          } else {
+            assert.equal(paint.header, 'rgb(255, 255, 255)');
+            assert.equal(paint.image, 'visible');
+            result.restoredStyle = paint;
+          }
+          assert.ok(await page.$$eval(board + ' fieldset', list => list.length > 0 && list.every(f => f.disabled)));
+          await tap('app-device ion-back-button');
+          await waitText(linked, title);
+        }
+      }
     }
     assert.deepEqual(stats, { preview: 1, sync: 1, create: 1, reveal: 1 });
     result.migration = stats;
@@ -1768,6 +1809,11 @@ try {
     result.pair = { ...pairPeer.counts };
     for (const side of [page, otherTab]) {
       if (side && !side.isClosed()) result.snapshots.push(await side.evaluate(() => ({
+        inbox: Array.from(document.querySelectorAll('.message-preview'), el => ({
+          accepted: el.innerText.includes('已接受'), left: el.innerText.includes('已退出'),
+          actor: el.innerText.includes('小明'), named: el.innerText.includes('Cloud Lab'),
+        })).slice(0, 4),
+        empty: !!document.querySelector('[data-testid="message-empty"]'),
         path: location.pathname.split('/')[1], alert: !!document.querySelector('ion-alert'),
         controls: Array.from(document.querySelectorAll('ion-page, .ion-page:not(.ion-page-hidden)')).map(e => e.tagName).slice(0, 6),
         buttons: Array.from(document.querySelectorAll('button,ion-button')).filter(b => b.offsetWidth).map(b => b.className).slice(0, 10),

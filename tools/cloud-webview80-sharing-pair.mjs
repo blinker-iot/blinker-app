@@ -1,11 +1,16 @@
 // Two isolated Chromium contexts, one ephemeral Rust gateway. The peer refuses to run
 // without freshly provisioned local PostgreSQL, Redis and synthetic identities.
 import assert from 'node:assert/strict';
+import { setTimeout as sleep } from 'node:timers/promises';
 import { startGateway } from './cloud-webview80-gateway.mjs';
 
-export async function startSharePair() {
+const card = '.device-card-item[role="link"][data-id="device_22222222-2222-4222-8222-222222222222"]';
+
+export async function startSharePair({ leave = false } = {}) {
   const { initial, send, close } = await startGateway('pair');
-  const counts = { accept: 0, revoke: 0, ownerLists: 0, guestLists: 0, guestInvitations: 0 };
+  const counts = { accept: 0, revoke: 0, ownerLists: 0, guestLists: 0, guestInvitations: 0,
+    ...(leave ? { leave: 0, ownerReadsAfterLeave: 0 } : {}) };
+  let grant;
   const root = '/api/v2/';
   const members = 'devices/' + initial.device + '/shares';
   const api = async (request, who, headers) => {
@@ -15,8 +20,22 @@ export async function startSharePair() {
         /^(shares\/|share-invitations[/:]|messages(?:$|\/))/.test(name))) return false;
     const method = request.method();
     const body = request.postData();
+    const exiting = leave && method === 'DELETE';
+    if (exiting) {
+      assert.ok(who === 'guest' && grant && name === 'shares/received/' + initial.device + '/' + grant &&
+        !url.search && !counts.leave, 'Only the current guest grant may be released, exactly once');
+    }
     const response = await send({ who, method, path: name + url.search, body: body ? JSON.parse(body) : null });
-    if (name === 'share-invitations:accept') counts.accept++;
+    if (name === 'share-invitations:accept') {
+      counts.accept++;
+      grant = response.data.share.shareId;
+    }
+    if (exiting) {
+      assert.equal(response.data.share.state, 'revoked');
+      assert.ok(response.data.share.shareId === grant);
+      counts.leave++;
+    }
+    if (counts.leave && who === 'owner' && name === members && method === 'GET') counts.ownerReadsAfterLeave++;
     if (name.startsWith(members + '/') && method === 'DELETE') counts.revoke++;
     if (who === 'owner' && name === members) counts.ownerLists++;
     if (who === 'guest' && name === 'shares/received') counts.guestLists++;
@@ -24,12 +43,62 @@ export async function startSharePair() {
     await request.respond({ status: response.status, headers, body: JSON.stringify(response) });
     return true;
   };
-  return { api, close, counts, link: 'diandeng://share/' + initial.link, async verify() {
+  return { api, close, counts, leave, link: 'diandeng://share/' + initial.link, async verify() {
     assert.equal(counts.accept, 1);
-    assert.equal(counts.revoke, 1);
+    assert.equal(counts.revoke, leave ? 0 : 1);
+    if (leave) assert.equal(counts.leave, 1);
     assert.equal((await send({ finish: true })).verified, true);
     assert.equal(await close(), 0);
   }};
+}
+
+// The guest leaves through the same confirmation UI a member sees. No owner
+// navigation, reload, push event or injected app state may trigger the refresh.
+async function leaveWhileOwnerWatches({ owner, guest, pair, result, tap, waitVisible, waitFor, manager, row, received }) {
+  result.step = 'guest confirms leaving while the owner stays on the original overview';
+  await tap(manager + ' .received-devices .leave-action', guest);
+  await waitFor(guest, 'ion-alert .alert-head', '确认退出分享');
+  await waitFor(guest, 'ion-alert .alert-head', 'Cloud Lab');
+  assert.equal(pair.counts.leave, 0);
+  assert.ok(await owner.$eval(row, el => el.innerText.includes('1 位成员')));
+  const then = Date.now();
+  await tap('ion-alert .alert-button:not(.alert-button-role-cancel)', guest);
+  await waitFor(guest, manager + ' .received-devices .empty-state', '暂无接收的设备');
+  assert.equal(await guest.evaluate(s => !document.querySelector(s) &&
+    location.pathname === '/share-manager' && window.initialManager === document.querySelector('app-share-manager'), received), true);
+  assert.equal(pair.counts.leave, 1);
+  assert.equal(pair.counts.revoke, 0);
+  result.step = 'owner loses the last member without a push';
+  const sameOverview = s => location.pathname === '/share-manager' &&
+    document.querySelector('app-share-manager:not(.ion-page-hidden)') === window.initialManager &&
+    document.querySelector(s + ' .device-copy small')?.innerText.trim() === '未添加成员';
+  await owner.waitForFunction(sameOverview, { timeout: 45_000 }, row);
+  result.refreshAfterLeaveMs = Date.now() - then;
+  assert.equal(pair.counts.ownerReadsAfterLeave, 1, 'One automatic owner GET must establish the removal');
+  // Four ordinary foreground ticks would check an active member again.
+  result.step = 'no further owner poll after the last member left';
+  await sleep(21_000);
+  assert.equal(await owner.evaluate(sameOverview, row), true);
+  assert.equal(pair.counts.ownerReadsAfterLeave, 1, 'Polling must stop on an empty owner list');
+  result.step = 'only the owner keeps the card and receives the leave notice';
+  for (const target of [owner, guest]) {
+    result.step = target === owner ? 'owner returns home after leave' : 'guest returns home after leave';
+    await tap(manager + ' ion-back-button', target);
+    await waitVisible('ion-button.notice-button', target);
+    assert.equal(await target.evaluate(s => !!document.querySelector(s), card), target === owner,
+      'Leaving must drop only the recipient card');
+    await tap('ion-button.notice-button', target);
+  }
+  result.step = 'owner inbox contains acceptance and leave messages';
+  await owner.waitForFunction(() => {
+    const rows = Array.from(document.querySelectorAll('.message-preview'), el => el.innerText.trim());
+    return rows.length === 2 && rows.includes('「小明」已退出「Cloud Lab🌱」的共享。') &&
+      rows.includes('「小明」已接受你对「Cloud Lab🌱」的共享邀请。');
+  });
+  result.step = 'guest sees no self-notification after leaving';
+  await waitVisible('[data-testid="message-empty"]', guest);
+  assert.equal(await guest.$('.message-preview'), null);
+  result.pair = { ...pair.counts };
 }
 
 export async function runSharingPair({ owner, guest, pair, result, tap, waitVisible, origin, email, code }) {
@@ -88,6 +157,9 @@ export async function runSharingPair({ owner, guest, pair, result, tap, waitVisi
   const received = manager + ' .received-devices .device-row';
   await waitFor(guest, received, 'Cloud Lab');
   await guest.evaluate(() => { window.initialManager = document.querySelector('app-share-manager'); });
+  if (pair.leave) {
+    return leaveWhileOwnerWatches({ owner, guest, pair, result, tap, waitVisible, waitFor, manager, row, received });
+  }
   const receivedBefore = pair.counts.guestLists;
 
   result.step = 'owner revokes membership while recipient stays on received tab';
@@ -110,7 +182,6 @@ export async function runSharingPair({ owner, guest, pair, result, tap, waitVisi
     [guest, '设备所有者「小李」已撤销「Cloud Lab🌱」的共享。']]) {
     await tap(manager + ' ion-back-button', target);
     await waitVisible('ion-button.notice-button', target);
-    const card = '.device-card-item[role="link"][data-id="device_22222222-2222-4222-8222-222222222222"]';
     assert.equal(await target.evaluate(s => !!document.querySelector(s), card), target === owner,
       'Removing access must drop only the recipient card');
     await tap('ion-button.notice-button', target);
