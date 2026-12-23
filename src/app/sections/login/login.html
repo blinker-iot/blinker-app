@@ -127,21 +127,29 @@
         <p class="email-field-benefits" id="email-field-benefits">{{ 'ACCOUNT.EMAIL_BENEFITS' | translate }}</p>
       }
       @let codeLabel = codeHint | translate: { duration: codeDuration };
+      @let hasCodeHint = codeHint !== 'ACCOUNT.VERIFY_CODE';
       <div class="input-box code-box">
         <div class="item-img">
           <i class="fal fa-shield-check" aria-hidden="true"></i>
         </div>
-        <input
-          type="text"
-          [(ngModel)]="code"
-          name="code"
-          inputmode="numeric"
-          autocomplete="one-time-code"
-          [attr.aria-label]="codeLabel"
-          [readOnly]="codeBusy"
-          [placeholder]="codeLabel"
-          maxlength="6"
-        />
+        <div class="code-field" [class.filled]="!!code">
+          <input
+            type="text"
+            [(ngModel)]="code"
+            name="code"
+            inputmode="numeric"
+            autocomplete="one-time-code"
+            [attr.aria-label]="'ACCOUNT.VERIFY_CODE' | translate"
+            [attr.aria-describedby]="hasCodeHint ? 'code-validity' : null"
+            [readOnly]="codeBusy"
+            [placeholder]="codeLabel"
+            maxlength="6"
+          />
+          @if (hasCodeHint) {
+            <span id="code-validity" role="status"
+              [class.login-status]="codeHint === 'ACCOUNT.CODE_EXPIRED'">{{ codeLabel }}</span>
+          }
+        </div>
         <button
           type="button"
           class="send-code-btn"
@@ -162,9 +170,6 @@
           </button>
         }
       </div>
-      @if (code && codeHint === 'ACCOUNT.CODE_EXPIRED') {
-        <p class="login-status" role="status">{{ codeLabel }}</p>
-      }
       @if (loginStatus) {
         <p class="login-status" role="status" aria-live="polite">{{ loginStatus | translate }}</p>
       }

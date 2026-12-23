@@ -549,13 +549,16 @@ describe('Login code production template and lifecycle', () => {
     f.enter('phone', '13800000000');
     f.button.click(); await f.settle();
     expect(code.placeholder).toBe('验证码');
+    expect(code.hasAttribute('aria-describedby')).toBe(false);
     f.http.expectOne(API.AUTH.ALTCHA_CHALLENGE).flush({
       algorithm: 'SHA-256', challenge: 'challenge', maxnumber: 100, salt: 'salt', signature: 'signature',
     });
     await f.settle();
     f.http.expectOne(API.AUTH.PHONE_CODE).flush({ status: 200, data: null }); await f.settle();
     expect(code.placeholder).toBe('验证码5分钟有效');
-    expect(code.getAttribute('aria-label')).toBe(code.placeholder);
+    expect(code.getAttribute('aria-label')).toBe('验证码');
+    expect(code.getAttribute('aria-describedby')).toBe('code-validity');
+    expect(f.element.querySelector('#code-validity')?.textContent).toBe(code.placeholder);
     f.active.next(false);
     vi.setSystemTime(Date.now() + 61_000);
     f.active.next(true); await f.settle();
@@ -563,6 +566,42 @@ describe('Login code production template and lifecycle', () => {
     expect(code.placeholder).toBe('验证码5分钟有效');
     f.enter('phone', '13800000001'); await f.settle();
     expect(code.placeholder).toBe('验证码');
+    expect(code.hasAttribute('aria-describedby')).toBe(false);
+    expect(f.element.querySelector('#code-validity')).toBeNull();
+  });
+
+  it('keeps one email validity description through typing, resend availability and expiry', async () => {
+    const f = await render();
+    const tr = TestBed.inject(TranslateService);
+    tr.setTranslation('fr', { ACCOUNT: {
+      VERIFY_CODE: 'Code', CODE_MINUTES: 'Code valable {{duration}} min', CODE_EXPIRED: 'Code expiré',
+    } });
+    tr.use('fr'); await f.settle();
+    f.button.click();
+    (await f.issuedEmailRequest()).flush({ status: 200, data: { expires_in: 600 } }); await f.settle();
+    const field = f.element.querySelector<HTMLInputElement>('input[name=code]')!;
+    const description = f.element.querySelector('#code-validity')!;
+    expect(field.getAttribute('aria-label')).toBe('Code');
+    expect(field.getAttribute('aria-describedby')).toBe(description.id);
+    expect(field.placeholder).toBe('Code valable 10 min');
+    expect(description.textContent).toBe(field.placeholder);
+    for (const value of ['01', '', '012345']) {
+      f.enter('code', value); await f.settle();
+      expect(field.closest('.code-field')?.classList.contains('filled')).toBe(!!value);
+      expect(f.element.querySelector('#code-validity')).toBe(description);
+    }
+    vi.advanceTimersByTime(60_000); await f.settle();
+    expect(f.button.disabled).toBe(false);
+    expect(description.textContent).toBe('Code valable 10 min');
+    f.active.next(false);
+    vi.setSystemTime(Date.now() + 540_000);
+    f.active.next(true); await f.settle();
+    expect(description.textContent).toBe('Code expiré');
+    expect(f.element.querySelectorAll('.code-box [role=status], .login-status')).toHaveLength(1);
+    expect(field.getAttribute('aria-describedby')).toBe(description.id);
+    f.enter('code', ''); await f.settle();
+    expect(field.hasAttribute('aria-describedby')).toBe(false);
+    expect(f.element.querySelector('#code-validity')).toBeNull();
   });
 
   it('blocks only the unchanged six digits that expired in registration while hidden', async () => {

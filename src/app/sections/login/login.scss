@@ -171,6 +171,39 @@ i {
       outline: none;
     }
 
+    // The native placeholder can't wrap. Show the same text in the input's
+    // grid cell until typing starts, then keep it below the entered digits.
+    .code-field {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr);
+      flex: 1 1 0;
+      min-width: 0;
+      align-items: center;
+
+      input {
+        grid-area: 1 / 1;
+        width: 100%;
+        &[aria-describedby]::placeholder { opacity: 0; }
+      }
+
+      #code-validity {
+        grid-area: 1 / 1;
+        margin: 0;
+        padding: 2px 4px 2px 2px;
+        pointer-events: none;
+        overflow-wrap: anywhere;
+        text-align: start;
+        color: $text-secondary;
+        font-size: 14px;
+        line-height: 1.4;
+      }
+
+      &.filled {
+        input[aria-describedby] { height: 26px; }
+        #code-validity { grid-row: 2; font-size: 13px; }
+      }
+    }
+
     .send-code-btn,
     .cancel-code-btn {
       flex: 0 0 auto;
