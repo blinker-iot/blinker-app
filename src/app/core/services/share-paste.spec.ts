@@ -4,6 +4,7 @@ import { enteredShare, pastedShare, readPastedShare } from './share-paste';
 import { DeviceSharePage } from '../../sections/device/device-share/device-share';
 import { DeviceV2ShareInvitationService } from './device-v2-share-invitation.service';
 import { TabDeviceComponent } from '../../home/components/tab-device/tab-device';
+import { installLabScreenGuard } from '../../../compat/lab-screen-guard';
 import { Subject } from 'rxjs';
 
 vi.mock('@capacitor/clipboard', () => ({ Clipboard: { read: vi.fn() } }));
@@ -11,6 +12,13 @@ const code = 'A'.repeat(43);
 const invitation = 'diandeng://share/' + code;
 const consoleLink = 'diandeng://console/' + code;
 const base = 'https://example.test/view';
+
+function homePaste() {
+  return {
+    isTrusted: true, preventDefault: vi.fn(), clipboardData: { getData: vi.fn((_type: string) => invitation) },
+    composedPath: () => [document.body, document],
+  };
+}
 
 function fixture() {
   const data = { sessionEpoch: 1, auth: { uuid: 'owner' }, isAuthCommitted: true, authDataChanged: new Subject<void>() };
@@ -160,10 +168,122 @@ describe('home share paste', () => {
     expect(Clipboard.read).not.toHaveBeenCalled();
   });
 
+  it.each(['hidden', 'paused', 'leaving', 'navigation', 'pending', 'uncommitted', 'loading', 'popover', 'dialog'])(
+    'neither inspects a paste nor initiates a menu read while %s', async reason => {
+      const { component, flow, forward, data } = fixture();
+      const event = homePaste();
+      const overlay = document.createElement(reason === 'dialog' ? 'dialog' : 'ion-' + reason);
+      try {
+        if (reason === 'hidden') vi.spyOn(document, 'hidden', 'get').mockReturnValue(true);
+        if (reason === 'paused') component.visibility.active.value = false;
+        if (reason === 'leaving') component.homeVisible.value = false;
+        if (reason === 'navigation') component.router.currentNavigation = () => ({ id: 2 });
+        if (reason === 'pending') flow.preparePastedInvitation(code);
+        if (reason === 'uncommitted') data.isAuthCommitted = false;
+        if (['loading', 'popover', 'dialog'].includes(reason)) {
+          overlay.setAttribute('open', '');
+          document.body.append(overlay);
+        }
+        component.onSharePaste(event);
+        await component.openAddPage('/share-manager');
+        expect(event.clipboardData.getData).not.toHaveBeenCalled();
+        expect(event.preventDefault).not.toHaveBeenCalled();
+        expect(Clipboard.read).not.toHaveBeenCalled();
+        expect(forward).not.toHaveBeenCalled();
+      } finally { overlay.remove(); }
+    });
+
+  it('keeps a focused editor and a denied paste untouched; supports legacy Text on the next gesture', async () => {
+    const { component, forward, api } = fixture();
+    const field = document.createElement('textarea');
+    const event = { ...homePaste(), composedPath: undefined };
+    document.body.append(field);
+    try {
+      field.focus();
+      component.onSharePaste(event);
+      expect(event.clipboardData.getData).not.toHaveBeenCalled();
+    } finally { field.remove(); }
+    event.clipboardData.getData.mockImplementationOnce(() => { throw Error('denied'); });
+    component.onSharePaste(event);
+    expect(event.preventDefault).not.toHaveBeenCalled();
+    event.clipboardData.getData.mockImplementation(type => type === 'Text' ? invitation : '');
+    component.onSharePaste(event);
+    await vi.waitFor(() => expect(forward).toHaveBeenCalledExactlyOnceWith('/share-invitation'));
+    expect(event.preventDefault).toHaveBeenCalledOnce();
+    expect(Clipboard.read).not.toHaveBeenCalled();
+    expect(api.acceptInvitation).not.toHaveBeenCalled();
+  });
+
+  it('ignores a paste behind the idle screen and waits for a new gesture after wake', async () => {
+    vi.useFakeTimers();
+    const { component, forward } = fixture();
+    const guard = installLabScreenGuard(document, window, { idleMs: 1000, showTestBadge: false });
+    try {
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(guard!.state().active).toBe(true);
+      const event = homePaste();
+      component.onSharePaste(event);
+      await component.openAddPage('/share-manager');
+      document.getElementById('blinker-lab-screen-guard')!.click();
+      expect(guard!.state().active).toBe(false);
+      expect(event.clipboardData.getData).not.toHaveBeenCalled();
+      expect(Clipboard.read).not.toHaveBeenCalled();
+      expect(forward).not.toHaveBeenCalled();
+      vi.mocked(Clipboard.read).mockResolvedValueOnce({ value: invitation, type: 'text/plain' });
+      await component.openAddPage('/share-manager');
+      expect(forward).toHaveBeenCalledExactlyOnceWith('/share-invitation');
+    } finally { guard?.dispose(); }
+  });
+
+  it('allows the explicit receive action in its own open popover, never a document paste through it', async () => {
+    const { component, forward } = fixture();
+    const menu = document.createElement('ion-popover');
+    const event = homePaste();
+    document.body.append(menu);
+    try {
+      component.deviceAddMenu = { nativeElement: Object.assign(menu, {
+        dismiss: vi.fn(async () => menu.classList.add('overlay-hidden')),
+      }) };
+      component.onSharePaste(event);
+      expect(event.clipboardData.getData).not.toHaveBeenCalled();
+      vi.mocked(Clipboard.read).mockResolvedValueOnce({ value: invitation, type: 'text/plain' });
+      await component.openAddPage('/share-manager');
+      expect(Clipboard.read).toHaveBeenCalledOnce();
+      expect(forward).toHaveBeenCalledExactlyOnceWith('/share-invitation');
+    } finally { menu.remove(); }
+  });
+
+  it.each(['away and back', 'navigation', 'second invitation'])(
+    'drops the read without reopening the manual dialog after %s', async reason => {
+      const { component, flow, forward } = fixture();
+      vi.mocked(Clipboard.read).mockResolvedValueOnce({ value: invitation, type: 'text/plain' });
+      const opening = component.openAddPage('/share-manager');
+      if (reason === 'away and back') component.inventoryVisit += 2;
+      if (reason === 'navigation') component.router.currentNavigation = () => ({ id: 2 });
+      if (reason === 'second invitation') flow.preparePastedInvitation('E'.repeat(43));
+      await opening;
+      expect(Clipboard.read).toHaveBeenCalledOnce();
+      expect(forward).not.toHaveBeenCalled();
+      expect(flow.code).toBe(reason === 'second invitation' ? 'E'.repeat(43) : null);
+    });
+
+  it('stops after a rejected preview navigation and lets a new gesture retry', async () => {
+    const { component, forward, flow } = fixture();
+    vi.mocked(Clipboard.read).mockResolvedValue({ value: invitation, type: 'text/plain' });
+    forward.mockRejectedValueOnce(new Error('interrupted'));
+    await component.openAddPage('/share-manager');
+    expect(forward).toHaveBeenCalledExactlyOnceWith('/share-invitation');
+    expect(flow.hasPending).toBe(false);
+    await component.openAddPage('/share-manager');
+    expect(forward.mock.calls).toEqual([['/share-invitation'], ['/share-invitation']]);
+    expect(flow.hasPending).toBe(true);
+  });
+
   it('abandons cancelled navigation without clearing a newer invite or carrying it into another login', async () => {
     const { component, forward, flow, data } = fixture();
     forward.mockResolvedValueOnce(false);
     await component.openAddPage('/share-manager', { kind: 'invitation', code });
+    expect(forward).toHaveBeenCalledExactlyOnceWith('/share-invitation');
     expect(flow.hasPending).toBe(false);
     const drop = flow.preparePastedInvitation(code)!;
     expect(flow.preparePastedInvitation(code)).toBeUndefined();

@@ -358,23 +358,40 @@ export class TabDeviceComponent implements OnInit {
   @HostListener('document:paste', ['$event'])
   onSharePaste(event: ClipboardEvent): void {
     // Never take a paste intended for an input, editor, modal or another tab.
-    if (!event.isTrusted || event.defaultPrevented || this.openingAddPage || !this.canPasteShare()
-      || event.composedPath().some(node => node instanceof HTMLElement &&
-        (node.isContentEditable || node.matches('input, textarea, select, ion-input, ion-textarea, [role="textbox"]')))
-      || document.querySelector('ion-modal:not(.overlay-hidden),ion-alert:not(.overlay-hidden),ion-action-sheet:not(.overlay-hidden)')) return;
-    const link = pastedShare(event.clipboardData?.getData('text/plain'), environment.consoleWebBaseUrl);
+    if (!event.isTrusted || event.defaultPrevented || this.openingAddPage
+      || !this.canPasteShare() || !this.shareEntryActive()) return;
+    const path = event.composedPath?.() ?? [];
+    if ([event.target, document.activeElement, ...path].some(node => node instanceof HTMLElement &&
+      (node.isContentEditable || node.closest('input,textarea,select,ion-input,ion-textarea,ion-searchbar,[role="textbox"],[contenteditable]:not([contenteditable="false"])')))) return;
+    let link: PastedShare | null;
+    try {
+      const data = event.clipboardData;
+      link = pastedShare(data?.getData('text/plain') || data?.getData('Text'), environment.consoleWebBaseUrl);
+    } catch { return; } // A denied paste must never trigger a second, system clipboard read.
     if (!link) return;
     event.preventDefault();
     void this.openAddPage('/share-manager', link);
   }
 
   private canPasteShare(): boolean {
-    return !!this.injector && !this.destroyRef.destroyed && this.homeVisible.value &&
-      this.visibility.active.value && !this.cardEditor.editing() && !!this.dataService.auth?.uuid &&
-      this.dataService.isAuthCommitted && this.router.url.split(/[?#]/, 1)[0] === '/home/device';
+    return !!this.injector && !!this.dataService.auth?.uuid && this.dataService.isAuthCommitted;
   }
 
-  private async openPastedShare(link: PastedShare): Promise<boolean> {
+  private shareEntryActive(menuGesture = false): boolean {
+    if (this.destroyRef.destroyed || !this.homeVisible.value || !this.visibility.active.value
+      || document.hidden || this.cardEditor.editing() || this.router.currentNavigation?.()
+      || this.router.url.split(/[?#]/, 1)[0] !== '/home/device'
+      || (this.dataService.auth?.uuid && this.dataService.isAuthCommitted === false)) return false;
+    const guard = document.getElementById('blinker-lab-screen-guard');
+    if (guard && guard.style.display !== 'none') return false;
+    // Only the Receive button may start inside the add menu. An ordinary paste
+    // must leave every open overlay alone, including that same menu.
+    const menu = menuGesture ? this.deviceAddMenu?.nativeElement : undefined;
+    const overlays = document.querySelectorAll('ion-modal:not(.overlay-hidden),ion-alert:not(.overlay-hidden),ion-action-sheet:not(.overlay-hidden),ion-popover:not(.overlay-hidden),ion-loading:not(.overlay-hidden),dialog[open]');
+    return !Array.from(overlays).some(el => el !== menu) && !this.injector?.get(DeviceV2ShareInvitationService).hasPending;
+  }
+
+  private async openPastedShare(link: PastedShare, current: () => boolean): Promise<void> {
     if (link.kind === 'console') {
       if (!environment.deployment.consoleLinks) {
         const alert = await this.alerts.create({
@@ -382,25 +399,28 @@ export class TabDeviceComponent implements OnInit {
           message: consoleLinkUnavailable,
           buttons: ['知道了'],
         });
-        if (this.canPasteShare()) await alert.present();
+        if (current() && this.canPasteShare()) await alert.present();
         else alert.remove();
-        return true;
+        return;
       }
-      return this.navController.navigateForward(['/s', link.token]);
+      await this.navController.navigateForward(['/s', link.token]);
+      return;
     }
     const flow = this.injector!.get(DeviceV2ShareInvitationService);
-    return openPastedInvitation(flow, this.navController, link.code, 'home');
+    await openPastedInvitation(flow, this.navController, link.code, 'home');
   }
 
   async openAddPage(url: '/guide' | '/room-manager' | '/share-manager', pasted?: PastedShare): Promise<void> {
     if (this.openingAddPage || this.cardEditor.editing()) return;
+    if (url === '/share-manager' && !this.shareEntryActive(!pasted)) return;
     this.openingAddPage = true;
     const epoch = this.dataService.sessionEpoch;
     const account = this.dataService.auth?.uuid;
     const visit = this.inventoryVisit;
     const current = () => !this.destroyRef.destroyed && this.homeVisible.value && this.visibility.active.value
       && !this.cardEditor.editing() && visit === this.inventoryVisit
-      && this.dataService.sessionEpoch === epoch && this.dataService.auth?.uuid === account;
+      && this.dataService.sessionEpoch === epoch && this.dataService.auth?.uuid === account
+      && (url !== '/share-manager' || this.shareEntryActive());
     try {
       // Read during the menu gesture, before the popover's asynchronous dismissal.
       const input = url === '/share-manager' && this.canPasteShare()
@@ -408,11 +428,13 @@ export class TabDeviceComponent implements OnInit {
       await this.dismissAddMenu();
       const link = await input;
       if (!current()) return;
-      if (link && this.canPasteShare()) {
-        try {
-          if (await this.openPastedShare(link)) return;
-        } catch { /* The manual entry remains available. */ }
-        if (!current()) return;
+      if (link) {
+        // Only missing or unreadable input opens the manual dialog. A cancelled
+        // preview must not supersede the user's next navigation with a second one.
+        if (this.canPasteShare()) {
+          try { await this.openPastedShare(link, current); } catch { /* Retry on a new gesture. */ }
+        }
+        return;
       }
       const state = url === '/share-manager'
         ? { backHref: '/home/device', receiveShare: true }
