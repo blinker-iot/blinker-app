@@ -4,7 +4,10 @@ import { HttpClient, HttpErrorResponse, HttpEvent, HttpRequest, HttpResponse } f
 import { convertToParamMap } from '@angular/router';
 import { BehaviorSubject, Observable, Subject, of, throwError } from 'rxjs';
 import { API } from 'src/app/configs/api.config';
-import { GatewayHttpError } from 'src/app/core/model/response.model';
+import { DeviceV2ReceivedDevice, GatewayHttpError } from 'src/app/core/model/response.model';
+import { DeviceV2ShareInvitationService } from 'src/app/core/services/device-v2-share-invitation.service';
+import { DeviceV2SharingService } from 'src/app/core/services/device-v2-sharing.service';
+import { parseMessageDeepLink } from 'src/app/core/services/message-deep-link';
 import { localCapabilities } from 'src/environments/deployment';
 import { environment } from 'src/environments/environment';
 import { MessageItem } from './message.model';
@@ -26,7 +29,8 @@ const tick = () => new Promise<void>(resolve => setTimeout(resolve, 0));
 // A real HttpClient with an in-process terminal handler: no platform, account,
 // HTTP transport or push subscriber is created by this fixture.
 function inbox() {
-  const session = { auth: {} as object | null, sessionEpoch: 1, authDataExpire: new Subject<boolean>(),
+  const session = { auth: { uuid: 'recipient' } as object | null, sessionEpoch: 1, authDataExpire: new Subject<boolean>(),
+    isAuthCommitted: true, authDataChanged: new Subject<void>(),
     authRestoreCompleted: new BehaviorSubject(true), userDataLoader: new BehaviorSubject(true) };
   const active = new BehaviorSubject(true), messageIds$ = new Subject<string>();
   const inboxRecovered$ = new Subject<() => boolean>();
@@ -57,11 +61,14 @@ function inbox() {
   });
   const service = new MessageService(client, session as never, {active} as never,
     { messageIds$, inboxRecovered$ } as never);
+  const sharing = new DeviceV2SharingService(client);
+  const invitationFlow = new DeviceV2ShareInvitationService(session as never, sharing);
   const queryParamMap = new BehaviorSubject(convertToParamMap({}));
   const routeTo = (messageId: string) => queryParamMap.next(convertToParamMap({messageId}));
-  const router = { navigate: vi.fn(async () => { queryParamMap.next(convertToParamMap({})); return true; }) };
+  const router = { navigate: vi.fn(async () => { queryParamMap.next(convertToParamMap({})); return true; }),
+    navigateByUrl: vi.fn(async () => true) };
   const enter = () => {
-    const page = new MessagePage(service, {queryParamMap} as never, router as never, {} as never);
+    const page = new MessagePage(service, {queryParamMap} as never, router as never, invitationFlow);
     page.ngOnInit();
     page.ionViewWillEnter();
     return page;
@@ -69,9 +76,12 @@ function inbox() {
   const changeAccount = () => {
     session.sessionEpoch++;
     session.authDataExpire.next(true);
+    session.auth = { uuid: 'other' };
+    session.authDataChanged.next();
     server.items = [item('other')];
   };
-  return { enter, calls, session, active, messageIds$, inboxRecovered$, server, service, routeTo, changeAccount, router, queryParamMap };
+  return { enter, calls, session, active, messageIds$, inboxRecovered$, server, service, routeTo, changeAccount, router,
+    queryParamMap, sharing, invitationFlow };
 }
 
 describe('MessagePage with MessageService', () => {
@@ -244,6 +254,99 @@ describe('MessagePage with MessageService', () => {
       f.service.reset();
     }
   });
+
+  it.each(['pending', 'regranted'] as const)(
+    'opens the original revocation after a new invitation for the same device (%s)', async state => {
+      const f = inbox();
+      const original: DeviceV2ReceivedDevice = {
+        logicalDeviceId: 'lamp', name: '阳台灯', deviceType: 'diy', tenantId: 'tenant', cloudEnabled: true,
+        cloudReachable: null, cloudLastSeenAt: null, manifestRevision: null, manifestFingerprint: null, manifestUpdatedAt: null,
+        share: { shareId: 'old', role: 'operator', commandEndpointKeys: ['power'], state: 'active',
+          version: 1, createdAt: 100, updatedAt: 100, revokedAt: null },
+      };
+      const replacement: DeviceV2ReceivedDevice = { ...original, name: '阅读灯',
+        share: { ...original.share, shareId: 'new', role: 'viewer', commandEndpointKeys: null, createdAt: 1700, updatedAt: 1700 } };
+      const action = { type: 'share_invitation', invitationId: 'A'.repeat(22) };
+      const invitation = { ...item('new-invitation'), type: 'share.invitation', category: 'device_sharing',
+        title: '设备分享邀请', body: '林工邀请你查看「阅读灯」。', createdAt: 1500, visibleAt: 1500 };
+      let devices = [original];
+      f.server.override = req => {
+        if (req.url === API.DEVICE_V2.RECEIVED_SHARES) return of(response({ devices }));
+        if (req.url === API.DEVICE_V2.INVITATION_INBOX && state === 'pending') {
+          return of(response({ items: [{
+            invitationId: action.invitationId, state: 'pending', targeted: true, expiresAt: Date.now() + 60000,
+            logicalDeviceId: replacement.logicalDeviceId, deviceName: replacement.name, deviceType: replacement.deviceType,
+            role: 'viewer', commandEndpointKeys: null,
+          }], nextCursor: null }));
+        }
+        if (req.url === api.UNREAD_SUMMARY) {
+          const total = f.server.items.filter(row => row.unread).length;
+          return of(response({ total, categories: { device_sharing: total }, beforeCursor: total ? 'before' : null }));
+        }
+        if (req.url === api.DETAIL(invitation.id) && state === 'pending') {
+          return of(response({ ...f.server.items.find(row => row.id === invitation.id), action }));
+        }
+      };
+      const [card] = await f.sharing.listReceived();
+      expect(card.share.role).toBe('operator');
+      devices = [];
+      await expect(f.sharing.listReceived()).resolves.toEqual([]);
+      const revoked = { ...item('old-revocation'), type: 'share.revoked', category: 'device_sharing',
+        title: '设备共享已撤销', body: '设备所有者「小林」已撤销「' + card.name + '」的共享。' };
+      const tap = parseMessageDeepLink('diandeng://message?messageId=' + revoked.id);
+      f.server.items = [revoked];
+      const page = f.enter();
+      try {
+        await tick();
+        expect(page.sharingUnreadCount).toBe(1);
+        if (state === 'regranted') devices = [replacement];
+        f.server.items.unshift(invitation);
+        f.messageIds$.next(invitation.id);
+        await tick();
+        expect(page.messages.map(row => row.id)).toEqual([invitation.id, revoked.id]);
+        expect(page.sharingUnreadCount).toBe(2);
+        if (state === 'pending') {
+          const pending = await f.sharing.listPendingInvitations();
+          expect(pending.items).toMatchObject([{
+            invitationId: action.invitationId, logicalDeviceId: card.logicalDeviceId, role: 'viewer',
+          }]);
+        }
+        expect(f.calls.every(c => c.method === 'GET')).toBe(true);
+
+        f.calls.length = 0;
+        f.routeTo(tap?.messageId ?? '');
+        await tick();
+        expect(page.detailItem).toMatchObject({ id: revoked.id, type: 'share.revoked', action: null, unread: false });
+        expect(page.detailBody).toBe('设备所有者「小林」已撤销「阳台灯」的共享。');
+        await page.openInvitation();
+        expect(f.router.navigate).not.toHaveBeenCalled();
+        expect(f.router.navigateByUrl).not.toHaveBeenCalled();
+        expect(f.invitationFlow.hasPending).toBe(false);
+        expect(f.calls.map(c => [c.method, c.url])).toEqual([
+          ['GET', api.DETAIL(revoked.id)], ['POST', api.READ(revoked.id)], ['GET', api.UNREAD_SUMMARY],
+        ]);
+        expect(page.messages.map(row => [row.id, row.unread])).toEqual([[invitation.id, true], [revoked.id, false]]);
+        expect(page.unreadTotal).toBe(1);
+        expect(page.sharingUnreadCount).toBe(1);
+        if (state === 'regranted') {
+          await expect(f.sharing.listReceived()).resolves.toMatchObject([{
+            logicalDeviceId: card.logicalDeviceId, share: { shareId: 'new', role: 'viewer', commandEndpointKeys: null },
+          }]);
+        } else {
+          await expect(f.sharing.listReceived()).resolves.toEqual([]);
+          // Only deliberately opening the newer invitation can stage its preview.
+          await page.openMessage(page.messages[0]);
+          await page.openInvitation();
+          expect(f.router.navigateByUrl).toHaveBeenCalledExactlyOnceWith('/share-invitation');
+          expect(f.invitationFlow.hasPending).toBe(true);
+          expect(f.calls.filter(c => c.method !== 'GET').map(c => c.url)).toEqual([api.READ(revoked.id), api.READ(invitation.id)]);
+        }
+        f.changeAccount();
+        expect(page.detailItem).toBeNull();
+        expect(page.sharingUnreadCount).toBe(0);
+        expect(f.invitationFlow.hasPending).toBe(false);
+      } finally { page.ngOnDestroy(); f.service.reset(); }
+    });
 
   it('retires an expired detail, keeps the other message and sends no read receipt during the check', async () => {
     vi.useFakeTimers();
