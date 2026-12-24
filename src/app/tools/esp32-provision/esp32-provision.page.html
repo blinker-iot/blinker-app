@@ -156,7 +156,8 @@
               <label for="device-prefix">设备名称前缀</label>
               <div class="input-shell">
                 <i class="fa-light fa-filter" aria-hidden="true"></i>
-                <input id="device-prefix" type="text" placeholder="默认 BLINKER_" [(ngModel)]="devicePrefix" [disabled]="!canOperate || operationBusy || isScanning" />
+                <input id="device-prefix" type="text" placeholder="默认 BLINKER_" [(ngModel)]="devicePrefix"
+                  (ngModelChange)="emptyScanMessage = ''" [disabled]="!canOperate || operationBusy || isScanning" />
               </div>
             </div>
             <button type="button" class="primary-button compact" [disabled]="!canOperate || operationBusy || !nativeSupported || (!isScanning && scanRetrySeconds > 0)" (click)="toggleBleScan()">
@@ -187,11 +188,13 @@
                 <i class="fa-light fa-chevron-right" aria-hidden="true"></i>
               </button>
             } @empty {
-              <div class="device-empty">
-                <i [class]="isScanning ? 'fa-light fa-radar fa-spin' : 'fa-light fa-microchip'" aria-hidden="true"></i>
-                <strong>{{ isScanning ? '正在发现设备…' : '等待扫描' }}</strong>
-                <span>确认 ESP32 已启动 BLE Provisioning</span>
-              </div>
+              @if (isScanning || phase === 'idle') {
+                <div class="device-empty" role="status">
+                  <i [class]="isScanning ? 'fa-light fa-radar fa-spin' : 'fa-light fa-microchip'" aria-hidden="true"></i>
+                  <strong>{{ isScanning ? '正在发现设备…' : emptyScanMessage || '等待扫描' }}</strong>
+                  <span>确认 ESP32 已进入蓝牙配网模式，设备名称与前缀匹配</span>
+                </div>
+              }
             }
           </div>
         } @else {

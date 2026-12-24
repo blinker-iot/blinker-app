@@ -212,6 +212,7 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
   transport: WiFiProvTransport = 'ble';
   readonly security = 1;
   devicePrefix = 'BLINKER_';
+  emptyScanMessage = '';
   deviceName = '';
   private softApNameAtFocus?: string;
   nearbySoftAp: NearbySoftAp[] = [];
@@ -826,6 +827,7 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
 
   private suspendPage(message: string, preserveHandoff = false): void {
     this.oppoBle?.close();
+    this.emptyScanMessage = '';
     this.scanFeedback.end('cancelled');
     if (this.scanRetryTimer) clearTimeout(this.scanRetryTimer);
     this.scanRetryTimer = undefined;
@@ -888,6 +890,7 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
       || this.isScanning || this.operationBusy || this.sessionReady) return;
     this.retireSoftApDraft(false);
     this.transport = transport;
+    this.emptyScanMessage = '';
     this.clearNearbySoftAp();
     this.clearProvisioningPoP();
     this.devices = [];
@@ -1019,6 +1022,7 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
 
   async startBleScan(): Promise<void> {
     if (!this.canOperate || this.isScanning || this.operationBusy || this.sessionReady || this.scanRequestPending) return;
+    this.emptyScanMessage = '';
     this.refreshScanRetry();
     if (this.scanRetrySeconds) return;
     if (!this.nativeSupported) {
@@ -1115,6 +1119,9 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
     this.clearScanTimer();
     this.scanFeedback.end(outcome);
     this.phase = 'idle';
+    // The progress card disappears in idle. Only a settled discovery owns this
+    // result, not an empty initial list or a stop pending native confirmation.
+    this.emptyScanMessage = this.devices.length ? '' : emptyMessage;
     this.statusMessage = this.devices.length
       ? `已发现 ${this.devices.length} 台设备，请选择一台连接`
       : emptyMessage;
@@ -1940,6 +1947,7 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
     this.wifiReconfigurePort = undefined;
     this.stageClosing = undefined;
     this.clearNearbySoftAp();
+    this.emptyScanMessage = '';
     this.devices = [];
     this.networks = [];
     this.networkScanMessage = '';
@@ -3424,7 +3432,7 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
               // stop settles. Only its promise can confirm this handoff.
               if (this.discoveryStopping) return;
               this.finishDiscovery(cancelled ? 'cancelled' : event.state === 'stopped' ? 'stopped' : 'completed',
-                cancelled ? '扫描已停止' : '扫描已结束，未发现设备');
+                cancelled || event.state === 'stopped' ? '扫描已停止' : '扫描已结束，未发现设备');
             }
           });
         })
@@ -3637,6 +3645,7 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
 
   private scanFailed(error: unknown, fallback: string): void {
     this.clearScanTimer();
+    this.emptyScanMessage = '';
     this.scanFeedback.fail(error);
     if (bleScanFailureCode(error) === 'BLE_SCAN_CLOSE_FAILED') this.closeFailed = true;
     this.refreshScanRetry();

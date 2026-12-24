@@ -921,6 +921,40 @@ describe('same-device BLE and SoftAP recovery on the production page', () => {
     await f.page.stopBleScan();
   });
 
+  it('keeps the last empty discovery result visible until the next scan or a filter change, even without QA diagnostics', async () => {
+    const f = await render('ble', false, 'android', false);
+    bridge.startBleScan.mockResolvedValueOnce({ started: true }).mockResolvedValueOnce({ started: true });
+    Object.defineProperty(f.page, 'provisioningDiagnosticsEnabled', { value: false });
+    Object.defineProperty(f.page, 'scanFeedback', { value: new BleScanFeedback(new BleScanCooldown()) });
+    await f.settle();
+    const events = new Map(bridge.addListener.mock.calls as unknown as [string, (event:unknown) => void][]);
+    const send = (state: string) => events.get('bleScanState')!({ state });
+    const scan = () => f.element.querySelector<HTMLButtonElement>('.scan-options button')!;
+    const empty = () => f.element.querySelector('.device-empty strong')?.textContent?.trim();
+    expect(empty()).toBe('等待扫描');
+    scan().click(); await f.settle();
+    expect(empty(), f.page.phase + ': ' + f.page.statusMessage).toContain('正在发现');
+    send('completed'); await f.settle();
+    expect(empty()).toContain('未发现设备');
+    expect(f.element.querySelector('[data-ble-scan-timings]')).toBeNull();
+    const prefix = f.element.querySelector<HTMLInputElement>('#device-prefix')!;
+    prefix.value = 'OTHER_'; prefix.dispatchEvent(new Event('input')); await f.settle();
+    expect(empty()).toBe('等待扫描');
+
+    scan().click(); await f.settle();
+    let close!: () => void;
+    bridge.stopBleScan.mockImplementationOnce(() => new Promise<void>(done => { close = done; }));
+    scan().click(); await f.settle();
+    send('completed'); await f.settle();
+    expect(empty()).toContain('正在发现');
+    close(); await f.settle();
+    expect(empty()).toBe('扫描已停止');
+    f.buttons()[1].click(); await f.settle();
+    f.buttons()[0].click(); await f.settle();
+    expect(empty()).toBe('等待扫描');
+    expect(bridge.connect).not.toHaveBeenCalled();
+  });
+
   it('shows actionable scan and connection failures instead of raw bridge output', async () => {
     const f = await render('ble');
     (await f.read()).flush({status:200,data:context},{headers});
@@ -932,6 +966,7 @@ describe('same-device BLE and SoftAP recovery on the production page', () => {
     await f.settle();
     const status = () => f.element.querySelector('.status-head strong')?.textContent;
     expect(status()).toContain('占用');
+    expect(f.element.textContent).not.toContain('等待扫描');
     expect(status()).not.toMatch(/BLE_SCAN|private-/);
     expect(f.page.scanTimingsJson).toContain('BLE_SCAN_BUSY');
     events.get('connectionState')!({state:'failed', message:'private-network-name: exception WIFIPROV_UNKNOWN'});

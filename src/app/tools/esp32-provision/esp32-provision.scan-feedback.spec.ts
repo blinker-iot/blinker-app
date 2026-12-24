@@ -74,14 +74,17 @@ describe('WiFiProv scan cooldown and compact phase evidence', () => {
     await page.startBleScan();
     await vi.advanceTimersByTimeAsync(500);
     await page.stopBleScan();
+    expect(page.emptyScanMessage).toBe('扫描已停止');
     let close!: () => void;
     plugin.stopBleScan.mockReturnValueOnce(new Promise<void>(resolve => { close = resolve; }));
     await page.startBleScan();
     await vi.advanceTimersByTimeAsync(12_000);
+    expect(page.emptyScanMessage).toBe('');
     expect(page.scanFeedback.events.at(-1)).toMatchObject({ phase: 'native-stop', outcome: 'enter' });
     expect(page.operationBusy).toBe(true);
     await vi.advanceTimersByTimeAsync(19);
     close(); await turn();
+    expect(page.emptyScanMessage).toContain('未发现设备');
     expect(page.scanFeedback.events.filter(e => e.phase === 'discovery' && e.outcome !== 'enter')).toEqual([
       { run: 1, phase: 'discovery', outcome: 'ok', elapsedMs: 500 },
       { run: 2, phase: 'discovery', outcome: 'deadline', elapsedMs: 12_000 },
