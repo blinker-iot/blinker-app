@@ -23,7 +23,9 @@ import {
 const AUTH_STORAGE_KEY = 'session';
 // Match native notification storage I/O and finish before the slow-start hint.
 const AUTH_RESTORE_TIMEOUT_MS = 10_000;
+class StorageAcknowledgementTimeout extends Error {}
 export const AUTH_INVALIDATED_STORAGE_KEY = 'blinker-auth-invalidated';
+const NATIVE_WRITE_ID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
 export const DEV_WEB_AUTH_STORAGE_KEY = 'blinker-dev-web-session';
 export const WEB_AUTH_STORAGE_KEY = 'blinker-web-session-v1';
 const INSTALLATION_ID_KEY = 'blinker-installation-id';
@@ -52,6 +54,8 @@ export class DataService {
   private _auth: AuthData | null = null;
   private authScope: AuthSessionScope | null = null;
   private readonly committedAuth = new WeakSet<AuthData>();
+  private readonly nativeWriteIds = new WeakMap<AuthData, string>();
+  private outstandingNativeWrites = 0;
   private readonly pendingAuth = new WeakMap<AuthData, Promise<void>>();
   private _sessionEpoch = 0;
   private expiryNoticeEpoch: number | undefined;
@@ -87,7 +91,7 @@ export class DataService {
     this.authDataLoader.next(!!auth);
     this.authDataChanged.next();
 
-    if (this._auth) void this.persistAuthData(this._auth);
+    if (this._auth) void this.persistAuthData(this._auth).catch(error => this.authStorageCleanupError.next(error));
   }
 
   get auth(): AuthData | null {
@@ -133,6 +137,7 @@ export class DataService {
 
     const previous = this._auth && this.committedAuth.has(this._auth) ? this._auth : null;
     const previousScope = previous ? this.authScope : null;
+    const overlapsWrite = this.outstandingNativeWrites > 0;
 
     this._sessionEpoch += 1;
     const epoch = this._sessionEpoch;
@@ -167,22 +172,21 @@ export class DataService {
         return false;
       }
 
+      if (loginWriteId) this.confirmNativeMarker(loginWriteId, true, overlapsWrite);
       this.authDataExpire.next(true);
       this.restoreDeviceCatalog();
 
       try {
         this.getLocalStorage()?.removeItem(FEEDBACK_DRAFT_STORAGE_KEY);
-        const storage = this.getLocalStorage();
-        const marker = storage?.getItem(AUTH_INVALIDATED_STORAGE_KEY);
-        if (marker === '1') storage?.removeItem(AUTH_INVALIDATED_STORAGE_KEY);
-        else if (loginWriteId && marker?.startsWith('only:')) {
-          storage?.setItem(AUTH_INVALIDATED_STORAGE_KEY, 'only:' + loginWriteId);
+        const storage = !loginWriteId && this.getLocalStorage();
+        if (storage && storage.getItem(AUTH_INVALIDATED_STORAGE_KEY) === '1') {
+          storage.removeItem(AUTH_INVALIDATED_STORAGE_KEY);
         }
       } catch {
         // Draft cleanup remains best-effort.
       }
 
-      this.commitCurrentAuth(next, epoch);
+      this.commitCurrentAuth(next, epoch, loginWriteId);
       return true;
     } catch (error) {
       if (this._sessionEpoch === epoch && this.authMatches(next)) {
@@ -196,7 +200,9 @@ export class DataService {
       // A rejected first login must stay rejected even if the bridge wrote
       // its record. Roll back memory first so repair cannot await itself or
       // promote this attempt. Never overwrite an unrelated stored session.
-      if (loginWriteId && this.secureStorageReady) {
+      // Timed-out writes were checked and quarantined in persistAuthData.
+      // A negative read cannot clear that marker while the bridge is pending.
+      if (loginWriteId && this.secureStorageReady && !(error instanceof StorageAcknowledgementTimeout)) {
         // A restart during readback must not restore the rejected write.
         const unmarkAbsentWrite = this.rejectNativeLogin(loginWriteId);
         const written = await this.authRecordStored({ ...next, ...scope, loginWriteId });
@@ -222,8 +228,11 @@ export class DataService {
     }
 
     const scope = this.authScope;
-    if (!scope || !isAuthSessionScopeCurrent(scope) || !this.authMatches(expected)) return false;
+    // A failed nested rotation could otherwise restore the provisional login
+    // while that login's repair is waiting for the rotation to settle.
+    if (!this.isAuthCommitted || !scope || !isAuthSessionScopeCurrent(scope) || !this.authMatches(expected)) return false;
     const epoch = this._sessionEpoch;
+    const overlapsWrite = this.outstandingNativeWrites > 0;
 
     const previous = this._auth;
 
@@ -241,7 +250,10 @@ export class DataService {
     this.authDataChanged.next();
 
     try {
-      await this.persistAuthData(next, scope, epoch);
+      // A timed-out rotation can still write after a different login. Give
+      // it the same isolated write identity as an initial native login.
+      const writeId = Capacitor.isNativePlatform() ? this.createInstallationId() : undefined;
+      await this.persistAuthData(next, scope, epoch, writeId);
 
       if (this._sessionEpoch !== epoch || !this.authMatches(next) || !isAuthSessionScopeCurrent(scope)) {
         if (this._sessionEpoch === epoch && this.authMatches(next)) {
@@ -254,7 +266,8 @@ export class DataService {
         return false;
       }
 
-      this.commitCurrentAuth(next, epoch);
+      if (writeId) this.confirmNativeMarker(writeId, false, overlapsWrite);
+      this.commitCurrentAuth(next, epoch, writeId);
       if (previous?.uuid && previous.uuid === this._auth?.uuid) this.authTokensRenewed.next();
       return true;
     } catch (error) {
@@ -383,7 +396,9 @@ export class DataService {
       } finally {
         clearTimeout(timer);
       }
-      if (!eligible(this.isRecord(saved) ? saved['loginWriteId'] : undefined)) return;
+      // Undefined means no read yet. A missing ID in a returned record must
+      // not bypass a post-logout marker requiring one particular login.
+      if (!eligible(this.isRecord(saved) ? saved['loginWriteId'] ?? null : null)) return;
       reading = false;
       this.failedRestore = undefined;
 
@@ -395,7 +410,7 @@ export class DataService {
         this.restoreAuthData(saved, scope);
       } else if (saved !== null) {
         try {
-          await SecureStorage.remove(AUTH_STORAGE_KEY);
+          await this.removeNativeAuth(epoch);
         } finally {
           // A failed acknowledgement does not prove the removal was skipped.
           if (this._sessionEpoch !== epoch) await this.persistCurrentAuth();
@@ -787,9 +802,12 @@ export class DataService {
   loadGatewayUser(currentUser: CurrentUser): void {
     if (this._auth) {
       const committed = this.committedAuth.has(this._auth);
+      const writeId = this.nativeWriteIds.get(this._auth);
+      const pending = this.pendingAuth.get(this._auth);
       const changed = this._auth.uuid !== currentUser.id;
 
       if (this._auth.uuid && changed) {
+        if (pending) return;
         this._sessionEpoch += 1;
 
         this.resetBlinkerMemory();
@@ -802,15 +820,18 @@ export class DataService {
       };
       if (this.authScope) bindAuthSessionScope(this._auth, this.authScope, () => true);
       if (committed) this.committedAuth.add(this._auth);
+      if (writeId) this.nativeWriteIds.set(this._auth, writeId);
+      const resolved = this._auth;
+      if (pending) {
+        this.pendingAuth.set(resolved, pending);
+        void pending.then(() => this.pendingAuth.delete(resolved));
+      }
 
       if (changed) {
         this.authDataChanged.next();
-
-        const resolved = this._auth;
-
-        void this.persistAuthData(resolved).then(() => {
-          if (this._auth !== resolved) return this.persistCurrentAuth();
-        }).catch(() => undefined);
+        // Uncommitted logins have no write ID yet. Persist the resolved
+        // account only after the original grant has been acknowledged.
+        if (committed && this._auth === resolved) this.persistResolvedProfile(resolved);
       }
     }
 
@@ -871,19 +892,44 @@ export class DataService {
       return;
     }
 
-    await this.configureSecureStorage();
+    const epoch = rotationEpoch ?? this._sessionEpoch;
+    await this.configureNativeMutation();
     if (!isAuthSessionScopeCurrent(scope)) return;
+    if (epoch !== this._sessionEpoch || !this.authMatches(auth)) return;
 
     const save = async (pair: AuthData) => {
+      // A repair belongs to the already committed login, including its ID.
+      const recordId = loginWriteId ?? this.nativeWriteIds.get(pair);
       const record = { ...pair, authority: scope.authority, region: scope.region,
-        ...(loginWriteId ? { loginWriteId } : {}) };
+        ...(recordId ? { loginWriteId: recordId } : {}) };
       try {
-        await SecureStorage.set(AUTH_STORAGE_KEY, record);
+        // Count the bridge operation, not the local deadline. A settled
+        // timeout can still leave the native write capable of landing later.
+        const writing = SecureStorage.set(AUTH_STORAGE_KEY, record);
+        this.outstandingNativeWrites++;
+        const completed = () => { this.outstandingNativeWrites--; };
+        void writing.then(completed, completed);
+        await this.waitForNativeMutation(writing, async () => {
+          // Do not repair over a pending decision on this exact grant.
+          await this.pendingAuth.get(auth);
+          if (this._sessionEpoch === epoch && this.authMatches(auth)) return;
+          let written = await this.authRecordStored(record);
+          if (written === undefined) written = await this.authRecordStored(record);
+          if (written === undefined) throw new Error('Could not confirm a delayed native write.');
+          if (written) await this.persistCurrentAuth();
+        });
       } catch (error) {
-        if (rotationEpoch === undefined) throw error;
-        // A rejected bridge call can still have committed. Never restore a
-        // session from this read. Confirm only the exact grant we just wrote.
-        if (this._sessionEpoch === rotationEpoch && await this.authRecordStored(record)) return;
+        // Initial login must still roll back on an explicit rejection. A
+        // missing acknowledgement can be resolved by an exact read-back.
+        if (rotationEpoch === undefined && !(error instanceof StorageAcknowledgementTimeout)) throw error;
+        const written = await this.authRecordStored(record);
+        if (written && this._sessionEpoch === epoch) return;
+        if (error instanceof StorageAcknowledgementTimeout) {
+          // Unknown is not proof of absence. Never replay this pending write.
+          if (loginWriteId) this.rejectNativeLogin(loginWriteId);
+          if (written) await this.persistCurrentAuth();
+          throw error;
+        }
         // A late native write may have overwritten a logout or another login,
         // even if the bridge also failed to return a readable result.
         if (this._sessionEpoch !== rotationEpoch) await this.persistCurrentAuth();
@@ -893,6 +939,7 @@ export class DataService {
     try {
       await save(auth);
     } catch (error) {
+      if (error instanceof StorageAcknowledgementTimeout) throw error;
       // The server may already have retired the old refresh token. Retry
       // only this local write, never the grant exchange or a new login.
       const current = () => rotationEpoch !== undefined && this._sessionEpoch === rotationEpoch &&
@@ -925,11 +972,20 @@ export class DataService {
     }
   }
 
-  private commitCurrentAuth(pair: AuthData, epoch: number): void {
+  private commitCurrentAuth(pair: AuthData, epoch: number, writeId?: string): void {
     // Resolving the user's id may have replaced the object while storage was pending.
     if (!this._auth || this._sessionEpoch !== epoch || !this.authMatches(pair)) return;
-    this.committedAuth.add(this._auth);
+    const current = this._auth;
+    this.committedAuth.add(current);
+    if (writeId) this.nativeWriteIds.set(current, writeId);
     this.authCommitCompleted.next(epoch);
+    if (this._auth === current && current.uuid !== pair.uuid) this.persistResolvedProfile(current);
+  }
+
+  private persistResolvedProfile(resolved: AuthData): void {
+    void this.persistAuthData(resolved).then(() => {
+      if (this._auth !== resolved) return this.persistCurrentAuth();
+    }).catch(error => this.authStorageCleanupError.next(error));
   }
 
   private trackPendingAuth(auth: AuthData): () => void {
@@ -962,9 +1018,9 @@ export class DataService {
         } else if (current) {
           await this.persistAuthData(current, scope);
         } else {
-          await this.configureSecureStorage();
+          await this.configureNativeMutation();
           if (!unchanged()) continue;
-          await SecureStorage.remove(AUTH_STORAGE_KEY);
+          await this.removeNativeAuth(epoch);
         }
       } catch (error) {
         if (unchanged()) throw error;
@@ -974,11 +1030,50 @@ export class DataService {
     }
   }
 
+  private async waitForNativeMutation(operation: Promise<unknown>, late?: () => Promise<void>): Promise<void> {
+    let timer: ReturnType<typeof setTimeout>;
+    const timeout = new StorageAcknowledgementTimeout('Native session operation not acknowledged.');
+    try {
+      await Promise.race([operation, new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(timeout), AUTH_RESTORE_TIMEOUT_MS);
+      })]);
+    } catch (error) {
+      // A timeout releases the caller, not the bridge. Either a delayed
+      // acknowledgement or a delayed rejection can follow a mutation.
+      if (error === timeout && late) {
+        void operation.then(late, late).catch(() =>
+          this.authStorageCleanupError.next(new Error('Could not reconcile the native session.')));
+      }
+      throw error;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  private async configureNativeMutation(): Promise<void> {
+    const pending = this.configureSecureStorage();
+    try {
+      await this.waitForNativeMutation(pending);
+    } catch (error) {
+      if (error instanceof StorageAcknowledgementTimeout && this.secureStorageReady === pending) {
+        this.secureStorageReady = null;
+      }
+      throw error;
+    }
+  }
+
+  private async removeNativeAuth(epoch: number): Promise<void> {
+    await this.waitForNativeMutation(SecureStorage.remove(AUTH_STORAGE_KEY), async () => {
+      if (this._sessionEpoch !== epoch && this._auth) await this.persistCurrentAuth();
+    });
+  }
+
   private async clearPersistedAuthData(): Promise<unknown | null> {
     if (!Capacitor.isNativePlatform()) return this.clearWebAuthData();
 
+    const epoch = this._sessionEpoch;
     try {
-      await this.configureSecureStorage();
+      await this.configureNativeMutation();
     } catch (error) {
       return error;
     }
@@ -986,23 +1081,29 @@ export class DataService {
     let lastError: unknown = null;
 
     for (let attempt = 0; attempt < 3; attempt += 1) {
+      if (this._sessionEpoch !== epoch) return null;
       try {
-        await SecureStorage.remove(AUTH_STORAGE_KEY);
+        await this.removeNativeAuth(epoch);
 
         return null;
       } catch (error) {
+        if (error instanceof StorageAcknowledgementTimeout) return error;
         lastError = error;
       }
     }
 
+    if (this._sessionEpoch !== epoch) return null;
     try {
-      await SecureStorage.set(AUTH_STORAGE_KEY, { invalidated: true });
+      await this.waitForNativeMutation(SecureStorage.set(AUTH_STORAGE_KEY, { invalidated: true }), async () => {
+        if (this._sessionEpoch !== epoch && this._auth) await this.persistCurrentAuth();
+      });
     } catch (error) {
       return error;
     }
 
+    if (this._sessionEpoch !== epoch) return null;
     try {
-      await SecureStorage.remove(AUTH_STORAGE_KEY);
+      await this.removeNativeAuth(epoch);
 
       return null;
     } catch (error) {
@@ -1010,16 +1111,50 @@ export class DataService {
     }
   }
 
+  private confirmNativeMarker(writeId: string, login: boolean, overlapsWrite: boolean): void {
+    // An older profile write or provisional login can land after a newer
+    // grant even when there was no explicit logout in between.
+    const key = AUTH_INVALIDATED_STORAGE_KEY;
+    const required = 'only:' + writeId;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        const storage = this.getLocalStorage();
+        if (!storage) break;
+        const marker = storage.getItem(key);
+        if (marker === '1' && !login) break;
+        if (marker === required) return;
+        let readOnly = false;
+        try { storage.setItem(key, required); } catch { readOnly = true; }
+        const saved = storage.getItem(key);
+        if (saved === required) return;
+        // Original marker-free installs can use native storage alone when
+        // WebView writes are denied. Never drop an existing restriction or
+        // fall back when a superseded write might still overwrite this grant.
+        if (attempt === 1 && readOnly && !overlapsWrite && marker === null && saved === null) return;
+      } catch {
+        // Retry only this local marker, never the login or token exchange.
+      }
+    }
+    const error = new Error('The native login marker could not be confirmed.');
+    this.authStorageCleanupError.next(error);
+    throw error;
+  }
+
   private authIsInvalidated(loginWriteId?: unknown): boolean | undefined {
     try {
       const storage = this.getLocalStorage();
       if (!storage) return undefined;
       const marker = storage.getItem(AUTH_INVALIDATED_STORAGE_KEY);
-      // Legacy records and ordinary rotations do not have a write ID.
       if (marker === '1') return true;
-      if (!marker || typeof loginWriteId !== 'string') return false;
-      if (marker.startsWith('only:')) return marker !== 'only:' + loginWriteId;
-      return marker.split(',').includes(loginWriteId);
+      if (marker === null) return false;
+      if (marker.startsWith('only:')) {
+        if (marker !== 'only:' && !NATIVE_WRITE_ID.test(marker.slice(5))) return undefined;
+        if (loginWriteId === undefined) return false;
+        return typeof loginWriteId !== 'string' || !loginWriteId || marker !== 'only:' + loginWriteId;
+      }
+      const ids = marker.split(',');
+      if (ids.length > 64 || ids.some(id => !NATIVE_WRITE_ID.test(id))) return undefined;
+      return typeof loginWriteId === 'string' && ids.includes(loginWriteId);
     } catch {
       return undefined;
     }
@@ -1176,6 +1311,8 @@ export class DataService {
     };
     bindAuthSessionScope(this._auth, scope, () => true);
     this.committedAuth.add(this._auth);
+    const writeId = (saved as AuthData & { loginWriteId?: unknown }).loginWriteId;
+    if (typeof writeId === 'string') this.nativeWriteIds.set(this._auth, writeId);
 
     this.authDataLoader.next(true);
     this.authDataChanged.next();
