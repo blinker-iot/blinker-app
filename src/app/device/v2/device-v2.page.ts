@@ -263,6 +263,25 @@ export class DeviceV2Page implements OnInit, OnChanges, OnDestroy {
   creatingOriginal = false;
   useModern = false;
   editingOriginal = false;
+  protected pendingOriginal?: LegacyImportRecord;
+
+  protected onOriginalEditingChange(editing: boolean): void {
+    this.editingOriginal = editing;
+    if (!editing && this.pendingOriginal) {
+      this.installLinkedLayout(this.host.authenticated && this.linkedSession === this.host.sessionVersion
+        ? this.pendingOriginal : undefined);
+    }
+  }
+
+  private installLinkedLayout(record?: LegacyImportRecord): void {
+    this.pendingOriginal = undefined;
+    this.legacyRecord = record;
+    this.editingOriginal = false;
+    this.hasOriginal = !!readOriginalDocument(record?.snapshot.layout);
+    this.restoreOriginalTheme();
+    this.requestRender();
+  }
+
   private nativeOriginal?: NativeOriginalContext;
   private get nativeOriginalAllowed(): boolean {
     return !this.legacyRecord && !this.openingLayout && !!this.logicalDeviceId && this.host.authenticated && !this.customMode
@@ -954,6 +973,17 @@ export class DeviceV2Page implements OnInit, OnChanges, OnDestroy {
     }
   }
 
+  private clearOriginal(): void {
+    this.originalRead = undefined;
+    this.openingLayout = undefined;
+    this.legacyRecord = undefined;
+    this.pendingOriginal = undefined;
+    this.savedCanvas = undefined;
+    this.linkedSession = undefined;
+    this.hasOriginal = this.creatingOriginal = this.editingOriginal = false;
+    this.nativeOriginal = undefined;
+  }
+
   private bindDevice(): void {
     const nextId = this.device?.deviceName || this.device?.id || '';
 
@@ -1011,13 +1041,7 @@ export class DeviceV2Page implements OnInit, OnChanges, OnDestroy {
     this.deviceSubscriptions = new Subscription();
     this.cloudAccountReady = undefined;
 
-    this.originalRead = undefined;
-    this.openingLayout = undefined;
-    this.legacyRecord = undefined;
-    this.savedCanvas = undefined;
-    this.linkedSession = undefined;
-    this.hasOriginal = this.creatingOriginal = this.editingOriginal = false;
-    this.nativeOriginal = undefined;
+    this.clearOriginal();
     this.useModern = this.legacyThemes?.readNative(nextId) !== 'legacy';
     this.creatingOriginal = !this.useModern;
     if (!nextId) return;
@@ -1026,7 +1050,7 @@ export class DeviceV2Page implements OnInit, OnChanges, OnDestroy {
       this.linkedSession = session;
       this.deviceSubscriptions.add(this.legacyImports.linkedLayout(nextId, summary => {
         // The directory can supply a title but never an editable board.
-        if (session !== this.host.sessionVersion) return;
+        if (session !== this.host.sessionVersion || this.snapshot.accessInvalidated) return;
         this.openingLayout = { title: summary.snapshot.displayName || this.device.config.customName || '旧设备',
           modern: this.legacyThemes?.read(summary) === 'modern' };
         this.requestRender();
@@ -1035,20 +1059,29 @@ export class DeviceV2Page implements OnInit, OnChanges, OnDestroy {
           this.openingLayout = undefined;
           this.requestRender();
         }
-        const next = session === this.host.sessionVersion ? record : undefined;
+        const next = this.host.authenticated && session === this.host.sessionVersion && !this.snapshot.accessInvalidated
+          ? record : undefined;
         // Unrelated directory refreshes must not retire an in-progress native edit.
         if (!next && !this.legacyRecord) return;
         if (next && next.sourceCollection === this.legacyRecord?.sourceCollection
           && next.sourceId === this.legacyRecord.sourceId && next.logicalDeviceId === this.legacyRecord.logicalDeviceId
-          && (this.hasOriginal || (!hasLegacyLayout(next) && !hasLegacyLayout(this.legacyRecord)))
           && next.previewOnly === this.legacyRecord.previewOnly
-          && JSON.stringify(next.snapshot.layout) === JSON.stringify(this.legacyRecord.snapshot.layout)
-          && next.snapshot.disabled === this.legacyRecord.snapshot.disabled) return;
-        this.legacyRecord = next;
-        this.editingOriginal = false;
-        this.hasOriginal = !!readOriginalDocument(next?.snapshot.layout);
-        this.restoreOriginalTheme();
-        this.requestRender();
+          && !!next.snapshot.disabled === !!this.legacyRecord.snapshot.disabled) {
+          if ((this.hasOriginal || (!hasLegacyLayout(next) && !hasLegacyLayout(this.legacyRecord)))
+            && JSON.stringify(next.snapshot.layout) === JSON.stringify(this.legacyRecord.snapshot.layout)) {
+            // The latest detail may also have reverted to the editor's baseline.
+            if (this.pendingOriginal) { this.pendingOriginal = undefined; this.requestRender(); }
+            return;
+          }
+          // Replacing the record resets the editor. Hold only the newest detail
+          // for this live binding, never a revocation, preview or reassignment.
+          if (this.editingOriginal && this.mayEditLinkedDevice) {
+            this.pendingOriginal = next;
+            this.requestRender();
+            return;
+          }
+        }
+        this.installLinkedLayout(next);
       }));
     }
 
@@ -1140,6 +1173,7 @@ export class DeviceV2Page implements OnInit, OnChanges, OnDestroy {
       // Revocation is different from losing a connection. Purge stale content,
       // including custom HTML, editor drafts and in-flight layout requests.
       this.snapshot = snapshot;
+      this.clearOriginal();
       this.reconcileConsoleTimer();
       this.cancelSynchronization();
       this.cancelBleReconnect();

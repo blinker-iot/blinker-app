@@ -47,7 +47,7 @@
               <i class="original-icons icon-pic"></i>
             </button>
           }
-          <button type="button" class="save-layout" aria-label="保存布局" [disabled]="!!form || !!studio || !!choosingSkin"
+          <button type="button" class="save-layout" aria-label="保存布局" [disabled]="layoutConflict || !!form || !!studio || !!choosingSkin"
             (click)="save()"><i class="original-icons icon-lock"></i></button>
         </div>
       } @else {
@@ -124,7 +124,9 @@
       }
     </div>
     }
-    @if (saveError) { <p class="hint save-error" role="alert">{{ saveError }}</p> }
+    @if (editing && layoutConflict) {
+      <p class="hint save-error" role="alert">云端布局已更新，当前草稿暂时无法保存。取消编辑将放弃修改并显示最新布局。</p>
+    } @else if (saveError) { <p class="hint save-error" role="alert">{{ saveError }}</p> }
     @if (studio; as request) {
       <app-original-ai-studio [endpoints]="request.endpoints" [active]="generationActive && canGenerate"
         [scopeKey]="request.scopeKey" [offerApply]="true" [replacementWarning]="request.replacementWarning"

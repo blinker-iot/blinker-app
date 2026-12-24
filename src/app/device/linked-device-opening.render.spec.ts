@@ -22,13 +22,14 @@ import { ViewService } from '../core/services/view.service';
 import { DebugService } from '../debug/debug.service';
 import { getDeviceRoute } from '../home/components/deviceblock-list/device-navigation';
 import { DevicePage } from './device.page';
+import { originalDraftKey } from './imported-layout/original-draft';
 import { DeviceV2Page } from './v2/device-v2.page';
 
 const id = 'device_11111111-1111-4111-8111-111111111111';
 const source = { logicalDeviceId: id, sourceCollection: 'devices' as const, sourceId: 'c'.repeat(24) };
 const summary = { ...source, snapshot: { displayName: '客厅照明', layout: { format: 'layouter' } } };
-const board = (key: string) => ({ ...source, snapshot: { ...summary.snapshot, layout: {
-  format: 'layouter', data: { dashboard: [{ type: 'tex', key, t0: '照明', x: 0, y: 0, cols: 4, rows: 1 }] },
+const board = (key: string, title = '照明') => ({ ...source, snapshot: { ...summary.snapshot, layout: {
+  format: 'layouter', data: { dashboard: [{ type: 'tex', key, t0: title, x: 0, y: 0, cols: 4, rows: 1 }] },
 } } });
 
 // Reproduce the home card route with the real dynamic shell and a completed
@@ -40,10 +41,11 @@ async function open(cached: boolean, modern = false) {
   const device = { id, deviceName: id, data: {}, subject: new Subject(),
     config: { mode: 'bbp2', customName: '设备', component: 'DeviceV2' } };
   const data = { auth: { uuid: 'opening-owner', accessToken: 'fixture' }, sessionEpoch: 1,
+    getDevice: (requested: string) => requested === id ? device : undefined,
     authDataChanged: new Subject<void>(), deviceDataLoader: new BehaviorSubject(true), device: { dict: { [id]: device } } };
-  const sendCommand = vi.fn(), save = vi.fn();
+  const sendCommand = vi.fn(), save = vi.fn(), state = new Subject<unknown>();
   const port = { appActive: new BehaviorSubject(true), isBleDirect: () => false, sendCommand,
-    watchConnection: () => of('connecting'), watchConnectivity: () => NEVER, watchState: () => NEVER, watchEvents: () => NEVER,
+    watchConnection: () => of('connecting'), watchConnectivity: () => NEVER, watchState: () => state, watchEvents: () => NEVER,
     openConnection: (_id: string, signal: AbortSignal) => ({ signal, ready: new Promise<void>(() => {}),
       closed: new Promise<void>(resolve => signal.addEventListener('abort', () => resolve())), close: vi.fn() }) };
   await TestBed.configureTestingModule({ imports: [DevicePage], providers: [
@@ -69,7 +71,26 @@ async function open(cached: boolean, modern = false) {
   const root = harness.routeNativeElement!;
   const child: DeviceV2Page = harness.routeDebugElement!.query(By.directive(DeviceV2Page)).componentInstance;
   expect(get).toHaveBeenCalledTimes(2);
-  return { detail, root, shell, child, sendCommand, save, data, get };
+  return { detail, root, shell, child, sendCommand, save, data, get, state };
+}
+
+async function editLiveBoard() {
+  const page = await open(true);
+  const { detail, root, child, get, data } = page;
+  detail.next({ status: 200, data: board('current') });
+  await vi.waitFor(() => expect(root.querySelector('[data-key="current"]')).toBeTruthy());
+  root.querySelector<HTMLButtonElement>('.quick-edit')!.click();
+  await vi.waitFor(() => expect(root.querySelector('.save-layout')).toBeTruthy());
+  const editor = child.originalEditor!;
+  editor.cells[0].widget['t0'] = '本机草稿';
+  expect(editor.hasUnsavedChanges).toBe(true);
+  const key = originalDraftKey(child.legacyRecord!, data.auth)!;
+  const refresh = async (next: unknown, row = summary) => {
+    get.mockReturnValueOnce(of({ status: 200, data: { items: [row], nextCursor: null } }))
+      .mockReturnValueOnce(of({ status: 200, data: next }));
+    await TestBed.inject(LegacyImportService).refreshLinkedLayout(id);
+  };
+  return { ...page, editor, key, refresh };
 }
 
 describe('opening a linked 2.0 device from the home list', () => {
@@ -91,6 +112,75 @@ describe('opening a linked 2.0 device from the home list', () => {
     expect(sendCommand).not.toHaveBeenCalled();
     expect(save).not.toHaveBeenCalled();
     expect(get).toHaveBeenCalledTimes(2);
+  });
+
+  it('preserves edits on a conflicting detail, blocks stale saves and shows the newest layout after cancel', async () => {
+    const { child, editor, key, root, refresh, get, sendCommand, save } = await editLiveBoard();
+    const record = child.legacyRecord;
+    await refresh(board('current', '新标题'));
+    expect(child.editingOriginal).toBe(true);
+    expect(child.legacyRecord).toBe(record);
+    expect(child.originalEditor).toBe(editor);
+    expect(editor.cells[0].widget['t0']).toBe('本机草稿');
+    expect(root.querySelector('[role="alert"]')?.textContent).toContain('放弃');
+    expect(root.querySelector<HTMLButtonElement>('.save-layout')?.disabled).toBe(true);
+    editor.save();
+    expect(editor.hasUnsavedChanges).toBe(true);
+    expect(localStorage.getItem(key)).toBeNull();
+    await refresh(board('latest'));
+    expect(editor.cells[0].widget['t0']).toBe('本机草稿');
+    root.querySelector<HTMLButtonElement>('.cancel-layout')!.click();
+    await vi.waitFor(() => expect(root.querySelector('[data-key="latest"]')).toBeTruthy());
+    expect(child.editingOriginal).toBe(false);
+    expect(root.querySelector('[role="alert"]')).toBeNull();
+    expect(get).toHaveBeenCalledTimes(6);
+    expect(sendCommand).not.toHaveBeenCalled();
+    expect(save).not.toHaveBeenCalled();
+  });
+
+  it('allows a local save after a metadata-only refresh', async () => {
+    const { editor, key, root, refresh } = await editLiveBoard();
+    const next = board('current');
+    next.snapshot.displayName = '新名称';
+    await refresh(next);
+    expect(root.querySelector<HTMLButtonElement>('.save-layout')?.disabled).toBe(false);
+    editor.save();
+    expect(editor.editing).toBe(false);
+    expect(localStorage.getItem(key)).toContain('本机草稿');
+  });
+
+  it('removes the conflict if a later detail restores the exact baseline', async () => {
+    const { editor, key, root, refresh } = await editLiveBoard();
+    await refresh(board('replacement'));
+    expect(root.querySelector<HTMLButtonElement>('.save-layout')?.disabled).toBe(true);
+    await refresh(board('current'));
+    expect(root.querySelector<HTMLButtonElement>('.save-layout')?.disabled).toBe(false);
+    editor.save();
+    expect(localStorage.getItem(key)).toContain('本机草稿');
+  });
+
+  it.each(['account', 'access', 'disabled', 'reassignment'])('retires even a conflicted edit on %s change', async reason => {
+    const { child, data, root, refresh, key, state } = await editLiveBoard();
+    await refresh(board('deferred'));
+    expect(child.editingOriginal).toBe(true);
+    if (reason === 'account') {
+      data.auth.uuid = 'another-owner';
+      data.sessionEpoch++;
+      data.authDataChanged.next();
+    } else if (reason === 'access') {
+      state.next({ ...child.snapshot, accessInvalidated: true });
+    } else if (reason === 'disabled') {
+      const disabled = board('disabled');
+      await refresh({ ...disabled, snapshot: { ...disabled.snapshot, disabled: true } });
+    } else {
+      const sourceId = 'd'.repeat(24);
+      await refresh({ ...board('other'), sourceId }, { ...summary, sourceId });
+      await vi.waitFor(() => expect(root.querySelector('[data-key="other"]')).toBeTruthy());
+    }
+    await vi.waitFor(() => expect(root.querySelector('.save-layout, [role="alert"].save-error')).toBeNull());
+    expect(child.editingOriginal).toBe(false);
+    expect(root.querySelector('[data-key="current"], [data-key="deferred"]')).toBeNull();
+    expect(localStorage.getItem(key)).toBeNull();
   });
 
   it('keeps the legacy title and a back action without a cached board, then retires it on denial', async () => {

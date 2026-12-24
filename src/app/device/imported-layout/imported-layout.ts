@@ -213,6 +213,7 @@ export class ImportedLayoutComponent implements OnChanges, OnDestroy {
   @Input() controlScope = '';
   @Input() controlEnabled = false;
   @Input() editable = true;
+  @Input() layoutConflict = false;
   @Input() pending: ReadonlySet<string> = new Set();
   @Input() errors: ReadonlyMap<string, string> = new Map();
   @Input() chartLookup?: ChartLookup;
@@ -548,7 +549,8 @@ export class ImportedLayoutComponent implements OnChanges, OnDestroy {
   }
 
   save(): void {
-    if (!this.original || !this.editable || !this.editing || this.form || this.studio || this.choosingSkin || this.record.previewOnly) return;
+    if (this.destroyed || !this.original || !this.editable || !this.editing || this.layoutConflict
+      || this.form || this.studio || this.choosingSkin || this.record.previewOnly) return;
     if (!this.sameOwner()) { this.saveError = '账号尚未就绪，请重新打开旧界面。'; return; }
     if (this.generatedScope && this.generatedScope !== this.currentScope()) { this.cancel(); return; }
     // Saving closes the editor. Do not silently persist the old board and

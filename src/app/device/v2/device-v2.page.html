@@ -108,9 +108,10 @@
         [liveManifest]="snapshot.manifestAccepted && !snapshot.fromCache"
         [endpoints]="legacyRecord?.previewOnly ? [] : originalEndpoints"
         [editable]="!legacyRecord?.previewOnly && !legacyRecord?.snapshot?.disabled && canEdit && device.config.canEditConsole !== false"
+        [layoutConflict]="!!pendingOriginal"
         [controlEnabled]="!savedCanvasReadOnly && !legacyRecord?.previewOnly && !legacyRecord?.snapshot?.disabled && canControl"
         [pending]="pending" [errors]="fieldErrors" [hiddenKeys]="device.config.hiddenEndpointKeys || []"
-        [controlScope]="controlScope" (control)="onOriginalCommand($event)" (editingChange)="editingOriginal = $event">
+        [controlScope]="controlScope" (control)="onOriginalCommand($event)" (editingChange)="onOriginalEditingChange($event)">
         <ion-back-button originalBack text="" defaultHref="/home/device" aria-label="返回"></ion-back-button>
         <div originalState class="original-state">
           @if (legacyRecord?.previewOnly) {
