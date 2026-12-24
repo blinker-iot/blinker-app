@@ -4,6 +4,7 @@ import { AppVisibilityService } from './app-visibility.service';
 import { NtfyService } from './ntfy.service';
 import { firstValueFrom, map, Observable, Subscription } from 'rxjs';
 import { API } from '../../configs/api.config';
+import type { DataService } from './data.service';
 import {
   receivedDirectory, shareDeviceId, shareEndpointKeys, shareGrant, shareRole, shareText,
 } from '../device-v2/sharing/received-directory';
@@ -100,8 +101,26 @@ export class OwnerPollRetries {
   }
 }
 
+// Both owner screens use the same account inventory. Leaving either screen
+// must not make an older member response valid again. Keep only IDs/versions
+// in memory, scoped to this instance, gateway, signed-in user and session.
+const removedOwnerGrants = new WeakMap<DataService, {
+  authority: string; account: string; epoch: number;
+  devices: Map<string, Map<string, number>>;
+}>();
+
+export function ownerGrantRemovals(data: DataService): Map<string, Map<string, number>> {
+  const authority = API.BASE_URL, account = data.auth?.uuid ?? '', epoch = data.sessionEpoch;
+  let state = removedOwnerGrants.get(data);
+  if (!state || state.epoch !== epoch || state.account !== account || state.authority !== authority) {
+    state = { authority, account, epoch, devices: new Map() };
+    removedOwnerGrants.set(data, state);
+  }
+  return state.devices;
+}
+
 // A full owner list defines membership, but its grants can lag a confirmed
-// permission change. Scope removed versions to one device in the current view.
+// permission change. A new grant ID starts a separate version sequence.
 export function reconcileOwnerShares(
   next: DeviceV2OwnerShares,
   before: DeviceV2OwnerShares | undefined,
@@ -109,18 +128,26 @@ export function reconcileOwnerShares(
 ): DeviceV2OwnerShares {
   const previous = new Map(before?.shares.map(grant => [grant.shareId, grant] as const));
   const shares: DeviceV2ShareGrant[] = [];
+  let stale = false;
   for (const grant of next.shares) {
     const old = previous.get(grant.shareId);
     previous.delete(grant.shareId);
     const retired = removed.get(grant.shareId);
-    if (retired !== undefined && grant.version <= retired) continue;
+    if (retired !== undefined && grant.version <= retired) {
+      if (grant.state === 'active') stale = true;
+      continue;
+    }
     removed.delete(grant.shareId);
     const keepOld = old && (old.version > grant.version ||
       (old.version === grant.version && old.state === 'revoked'));
+    if (keepOld && grant.state === 'active') stale = true;
     shares.push(keepOld ? old : grant);
   }
-  for (const { shareId, version } of previous.values()) {
-    removed.set(shareId, Math.max(version, removed.get(shareId) ?? 0));
+  for (const grant of previous.values()) {
+    // An older active grant proves this list can predate its replacement.
+    // Do not permanently retire a newer member on that omission alone.
+    if (stale && grant.state === 'active') shares.push(grant);
+    else removed.set(grant.shareId, Math.max(grant.version, removed.get(grant.shareId) ?? 0));
   }
   return shares.length === next.shares.length && shares.every((grant, i) => grant === next.shares[i])
     ? next : { ...next, shares };

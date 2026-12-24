@@ -23,7 +23,7 @@ import { shareInvitationLink } from 'src/app/core/device-v2/sharing/invitation-l
 import { invitationPastDeadline, nextInvitationExpiryDelay } from 'src/app/core/device-v2/sharing/invitation-expiry';
 import { DataService } from 'src/app/core/services/data.service';
 import { AppVisibilityService } from 'src/app/core/services/app-visibility.service';
-import { DeviceV2SharingService, hasNewShareMember, OwnerPollRetries, reconcileOwnerShares } from 'src/app/core/services/device-v2-sharing.service';
+import { DeviceV2SharingService, hasNewShareMember, OwnerPollRetries, ownerGrantRemovals, reconcileOwnerShares } from 'src/app/core/services/device-v2-sharing.service';
 import { DeviceV2BleService } from 'src/app/core/services/device-v2-ble.service';
 import { NoticeService } from 'src/app/core/services/notice.service';
 import { environment } from 'src/environments/environment';
@@ -131,7 +131,6 @@ export class DeviceSharePage implements OnInit, OnDestroy {
   private activeMemberTicks = 0;
   private readonly pollRetries = new OwnerPollRetries();
   private foregroundEpoch = 0;
-  private readonly removedGrantVersions = new Map<string, number>();
   private loadSubscription?: Subscription;
   private sessionSubscription?: Subscription;
   private linkDeviceKey = '';
@@ -353,7 +352,6 @@ export class DeviceSharePage implements OnInit, OnDestroy {
     this.pendingMemberHint = undefined;
     this.activeMemberTicks = 0;
     this.pollRetries.clear();
-    this.removedGrantVersions.clear();
     this.pageEpoch++;
     this.readGeneration++;
     this.busyId = '';
@@ -653,8 +651,18 @@ export class DeviceSharePage implements OnInit, OnDestroy {
 
   async removeShare(shareId: string): Promise<void> {
     await this.run(shareId, async current => {
-      const result = await this.sharing.revokeShare(this.id, shareId);
-      if (!current()) return;
+      const id = this.id;
+      const session = ownerGrantRemovals(this.dataService);
+      const result = await this.sharing.revokeShare(id, shareId);
+      if (!current()) {
+        // The user may now be looking at the overview. Apply only the
+        // confirmed mutation in its original session, with no page effects.
+        if (result.logicalDeviceId === id && result.share.shareId === shareId &&
+          result.share.state === 'revoked' && ownerGrantRemovals(this.dataService) === session) {
+          this.recordDetachedRevocation(id, result.share);
+        }
+        return;
+      }
       this.applyGrant(shareId, result.share, 'revoked');
       const manage = await this.ble.canManagePresenceCredential(this.id).catch(() => false);
       if (!current()) return;
@@ -880,7 +888,7 @@ export class DeviceSharePage implements OnInit, OnDestroy {
 
   private storeAccess(access: DeviceV2OwnerShares, notify = false): DeviceV2OwnerShares {
     const before = this.access;
-    access = reconcileOwnerShares(access, before, this.removedGrantVersions);
+    access = reconcileOwnerShares(access, before, this.removalsFor(this.id));
     this.activeMemberTicks = 0;
     this.pollRetries.clear(this.id);
     // A consumed or cancelled invitation cannot become pending again. Some
@@ -929,9 +937,30 @@ export class DeviceSharePage implements OnInit, OnDestroy {
     this.dismissInvitationCopy();
   }
 
-  private rememberRemoval(grant: DeviceV2ShareGrant): void {
-    const last = this.removedGrantVersions.get(grant.shareId) ?? 0;
-    if (grant.version > last) this.removedGrantVersions.set(grant.shareId, grant.version);
+  private removalsFor(deviceId: string): Map<string, number> {
+    const history = ownerGrantRemovals(this.dataService);
+    let removed = history.get(deviceId);
+    if (!removed) {
+      removed = new Map();
+      history.set(deviceId, removed);
+    }
+    return removed;
+  }
+
+  private rememberRemoval(grant: DeviceV2ShareGrant, id = this.id): void {
+    const removed = this.removalsFor(id);
+    removed.set(grant.shareId, Math.max(grant.version, removed.get(grant.shareId) ?? 0));
+  }
+
+  private recordDetachedRevocation(id: string, grant: DeviceV2ShareGrant): void {
+    const share = this.dataService.share;
+    const access = share.byDevice[id];
+    const member = access?.shares.find(row => row.shareId === grant.shareId);
+    if (member && member.version > grant.version) return;
+    this.rememberRemoval(grant, id);
+    if (!member) return;
+    const updated = { ...access, shares: access.shares.filter(row => row.shareId !== grant.shareId) };
+    this.dataService.share = { ...share, byDevice: { ...share.byDevice, [id]: updated } };
   }
 
   // A later failure to reload members must not restore an older grant.

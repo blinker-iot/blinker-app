@@ -30,10 +30,14 @@ const modalViews: { destroy(): void }[] = [];
 
 async function render(kind: 'manager' | 'device' | 'invitation', authenticated = true) {
   const device: any = { cloudEnabled: true, config: { mode: 'bbp2', customName: '客厅设备与长名称', isShared: false } };
-  const data: any = { auth: authenticated ? { uuid: 'ui6-account', accessToken: 'fixture' } : null, sessionEpoch: 1,
-    hasLeftShare: () => false,
-    authDataChanged: new Subject<void>(), deviceDataLoader: new Subject<boolean>(),
-    device: { list: [ID], dict: { [ID]: device } }, share: { byDevice: {}, received: [] }, getDevice: vi.fn(() => device) };
+  const data: any = Object.defineProperties(new DataService(), {
+    auth: { value: authenticated ? { uuid: 'ui6-account', accessToken: 'fixture' } : null, writable: true },
+    sessionEpoch: { value: 1, writable: true },
+  });
+  data.device = { list: [ID], dict: { [ID]: device } };
+  data.getDevice = vi.fn(() => device);
+  data.authRestoreCompleted.next(true);
+  data.initCompleted.next(true);
   const sharing = { watchOwnerChanges: vi.fn(() => ({ unsubscribe: vi.fn() })),
     listReceived: vi.fn(async () => []), listPendingInvitations: vi.fn(async () => ({ items: [], nextCursor: null })),
     listDevice: vi.fn(async () => ({ logicalDeviceId: ID, shares: [], invitations: [] })), createInvitation: vi.fn(),

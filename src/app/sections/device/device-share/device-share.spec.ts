@@ -737,6 +737,120 @@ describe('DeviceSharePage sharing contract', () => {
     } finally { f.page.ngOnDestroy(); }
   });
 
+  it('keeps a revoked grant retired across same-session re-entry but accepts a new grant for the same member', async () => {
+    const f = fixture();
+    const stale = { ...ownerList(), shares: [member] };
+    const replacement = { ...member, shareId: 'new-grant', role: 'viewer', createdAt: 3, updatedAt: 3 };
+    f.sharing.revokeShare.mockResolvedValue({ share: {
+      ...member, state: 'revoked', version: 2, updatedAt: 2, revokedAt: 2,
+    } });
+    f.sharing.listDevice.mockResolvedValueOnce(stale)
+      .mockResolvedValueOnce(ownerList())
+      .mockResolvedValueOnce(stale)
+      .mockResolvedValueOnce({ ...ownerList(), shares: [member, replacement] });
+    f.page.ngOnInit();
+    try {
+      await f.page.ionViewWillEnter();
+      f.page.ionViewDidEnter();
+      expect(f.page.activeShares).toEqual([member]);
+      await f.page.removeShare(member.shareId);
+      expect(f.sharing.revokeShare).toHaveBeenCalledExactlyOnceWith('device-one', member.shareId);
+      expect(f.page.access?.shares).toEqual([]);
+      f.notices.showToast.mockClear();
+
+      f.page.ionViewWillLeave();
+      await f.page.ionViewWillEnter();
+      f.page.ionViewDidEnter();
+      expect(f.sharing.listDevice).toHaveBeenCalledTimes(3);
+      expect(f.page.activeShares).toEqual([]);
+      expect(f.notices.showToast).not.toHaveBeenCalled();
+
+      await f.page.retryMembers();
+      expect(f.page.activeShares).toEqual([replacement]);
+      expect(f.page.sharedUserCount).toBe(1);
+      expect(f.notices.showToast).toHaveBeenCalledExactlyOnceWith(expect.stringContaining('已接受'));
+    } finally { f.page.ngOnDestroy(); }
+  });
+
+  it('keeps the replacement member through a later directory containing only the retired grant', async () => {
+    const f = fixture();
+    const replacement = { ...member, shareId: 'replacement', role: 'viewer', createdAt: 3, updatedAt: 3 };
+    const stale = { ...ownerList(), shares: [member] };
+    const latest = { ...ownerList(), shares: [replacement] };
+    f.sharing.revokeShare.mockResolvedValueOnce({ share: {
+      ...member, state: 'revoked', version: 2, updatedAt: 2, revokedAt: 2,
+    } });
+    f.sharing.listDevice.mockResolvedValueOnce(stale).mockResolvedValueOnce(ownerList())
+      .mockResolvedValueOnce(latest).mockResolvedValueOnce(stale).mockResolvedValueOnce(latest);
+    f.page.ngOnInit();
+    try {
+      await f.page.ionViewWillEnter();
+      f.page.ionViewDidEnter();
+      await f.page.removeShare(member.shareId);
+      expect(f.page.activeShares).toEqual([]);
+      f.notices.showToast.mockClear();
+      await f.page.retryMembers();
+      expect(f.page.activeShares).toEqual([replacement]);
+      expect(f.notices.showToast).toHaveBeenCalledExactlyOnceWith(expect.stringContaining('已接受'));
+      f.notices.showToast.mockClear();
+
+      // The old snapshot predates the replacement. Its omission cannot retire the new ID.
+      f.page.ionViewWillLeave();
+      await f.page.ionViewWillEnter();
+      f.page.ionViewDidEnter();
+      expect(f.page.activeShares).toEqual([replacement]);
+      await f.page.retryMembers();
+      expect(f.page.activeShares).toEqual([replacement]);
+      expect(f.sharing.listDevice).toHaveBeenCalledTimes(5);
+      expect(f.sharing.revokeShare).toHaveBeenCalledOnce();
+      expect(f.notices.showToast).not.toHaveBeenCalled();
+    } finally { f.page.ngOnDestroy(); }
+  });
+
+  it.each(['same session', 'different account'] as const)(
+    'applies a successful revoke after leaving only to the original owner (%s)', async scope => {
+      const f = fixture();
+      const other = { ...member, shareId: 'other', memberRef: 'other-reader' };
+      let finish!: (result: unknown) => void;
+      f.sharing.revokeShare.mockReturnValueOnce(new Promise(done => { finish = done; }));
+      f.sharing.listDevice.mockResolvedValueOnce({ ...ownerList(), shares: [member] });
+      f.page.ngOnInit();
+      try {
+        await f.page.ionViewWillEnter();
+        f.page.ionViewDidEnter();
+        const removal = f.page.removeShare(member.shareId);
+        expect(f.sharing.revokeShare).toHaveBeenCalledExactlyOnceWith('device-one', member.shareId);
+        f.page.ionViewWillLeave();
+        if (scope === 'different account') {
+          f.data.sessionEpoch++;
+          f.data.auth = { uuid: 'owner-two' };
+          f.data.share.byDevice = {};
+          f.data.authDataChanged.next();
+        }
+        // The overview has already published another member while the DELETE is outstanding.
+        f.data.share.byDevice = { 'device-one': { ...ownerList(), shares: [member, other] } };
+        finish({ logicalDeviceId: 'device-one', share: {
+          ...member, state: 'revoked', version: 2, updatedAt: 2, revokedAt: 2,
+        } });
+        await removal;
+        expect(f.sharing.listDevice).toHaveBeenCalledOnce();
+        expect(f.ble.canManagePresenceCredential).not.toHaveBeenCalled();
+        expect(f.ble.syncPresenceCredential).not.toHaveBeenCalled();
+        expect(f.notices.showToast).not.toHaveBeenCalled();
+
+        const expected = scope === 'same session' ? [other] : [member, other];
+        f.sharing.listDevice.mockResolvedValueOnce({ ...ownerList(), shares: [member, other] });
+        const opening = f.page.ionViewWillEnter();
+        expect(f.page.activeShares).toEqual(expected);
+        await opening;
+        f.page.ionViewDidEnter();
+        expect(f.page.activeShares).toEqual(expected);
+        expect(f.sharing.listDevice).toHaveBeenCalledTimes(2);
+        expect(f.sharing.revokeShare).toHaveBeenCalledOnce();
+        expect(f.notices.showToast).not.toHaveBeenCalled();
+      } finally { f.page.ngOnDestroy(); }
+    });
+
   it('remembers the acknowledged revocation version when the opening read already removed the row', async () => {
     const f = fixture();
     f.data.share.byDevice = { 'device-one': { ...ownerList(), shares: [member] } };

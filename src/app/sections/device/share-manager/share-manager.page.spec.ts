@@ -1,10 +1,12 @@
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
+import { HttpResponse } from '@angular/common/http';
 import { ShareManagerPage } from './share-manager.page';
 import { DataService } from '../../../core/services/data.service';
+import { installConsole } from '../../../core/services/device-console.service';
 import { DeviceV2SharingService } from '../../../core/services/device-v2-sharing.service';
-import { BehaviorSubject, Subject } from 'rxjs';
-import { GatewayHttpError } from '../../../core/model/response.model';
+import { BehaviorSubject, of, Subject } from 'rxjs';
+import { type DeviceV2ReceivedDevice, GatewayHttpError } from '../../../core/model/response.model';
 import { API } from '../../../configs/api.config';
 import { loadDeviceCatalog, removeDeviceCatalog } from '../../../core/device-v2/device-catalog-cache';
 import { environment } from 'src/environments/environment';
@@ -1554,6 +1556,193 @@ describe('ShareManagerPage input and inventory', () => {
       expect(f.data.device.dict.lamp.data.shareId).toBe('old');
       expect(loadDeviceCatalog(scope)?.some(row => row.access?.shareId === 'old')).toBe(true);
     } finally { f.page.ngOnDestroy(); removeDeviceCatalog(scope); }
+  });
+
+  function receivedCards(label: string) {
+    const f = fixture();
+    const scope = { authority: API.BASE_URL, accountId: 'recipient-refresh-' + label };
+    f.data.auth.uuid = scope.accountId;
+    const lamp: DeviceV2ReceivedDevice = {
+      logicalDeviceId: 'lamp', name: 'Lamp', tenantId: 'tenant', deviceType: 'diy', cloudEnabled: true,
+      cloudReachable: null, cloudLastSeenAt: null, manifestRevision: null, manifestFingerprint: null, manifestUpdatedAt: null,
+      share: { shareId: 'G1', state: 'active', role: 'operator', commandEndpointKeys: ['power'], canEditConsole: true,
+        version: 4, createdAt: 100, updatedAt: 400, revokedAt: null },
+    };
+    const fan = { ...lamp, logicalDeviceId: 'fan', name: 'Fan', share: { ...lamp.share, shareId: 'F' } };
+    const viewer: DeviceV2ReceivedDevice = { ...lamp, share: {
+      ...lamp.share, role: 'viewer', commandEndpointKeys: null, canEditConsole: false, version: 5, updatedAt: 500,
+    } };
+    const owner = { logicalDeviceId: 'owned', name: 'Owner', deviceType: 'diy', cloudEnabled: true, state: 'active' };
+    const response = (...devices: DeviceV2ReceivedDevice[]) => new HttpResponse({
+      status: 200, body: { status: 200, data: { devices } },
+    });
+    const get = vi.fn();
+    const sharing = new DeviceV2SharingService({ get } as any, { active: f.active } as any);
+    f.sharing.listReceived.mockImplementation(() => sharing.listReceived());
+    f.sharing.watchOwnerChanges.mockImplementation(read => sharing.watchOwnerChanges(read));
+    f.sharing.listDevice.mockResolvedValue({ logicalDeviceId: 'owned', shares: [], invitations: [] });
+    const start = (initial = lamp) => {
+      f.data.loadGatewayData({ id: scope.accountId }, [owner], [initial, fan]);
+      f.page.tab = 'received';
+      f.page.ngOnInit();
+    };
+    const close = () => { f.page.ngOnDestroy(); removeDeviceCatalog(scope); };
+    return { f, scope, lamp, fan, viewer, get, response, start, close };
+  }
+
+  it.each(['regrant', 'downgrade'] as const)(
+    'updates the home card and offline directory on a received %s and rejects old grants', async change => {
+      vi.useFakeTimers();
+      const { f, scope, lamp, fan, viewer, get, response, start, close } = receivedCards(change);
+      // Grant versions are local to a share. A replacement can start below G1's version.
+      const next = change === 'downgrade' ? viewer : { ...viewer, share: {
+        ...viewer.share, shareId: 'G2', createdAt: 500, version: 1,
+      } };
+      get.mockReturnValue(of(response(next, fan)));
+      const expectViewer = () => {
+        expect(f.page.receivedDevices.find(row => row.logicalDeviceId === 'lamp')?.share).toEqual(next.share);
+        expect(f.data.device.dict.lamp.data).toMatchObject({
+          shareId: next.share.shareId, accessRole: 'viewer', canCommand: false, commandEndpointKeys: null,
+        });
+        expect(f.data.device.dict.lamp.config.canEditConsole).toBe(false);
+        const catalog = loadDeviceCatalog(scope)!;
+        expect(catalog.find(row => row.device.logicalDeviceId === 'lamp')?.access)
+          .toEqual({ shareId: next.share.shareId, role: 'viewer' });
+        expect(catalog.find(row => row.device.logicalDeviceId === 'fan')?.access?.shareId).toBe('F');
+        expect(catalog.find(row => row.device.logicalDeviceId === 'owned')?.shared).toBe(false);
+        expect(f.data.device.dict.fan.data).toMatchObject({ shareId: 'F', canCommand: true });
+      };
+      try {
+        start();
+        expect(f.data.device.dict.lamp.data).toMatchObject({ shareId: 'G1', canCommand: true });
+        f.page.ionViewDidEnter();
+        // Only the received directory changes. No outside catalog reload installs the new grant.
+        await vi.advanceTimersByTimeAsync(10_000);
+        expect(get).toHaveBeenCalledWith(API.DEVICE_V2.RECEIVED_SHARES, { observe: 'response' });
+        expectViewer();
+
+        // A slow background read is superseded by a full refresh before the old result arrives.
+        const late = new Subject<ReturnType<typeof response>>();
+        get.mockReturnValueOnce(late);
+        await vi.advanceTimersByTimeAsync(10_000);
+        expect(late.observed).toBe(true);
+        await f.page.retryShares();
+        late.next(response(lamp, fan));
+        late.complete();
+        await vi.advanceTimersByTimeAsync(0);
+        expectViewer();
+
+        // Even a new request may hit a lagging directory after the replacement was confirmed.
+        get.mockReturnValue(of(response(lamp, fan)));
+        await f.page.retryShares();
+        expectViewer();
+        expect(f.sharing.leaveShare).not.toHaveBeenCalled();
+        expect(f.sharing.acceptInvitation).not.toHaveBeenCalled();
+      } finally { close(); vi.useRealTimers(); }
+    });
+
+  it.each(['stale', 'empty'] as const)(
+    'keeps a confirmed downgrade when checking a different missing card returns a %s directory', async second => {
+      const { f, scope, lamp, fan, viewer, get, response, start, close } = receivedCards(second);
+      try {
+        start();
+        get.mockReturnValueOnce(of(response(viewer)))
+          .mockReturnValueOnce(of(second === 'stale' ? response(lamp, fan) : response()));
+        await f.page.loadShares();
+        expect(get).toHaveBeenCalledTimes(2);
+        expect(f.page.receivedDevices).toEqual(second === 'stale' ? [viewer, fan] : []);
+        expect(f.data.device.dict.lamp.data).toMatchObject({ accessRole: 'viewer', canCommand: false });
+        expect(f.data.device.dict.lamp.config.canEditConsole).toBe(false);
+        const catalog = loadDeviceCatalog(scope)!;
+        expect(catalog.find(row => row.device.logicalDeviceId === 'lamp')?.access?.role).toBe('viewer');
+        expect(catalog.some(row => row.device.logicalDeviceId === 'fan')).toBe(second === 'stale');
+        expect(f.data.device.list.includes('fan')).toBe(second === 'stale');
+        expect(f.data.hasLeftShare('fan', 'F')).toBe(false);
+      } finally { close(); }
+    });
+
+  it('does not enable new control from a first read if the confirmation no longer lists that grant', async () => {
+    const { f, scope, lamp, fan, viewer, get, response, start, close } = receivedCards('upgrade-gap');
+    try {
+      start(viewer);
+      const next = { ...lamp, share: { ...lamp.share, version: 6, updatedAt: 600 } };
+      get.mockReturnValueOnce(of(response(next))).mockReturnValueOnce(of(response(fan)))
+        .mockReturnValueOnce(of(response(next, fan)));
+      await f.page.loadShares();
+      expect(f.page.receivedDevices).toEqual([fan]);
+      expect(f.data.device.dict.lamp.data.canCommand).toBe(false);
+      expect(f.data.device.dict.lamp.config.canEditConsole).toBe(false);
+      expect(loadDeviceCatalog(scope)?.find(r => r.device.logicalDeviceId === 'lamp')?.access?.role).toBe('viewer');
+      await f.page.loadShares();
+      expect(f.data.device.dict.lamp.data.canCommand).toBe(true);
+      expect(f.data.device.dict.lamp.config.canEditConsole).toBe(true);
+      expect(get).toHaveBeenCalledTimes(3);
+    } finally { close(); }
+  });
+
+  it('retains the latest same-role version across an empty directory until a card is confirmed missing', async () => {
+    const { f, scope, lamp, fan, viewer, get, response, start, close } = receivedCards('version-gap');
+    try {
+      // The first and last confirmed permissions match, but the intervening operator grant is obsolete.
+      start({ ...viewer, share: { ...viewer.share, version: 3, updatedAt: 300 } });
+      get.mockReturnValueOnce(of(response(viewer, fan)))
+        .mockReturnValueOnce(of(response(viewer))).mockReturnValueOnce(of(response()))
+        .mockReturnValueOnce(of(response(lamp)));
+      await f.page.loadShares();
+      expect(f.page.receivedDevices[0].share.version).toBe(5);
+      await f.page.loadShares();
+      expect(f.page.receivedDevices).toEqual([]);
+      expect(f.data.device.list).toEqual(['owned', 'lamp']);
+      await f.page.loadShares();
+      expect(get).toHaveBeenCalledTimes(4);
+      expect(f.page.receivedDevices).toEqual([viewer]);
+      expect(f.data.device.dict.lamp.data).toMatchObject({ accessRole: 'viewer', canCommand: false });
+      expect(loadDeviceCatalog(scope)?.find(row => row.shared)?.access?.role).toBe('viewer');
+    } finally { close(); }
+  });
+
+  it('waits for both directories before retiring an explicitly revoked grant', async () => {
+    const { f, scope, lamp, fan, get, response, start, close } = receivedCards('revoked');
+    const confirm = new Subject<ReturnType<typeof response>>();
+    const revoked: DeviceV2ReceivedDevice = { ...lamp, share: {
+      ...lamp.share, state: 'revoked', version: 5, updatedAt: 500, revokedAt: 500,
+    } };
+    try {
+      start();
+      get.mockReturnValueOnce(of(response(revoked, fan))).mockReturnValueOnce(confirm);
+      const read = f.page.loadShares();
+      await vi.waitFor(() => expect(confirm.observed).toBe(true));
+      expect(f.data.device.list).toContain('lamp');
+      expect(loadDeviceCatalog(scope)?.some(row => row.access?.shareId === 'G1')).toBe(true);
+      confirm.next(response(revoked, fan));
+      await read;
+      expect(get).toHaveBeenCalledTimes(2);
+      expect(f.page.receivedDevices).toEqual([fan]);
+      expect(f.data.device.list).toEqual(['owned', 'fan']);
+      expect(loadDeviceCatalog(scope)?.some(row => row.access?.shareId === 'G1')).toBe(false);
+      expect(f.data.hasLeftShare('lamp', 'G1')).toBe(false);
+      expect(f.sharing.leaveShare).not.toHaveBeenCalled();
+    } finally { confirm.complete(); close(); }
+  });
+
+  it('preserves narrower live console capabilities when only another grant changes', async () => {
+    const { f, lamp, fan, viewer, get, response, start, close } = receivedCards('live-console');
+    try {
+      start();
+      installConsole(f.data.device.dict.lamp, {
+        logicalDeviceId: 'lamp', name: 'Lamp', deviceType: 'diy', revision: 7, layout: null,
+        uiConfig: {}, defaultMode: 'normal', availableModes: ['normal'],
+        capabilities: { canRead: true, canCommand: false, commandEndpointKeys: [],
+          canEditConsole: false, canManageSharing: false },
+      });
+      const changedFan = { ...fan, share: { ...viewer.share, shareId: 'F' } };
+      get.mockReturnValueOnce(of(response(lamp, changedFan)));
+      await f.page.loadShares();
+      expect(f.page.receivedDevices).toEqual([lamp, changedFan]);
+      expect(f.data.device.dict.fan.data).toMatchObject({ accessRole: 'viewer', canCommand: false });
+      expect(f.data.device.dict.lamp.data).toMatchObject({ accessRole: 'operator', canCommand: false, commandEndpointKeys: [] });
+      expect(f.data.device.dict.lamp.config.canEditConsole).toBe(false);
+    } finally { close(); }
   });
 
   it('rechecks the last shared home card when a second revocation lands during confirmation', async () => {

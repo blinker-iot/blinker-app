@@ -25,7 +25,7 @@ import { DeviceV2OwnerShares, DeviceV2PendingInvitation } from 'src/app/core/mod
 import { AppVisibilityService } from 'src/app/core/services/app-visibility.service';
 import { DataService } from 'src/app/core/services/data.service';
 import { API } from '../../../configs/api.config';
-import { DeviceV2SharingService, hasNewShareMember, leaveShareFailureReason, OwnerPollRetries, reconcileOwnerShares } from 'src/app/core/services/device-v2-sharing.service';
+import { DeviceV2SharingService, hasNewShareMember, leaveShareFailureReason, OwnerPollRetries, ownerGrantRemovals, reconcileOwnerShares } from 'src/app/core/services/device-v2-sharing.service';
 import { DeviceV2ShareInvitationService, openDirectedInvitation } from 'src/app/core/services/device-v2-share-invitation.service';
 import { PublicConsoleBookmarksService } from 'src/app/core/services/public-console-bookmarks.service';
 import { NoticeService } from 'src/app/core/services/notice.service';
@@ -69,7 +69,6 @@ export class ShareManagerPage implements OnInit, OnDestroy {
   private readonly pollRetries = new OwnerPollRetries();
   private visibleOwners = new WeakSet<DeviceV2OwnerShares>();
   private ownerWake?: { current: () => boolean; remaining: Set<string>; loadGeneration: number };
-  private readonly removedVersions = new Map<string, Map<string, number>>();
   private receivedRead?: object;
   private receivedWake?: () => boolean;
   private receivedRetry?: { current: () => boolean; remaining: number };
@@ -299,7 +298,6 @@ export class ShareManagerPage implements OnInit, OnDestroy {
     this.ownerWake = undefined;
     this.staleOwners.clear();
     this.receivedError = '';
-    this.removedVersions.clear();
   }
 
   private async refreshMembers(hint: boolean, active: () => boolean, reconnected = false): Promise<void> {
@@ -484,7 +482,8 @@ export class ShareManagerPage implements OnInit, OnDestroy {
         }
       }
     };
-    let rows = await this.sharing.listReceived();
+    const first = await this.sharing.listReceived();
+    let rows = first;
     if (!valid()) return () => {};
     excludeVisible(rows);
     if (cards.size) {
@@ -494,16 +493,14 @@ export class ShareManagerPage implements OnInit, OnDestroy {
     }
     // A full page read can still be waiting on its owner requests at this point.
     return () => {
-      if (!valid()) return;
-      this.dataService.share = { ...this.shareData, received: this.currentReceived(rows) };
-      if (!cards.size || this.receivedWake || this.visibility?.active.value === false) return;
+      if (!valid() || this.receivedWake || this.visibility?.active.value === false) return;
       this.retiringReceivedCards = true;
       try {
+        this.dataService.updateReceivedShareCards(this.currentReceived(rows),
+          first === rows ? [] : this.currentReceived(first));
         for (const [id, shareId] of cards) {
           if (!current()) break;
-          if (this.receivedCardGrant(id) === shareId) {
-            this.dataService.removeReceivedShareCard(id, shareId);
-          }
+          if (this.receivedCardGrant(id) === shareId) this.dataService.removeReceivedShareCard(id, shareId);
         }
       } finally { this.retiringReceivedCards = false; }
     };
@@ -880,14 +877,15 @@ export class ShareManagerPage implements OnInit, OnDestroy {
   }
 
   private ownerSnapshot(next: DeviceV2OwnerShares, before?: DeviceV2OwnerShares): DeviceV2OwnerShares {
-    const removed = this.removedVersions.get(next.logicalDeviceId) ?? new Map<string, number>();
+    const history = ownerGrantRemovals(this.dataService);
+    const removed = history.get(next.logicalDeviceId) ?? new Map<string, number>();
     const snapshot = reconcileOwnerShares(next, before, removed);
     if (this.visible && this.tab === 'sharing' && this.visibility?.active.value !== false) {
       this.visibleOwners.add(snapshot);
     }
     this.pollRetries.clear(next.logicalDeviceId);
-    if (removed.size) this.removedVersions.set(next.logicalDeviceId, removed);
-    else this.removedVersions.delete(next.logicalDeviceId);
+    if (removed.size) history.set(next.logicalDeviceId, removed);
+    else history.delete(next.logicalDeviceId);
     return snapshot;
   }
 

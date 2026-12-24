@@ -18,6 +18,7 @@ import {
   CurrentUser,
   DeviceKeyLogicalDevice,
   DeviceV2ReceivedDevice,
+  DeviceV2ShareGrant,
   DeviceV2PresenceMetadata,
 } from '../model/response.model';
 
@@ -581,7 +582,7 @@ export class DataService {
     complete = true,
   ): void {
     this.loadGatewayUser(currentUser);
-    received = received.filter(item => !this.hasLeftShare(item.logicalDeviceId, item.share?.shareId));
+    received = this.latestReceivedGrants(received.filter(item => !this.hasLeftShare(item.logicalDeviceId, item.share?.shareId)));
 
     this.ownedDeviceCount = new Set(devices
       .filter(device => device.state !== 'deleted')
@@ -620,15 +621,77 @@ export class DataService {
       // The owner request completed even if the separate share lookup failed.
       // Never carry an unverified grant into the replacement snapshot.
       const cacheable = complete ? inventory : inventory.filter(item => !item.shared);
-      if (complete || cacheable.length) saveDeviceCatalog(scope, cacheable.map(item => {
-        const current = this.device.dict[item.device.logicalDeviceId];
-        return { ...item, device: { ...item.device, name: current?.name || item.device.name,
-          displayMetadata: current?.displayMetadata } };
-      }));
+      if (complete || cacheable.length) saveDeviceCatalog(scope, cacheable.map(item => this.catalogEntry(item)));
       else removeDeviceCatalog(scope);
     }
     // A synchronous subscriber can remove a card or switch account. Finish
     // writing this snapshot first so it cannot undo that later change.
+    this.publishDeviceInventory();
+  }
+
+  private catalogEntry(item: DeviceCatalogItem): DeviceCatalogItem {
+    const current = this.device.dict[item.device.logicalDeviceId];
+    return { ...item, device: { ...item.device, name: current?.name || item.device.name,
+      displayMetadata: current?.displayMetadata } };
+  }
+
+  // Versions only order changes to the same grant. A replacement grant
+  // starts at version 1, so compare issue times across distinct IDs instead.
+  // An omitted row stays omitted, even when an older active row is in memory.
+  private latestReceivedGrants(rows: DeviceV2ReceivedDevice[]): DeviceV2ReceivedDevice[] {
+    const known = new Map(this.share.received.map(row => [row.logicalDeviceId, row.share]));
+    return rows.map(row => {
+      const id = row.logicalDeviceId;
+      const card = this.device.dict[id];
+      const old: DeviceV2ShareGrant | undefined = known.get(id) ?? (card?.config?.isShared ? card.share : undefined);
+      const next = row.share;
+      if (next?.state !== 'active') return row;
+      if (old?.state === 'active' && !this.hasLeftShare(id, old.shareId)) {
+        const older = old.shareId === next.shareId ? old.version > next.version
+          : old.createdAt > next.createdAt;
+        if (older) return { ...row, share: old };
+      }
+      known.set(id, next);
+      return row;
+    });
+  }
+
+  // The second read confirms omissions. Keep any newer grant already seen
+  // on the first read, but use only the final list for the received tab.
+  updateReceivedShareCards(rows: DeviceV2ReceivedDevice[], first: DeviceV2ReceivedDevice[] = []): void {
+    const observations = this.latestReceivedGrants([...first, ...rows]);
+    this.share = { ...this.share, received: observations.slice(first.length) };
+    const replacements = new Map<string, DeviceCatalogItem>();
+    const confirmed = new Set(rows.map(row => row.logicalDeviceId));
+    const byId = new Map(observations.map(row => [row.logicalDeviceId, row]));
+    for (const [id, row] of byId) {
+      const card = this.device.dict[id];
+      const grant = row.share;
+      if (!card?.config?.isShared || grant?.state !== 'active') continue;
+      // Compare directory rights, never the live console's effective rights:
+      // it may independently disable a command while the device is offline.
+      const old: DeviceV2ShareGrant | undefined = card.share;
+      if (old && old.shareId === grant.shareId && old.role === grant.role &&
+        !!old.canEditConsole === !!grant.canEditConsole &&
+        JSON.stringify(old.commandEndpointKeys) === JSON.stringify(grant.commandEndpointKeys)) {
+        card.share = grant;
+        continue;
+      }
+      // A first-read-only downgrade to read-only can safely take effect.
+      // Wait for the next full observation before enabling control or editing.
+      if (!confirmed.has(id) && (grant.role === 'operator' || grant.canEditConsole)) continue;
+      replacements.set(id, { device: row, state: 'active', shared: true, access: grant });
+    }
+    if (!replacements.size) return;
+    // Keep unrelated shared cards, including those still awaiting confirmation.
+    // Only a full inventory can establish ownership for a previously unseen ID.
+    this.applyDeviceInventory([...replacements.values()], false, 'all');
+    const scope = deviceV2AccountCacheScope(this, API.BASE_URL);
+    const cached = scope && loadDeviceCatalog(scope);
+    if (scope && cached) saveDeviceCatalog(scope, cached.map(row => {
+      const newer = row.shared && replacements.get(row.device.logicalDeviceId);
+      return newer ? this.catalogEntry(newer) : row;
+    }));
     this.publishDeviceInventory();
   }
 
@@ -639,11 +702,11 @@ export class DataService {
   reconcileExistingShares(received: DeviceV2ReceivedDevice[]): void {
     const existing = new Set(this.device.list.filter(id => this.device.dict[id]?.config?.isShared));
     if (!existing.size) return;
-    const current = received.filter(device => existing.has(device.logicalDeviceId) && device.share.state === 'active'
-      && !this.hasLeftShare(device.logicalDeviceId, device.share.shareId));
+    const current = this.latestReceivedGrants(received.filter(device => existing.has(device.logicalDeviceId) && device.share.state === 'active'
+      && !this.hasLeftShare(device.logicalDeviceId, device.share.shareId)));
     const shares = current.map(device => ({ device, shared: true, state: 'active', access: device.share }));
     this.share.received = current;
-    this.applyDeviceInventory(shares, false, true);
+    this.applyDeviceInventory(shares, false, 'owners');
     const scope = deviceV2AccountCacheScope(this, API.BASE_URL);
     const cached = scope && loadDeviceCatalog(scope);
     if (scope && cached) saveDeviceCatalog(scope, [...cached.filter(row => !row.shared), ...shares]);
@@ -663,14 +726,14 @@ export class DataService {
   private applyDeviceInventory(
     inventory: (DeviceCatalogItem & { device: DeviceCatalogItem['device'] & DeviceV2PresenceMetadata })[],
     restored = false,
-    keepOwners = false,
+    retain?: 'owners' | 'all',
   ): void {
     const previousDevices = this.device?.dict || {};
     const deviceDict: Record<string, BlinkerDevice> = Object.create(null);
-    if (keepOwners) {
+    if (retain) {
       for (const id of this.device.list) {
         const card = previousDevices[id];
-        if (card && !card.config?.isShared) deviceDict[id] = card;
+        if (card && (!card.config?.isShared || retain === 'all')) deviceDict[id] = card;
       }
     }
 
