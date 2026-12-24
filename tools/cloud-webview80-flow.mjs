@@ -1283,6 +1283,12 @@ try {
     await waitText(pastedBoard, '点我开关灯');
     const tileGeometry = async board => {
       await page.waitForFunction(s => {
+        // Ionic can display the title while the whole route is still sliding.
+        // At a fractional X offset Chrome 80 can report a 159.5px tile as
+        // 159.49998px. Compare the same exact pixels once the route is at rest.
+        const host = document.querySelector(s)?.closest('app-legacy-device-migration');
+        if (host && (host.matches('.ion-page-hidden, .ion-page-invisible')
+          || getComputedStyle(host).transform !== 'none')) return false;
         const tiles = document.querySelectorAll(s + ' gridster-item');
         return tiles.length === 4 && Array.from(tiles).every(node => node.offsetWidth && node.offsetHeight);
       }, {}, board);
