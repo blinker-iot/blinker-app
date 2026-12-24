@@ -34,6 +34,101 @@ async function fixture(cooldown = new BleScanCooldown()) {
 }
 
 describe('WiFiProv scan cooldown and compact phase evidence', () => {
+  it.each(['started', 'cancelled', 'failed'] as const)(
+    'keeps a pending start in its own phase until it is %s, then times only the real stop', async outcome => {
+      const page = await fixture();
+      let settle!: () => void, close!: () => void;
+      plugin.startBleScan.mockReturnValueOnce(new Promise((resolve, reject) => {
+        settle = () => outcome === 'started' ? resolve({ started: true })
+          : reject(Error(outcome === 'cancelled' ? 'BLE_SCAN_CANCELLED' : 'BLE_SCAN_THROTTLED'));
+      }));
+      plugin.stopBleScan.mockReturnValueOnce(new Promise<void>(resolve => { close = resolve; }));
+      const starting = page.startBleScan(); await turn();
+      await vi.advanceTimersByTimeAsync(7);
+      const stopping = page.stopBleScan();
+      await vi.advanceTimersByTimeAsync(40);
+      const pending = page.scanFeedback.events.at(-1);
+      expect(plugin.stopBleScan).not.toHaveBeenCalled();
+      settle(); await starting; await turn();
+      expect(plugin.stopBleScan).toHaveBeenCalledOnce();
+      await vi.advanceTimersByTimeAsync(23);
+      close(); await stopping;
+      expect(pending).toMatchObject({ phase: 'native-start', outcome: 'enter' });
+      const rows = page.scanFeedback.events.filter(row => row.phase === 'native-start' && row.outcome !== 'enter');
+      expect(rows).toEqual([{ run: 1, phase: 'native-start', elapsedMs: 47,
+        ...(outcome === 'failed' ? { outcome: 'failure', code: 'BLE_SCAN_THROTTLED' }
+          : { outcome: outcome === 'started' ? 'ok' : 'cancelled' }) }]);
+      if (outcome === 'failed') {
+        expect(page.scanRetrySeconds).toBe(30);
+        expect(page.scanFeedback.events.at(-1)).toEqual(rows[0]);
+      } else {
+        expect(page.scanFeedback.events.at(-1)).toEqual({ run: 1, phase: 'native-stop', outcome: 'stopped', elapsedMs: 23 });
+        expect(page.scanTimingSummary).toContain('47 ms');
+        expect(page.scanTimingSummary).toContain('23 ms');
+        if (outcome === 'cancelled') expect(page.scanTimingSummary).toContain('已取消');
+      }
+      expect(plugin.startBleScan).toHaveBeenCalledOnce();
+    });
+  it('distinguishes the discovery deadline from a manual stop and still waits for the stop receipt', async () => {
+    const page = await fixture();
+    await page.startBleScan();
+    await vi.advanceTimersByTimeAsync(500);
+    await page.stopBleScan();
+    let close!: () => void;
+    plugin.stopBleScan.mockReturnValueOnce(new Promise<void>(resolve => { close = resolve; }));
+    await page.startBleScan();
+    await vi.advanceTimersByTimeAsync(12_000);
+    expect(page.scanFeedback.events.at(-1)).toMatchObject({ phase: 'native-stop', outcome: 'enter' });
+    expect(page.operationBusy).toBe(true);
+    await vi.advanceTimersByTimeAsync(19);
+    close(); await turn();
+    expect(page.scanFeedback.events.filter(e => e.phase === 'discovery' && e.outcome !== 'enter')).toEqual([
+      { run: 1, phase: 'discovery', outcome: 'ok', elapsedMs: 500 },
+      { run: 2, phase: 'discovery', outcome: 'deadline', elapsedMs: 12_000 },
+    ]);
+    expect(page.scanFeedback.events.at(-1)).toEqual({ run: 2, phase: 'native-stop', outcome: 'stopped', elapsedMs: 19 });
+    expect(page.scanTimingSummary).toContain('达到扫描时限');
+    expect(page.scanTimingSummary).toContain('12000 ms');
+    expect(page.scanTimingSummary).toContain('19 ms');
+    expect(plugin.startBleScan).toHaveBeenCalledTimes(2);
+    expect(plugin.stopBleScan).toHaveBeenCalledTimes(2);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+  it('keeps one cancellation when a native failure event and a rejected start report the same cancellation', async () => {
+    const page = await fixture();
+    plugin.startBleScan.mockImplementationOnce(async () => {
+      events.get('bleScanState')!({ state: 'failed', message: 'BLE_SCAN_CANCELLED' });
+      throw Error('BLE_SCAN_CANCELLED');
+    });
+    await page.startBleScan();
+    expect(page.scanFeedback.events.filter(e => e.outcome === 'cancelled')).toEqual([
+      { run: 1, phase: 'native-start', outcome: 'cancelled', elapsedMs: 0 },
+    ]);
+    expect(page.phase).toBe('idle');
+    expect(page.scanTimingSummary).toContain('已取消');
+    expect(plugin.stopBleScan).not.toHaveBeenCalled();
+  });
+  it('retires a pending start exactly once on leave and keeps stale results out of the next run', async () => {
+    const page = await fixture();
+    const oldResult = events.get('bleScanResult')!;
+    let resolve!: () => void;
+    plugin.startBleScan.mockReturnValueOnce(new Promise(done => { resolve = () => done({ started: true }); }));
+    const starting = page.startBleScan(); await turn();
+    await vi.advanceTimersByTimeAsync(34);
+    page.ionViewWillLeave();
+    vi.spyOn(page as any, 'preparePage').mockImplementation(() => (page as any).bindPluginEvents());
+    const returning = page.ionViewWillEnter(); await turn();
+    resolve(); await Promise.all([starting, returning]);
+    expect(page.scanFeedback.events.at(-1)).toEqual({ run: 1, phase: 'native-start', outcome: 'cancelled', elapsedMs: 34 });
+    expect(plugin.startBleScan).toHaveBeenCalledOnce();
+    await page.startBleScan(); await vi.advanceTimersByTimeAsync(51);
+    oldResult({ id: 'private-id', name: 'private-name' });
+    events.get('bleScanState')!({ state: 'completed' });
+    expect(page.scanFeedback.events.at(-1)).toEqual({ run: 2, phase: 'discovery', outcome: 'completed', elapsedMs: 51 });
+    expect(page.scanFeedback.events.some(e => e.outcome === 'first-result')).toBe(false);
+    expect(page.scanTimingsJson).not.toContain('private');
+    expect(vi.getTimerCount()).toBe(0);
+  });
   it('keeps one failure, shows a wait, blocks repeated starts and never automatically retries', async () => {
     const page = await fixture(); await page.startBleScan();
     events.get('error')!({ operation: 'startBleScan', message: 'BLE_SCAN_THROTTLED' });

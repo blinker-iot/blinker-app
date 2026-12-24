@@ -344,9 +344,21 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
     const phase = { permissions: '扫描权限', ownership: '扫描器交接', 'native-start': '原生扫描启动',
       discovery: '发现设备', 'native-stop': '停止扫描' }[last.phase];
     const outcome = { enter: '进行中', ok: '已完成', 'first-result': '首个结果', completed: '已结束',
-      stopped: '已停止', cancelled: '已取消', failure: '失败' }[last.outcome];
+      stopped: '已停止', cancelled: '已取消', deadline: '达到扫描时限', failure: '失败' }[last.outcome];
     const reason = this.scanFeedback.permissionFailure;
-    return `${phase} · ${reason ?? outcome} · ${last.elapsedMs} ms`;
+    const summary = `${phase} · ${reason ?? outcome} · ${last.elapsedMs} ms`;
+    if (last.phase !== 'native-stop') return summary;
+    // A quick stop can finish straight from native-start, without a discovery phase.
+    const rows = this.scanFeedback.events;
+    for (let i = rows.length - 2; i >= 0 && rows[i].run === last.run; i--) {
+      const previous = rows[i];
+      if (previous.phase === 'native-stop') continue;
+      const title = previous.phase === 'native-start'
+        ? previous.outcome === 'cancelled' ? '扫描启动已取消' : '原生扫描启动'
+        : previous.outcome === 'deadline' ? '达到扫描时限' : '扫描用时';
+      return `${title} · ${previous.elapsedMs} ms，${summary}`;
+    }
+    return summary;
   }
   get scanFailureHint(): string {
     const last = this.scanFeedback.events[this.scanFeedback.events.length - 1];
@@ -1043,43 +1055,46 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
         || this.discoveryStopping || this.phase !== 'scanning') return;
       this.scanFeedback.advance('discovery');
       this.clearScanTimer();
-      this.scanTimer = setTimeout(() => void this.stopBleScan('未发现设备，请确认 ESP32 已进入配网模式'), 12000);
+      this.scanTimer = setTimeout(() => void this.stopBleScan('未发现设备，请确认 ESP32 已进入配网模式', 'deadline'), 12000);
     } catch (error) {
       if (!this.current(generation)) return;
       // The bridge may report one cancellation through both its event and
       // rejected start. Selection still owns the separate stop confirmation.
       if (nativeStart && bleScanFailureCode(error) === 'BLE_SCAN_CANCELLED') {
-        if (!this.discoveryStopping) this.finishDiscovery('stopped', '扫描已停止');
+        if (!this.discoveryStopping) this.finishDiscovery('cancelled', '扫描已停止');
       } else this.scanFailed(error, 'BLE 扫描启动失败');
     } finally {
       this.scanRequestPending = false;
     }
   }
 
-  stopBleScan(emptyMessage = '扫描已停止'): Promise<boolean> {
+  stopBleScan(emptyMessage = '扫描已停止', reason: 'manual' | 'deadline' = 'manual'): Promise<boolean> {
     this.clearScanTimer();
     if (!this.nativeSupported) return Promise.resolve(true);
     if (this.discoveryStopping) return this.discoveryStopping;
     const generation = this.generation;
-    const stopping = this.stopDiscovery(this.discoveryStarting, generation, emptyMessage).finally(() => {
+    const stopping = this.stopDiscovery(this.discoveryStarting, generation, emptyMessage, reason).finally(() => {
       if (this.discoveryStopping === stopping) this.discoveryStopping = undefined;
     });
     this.discoveryStopping = stopping;
     return stopping;
   }
 
-  private async stopDiscovery(starting: Promise<void> | undefined, generation: number, emptyMessage: string): Promise<boolean> {
-    this.scanFeedback.advance('native-stop');
+  private async stopDiscovery(starting: Promise<void> | undefined, generation: number, emptyMessage: string,
+    reason: 'manual' | 'deadline'): Promise<boolean> {
     try {
       // An observed device can arrive before the start bridge promise. Drain
       // that exact acquisition before stopping it or admitting selection.
-      await starting?.catch(() => undefined);
+      const cancelled = await starting?.catch(error => bleScanFailureCode(error) === 'BLE_SCAN_CANCELLED');
       if (!this.current(generation)) return false; // Page cleanup owns the close.
       if (this.provisioningOwnedElsewhere) {
         this.scanFailed(Error('BLE_SCAN_BUSY'), '扫描器被占用，请稍后重试。');
         return false;
       }
       this.clearScanTimer();
+      // Time the stop call itself. A pending start owns its entire wait and
+      // any failure, even if the user already tapped Stop or chose a device.
+      this.scanFeedback.advance('native-stop', cancelled ? 'cancelled' : reason === 'deadline' ? 'deadline' : 'ok');
       await WiFiProv.stopBleScan();
     } catch {
       if (this.current(generation)) {
@@ -1095,7 +1110,7 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
     return true;
   }
 
-  private finishDiscovery(outcome: 'stopped' | 'completed', emptyMessage: string): void {
+  private finishDiscovery(outcome: 'stopped' | 'completed' | 'cancelled', emptyMessage: string): void {
     if (!this.isScanning) return;
     this.clearScanTimer();
     this.scanFeedback.end(outcome);
@@ -3408,7 +3423,7 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
               // Android can emit completed and stopped before the explicit
               // stop settles. Only its promise can confirm this handoff.
               if (this.discoveryStopping) return;
-              this.finishDiscovery(cancelled || event.state === 'stopped' ? 'stopped' : 'completed',
+              this.finishDiscovery(cancelled ? 'cancelled' : event.state === 'stopped' ? 'stopped' : 'completed',
                 cancelled ? '扫描已停止' : '扫描已结束，未发现设备');
             }
           });

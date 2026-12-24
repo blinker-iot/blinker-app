@@ -8,7 +8,7 @@ import {
 import { FormsModule } from '@angular/forms';
 import { OtaExamples } from '../ota/ota-examples';
 import { Capacitor } from '@capacitor/core';
-import { bleScanner } from '../../core/bluetooth/scan';
+import { bleScanner, scanFailure } from '../../core/bluetooth/scan';
 
 import {
   IonBackButton,
@@ -220,10 +220,11 @@ export class BleOtaPage implements OnDestroy {
       catch (error) { if (!abort.signal.aborted) throw error; }
     } catch (error) {
       this.isScanning = false;
-      const message = this.errorMessage(error);
+      const failure = scanFailure(error);
+      const message = failure?.message ?? this.errorMessage(error);
       this.state = 'error';
       this.statusMessage = '扫描失败';
-      this.statusDetail = message;
+      this.statusDetail = failure?.detail ?? message;
       await this.showToast(message);
     } finally {
       if (this.scanAbort === abort) { this.scanAbort = undefined; this.scanWork = undefined; this.isScanning = false; }

@@ -10,7 +10,7 @@ import {
 import { FormsModule } from '@angular/forms';
 import { Clipboard } from '@capacitor/clipboard';
 import { Capacitor } from '@capacitor/core';
-import { bleScanner } from '../../core/bluetooth/scan';
+import { bleScanner, scanFailure } from '../../core/bluetooth/scan';
 
 import {
   IonBackButton,
@@ -393,9 +393,10 @@ export class BleDebugPage implements OnInit, OnDestroy {
 
       this.capturePermissionProblem(error);
 
-      const message = this.errorMessage(error);
+      const failure = scanFailure(error);
+      const message = failure?.message ?? this.errorMessage(error);
 
-      this.addLog('error', '扫描失败', message);
+      this.addLog('error', '扫描失败', failure?.detail ?? message);
       await this.showToast(message);
     } finally {
       if (this.scanAbort === abort) {

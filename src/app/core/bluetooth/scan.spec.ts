@@ -32,6 +32,33 @@ describe('Android scan event bridge (not a physical SDK fault injection)', () =>
     expect(await work).toMatchObject({ message: 'BLE_SCAN_THROTTLED', retryAfterMs: 30000 });
     expect(native.remove).toHaveBeenCalledOnce();
   });
+  it('shows native scan duration only in details and keeps the toast actionable', async () => {
+    const { bleScanner, scanFailure } = await import('./scan');
+    const work = bleScanner.run([], 1000, undefined, vi.fn()).catch(e => e); await turn();
+    native.addListener.mock.calls[0][1]({ id: native.start.mock.calls[0][0].id,
+      error: 'BLE_SCAN_THROTTLED', phase: 'scan', elapsedMs: 127, retryAfterMs: 2001, address: 'PRIVATE' });
+    const error = await work;
+    expect(error).toMatchObject({ phase: 'scan', elapsedMs: 127, retryAfterMs: 2001 });
+    expect(error).not.toHaveProperty('address');
+    const report = scanFailure(error)!;
+    expect(report.message).toContain('3 秒后');
+    expect(report.message).not.toMatch(/ms|PRIVATE|BLE_SCAN/);
+    expect(report.detail).toContain('原生扫描耗时 127 ms');
+    expect(scanFailure(new Error('not a scan error'))).toBeUndefined();
+  });
+  it.each([{}, { phase: 'connect', elapsedMs: 2 }, { phase: 'scan', elapsedMs: -1 },
+    { phase: 'scan', elapsedMs: 'PRIVATE' }])('ignores absent or invalid scan timings %o', async fields => {
+    const { bleScanner, scanFailure } = await import('./scan');
+    const work = bleScanner.run([], 1000, undefined, vi.fn()).catch(e => e); await turn();
+    native.addListener.mock.calls[0][1]({ id: native.start.mock.calls[0][0].id,
+      error: 'BLE_SCAN_REGISTRATION_FAILED', ...fields });
+    const error = await work;
+    expect(error).not.toHaveProperty('elapsedMs');
+    const report = scanFailure(error)!;
+    expect(report.detail).toBe(report.message);
+    expect(report.message).not.toMatch(/ms|PRIVATE|BLE_SCAN/);
+    expect(report.message).toContain('系统未能启动扫描');
+  });
   it('old id callbacks cannot fail or feed a successor, while binary advertisements are decoded', async () => {
     const { bleScanner } = await import('./scan');
     const first = bleScanner.run([], 1000, undefined, vi.fn()).catch(e => e); await turn();
