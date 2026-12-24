@@ -275,6 +275,71 @@ describe('interface studio workflow', () => {
     await page.generate(); expect(page.error).toBe(''); expect(page.canApply).toBe(true);
   });
 
+  it.each([
+    { change: 'unit', patch: { unit: 'K' } },
+    { change: 'minimum', patch: { minimum: -20 } },
+    { change: 'maximum', patch: { maximum: 100 } },
+    { change: 'step', patch: { step: 0.5 } },
+    { change: 'notification support', patch: { notifies: false } },
+  ])('discards a late preview when only the $change changes under the same manifest fingerprint', async ({ patch }) => {
+    await select('ai');
+    const proposal = { summary: '旧参数', tiles: page.sourceTiles.slice() };
+    let finish!: (value: unknown) => void;
+    generate.mockReturnValueOnce(new Promise(resolve => { finish = resolve; }));
+    const request = page.generate();
+    const options = generate.mock.lastCall![3];
+    state.next({ ...snapshot, endpoints: [snapshot.endpoints[0], { ...snapshot.endpoints[1], ...patch }] });
+    expect(options.signal.aborted).toBe(true);
+    options.onPreview(proposal);
+    finish(proposal);
+    await request;
+    expect(page.generating).toBe(false);
+    expect(page.generated).toBe(false);
+    expect(page.summary).toBe('');
+    expect(page.canApply).toBe(false);
+    await page.apply();
+    expect(saveLayout).not.toHaveBeenCalled();
+    expect(generate).toHaveBeenCalledOnce();
+  });
+
+  it.each(['choices', 'maxLength'])('rechecks a completed draft after an in-place %s edit without another State', async change => {
+    const mode = { ...snapshot.endpoints[1], key: 'mode', valueType: 'text' as const,
+      value: 'low', writable: true, choices: ['low', 'high'], maxLength: 12, unit: undefined };
+    state.next({ ...snapshot, endpoints: [snapshot.endpoints[0], mode] });
+    await select('ai');
+    generate.mockResolvedValueOnce({ summary: '模式', tiles: page.sourceTiles });
+    await page.generate();
+    expect(page.canApply).toBe(true);
+    if (change === 'choices') mode.choices[1] = 'auto';
+    else mode.maxLength = 8;
+    expect(page.canApply).toBe(false);
+    await page.apply();
+    expect(page.generated).toBe(false);
+    expect(saveLayout).not.toHaveBeenCalled();
+  });
+
+  it('keeps a pending result across live values, equivalent choices and hidden field changes', async () => {
+    const mode = { ...snapshot.endpoints[1], key: 'mode', valueType: 'text' as const,
+      value: 'low', writable: true, choices: ['low', 'high'], unit: undefined };
+    device.config.hiddenEndpointKeys = ['temperature'];
+    state.next({ ...snapshot, endpoints: [mode, { ...snapshot.endpoints[1], id: 3 }] });
+    await select('ai');
+    let finish!: (value: unknown) => void;
+    generate.mockReturnValueOnce(new Promise(resolve => { finish = resolve; }));
+    const proposal = { summary: '模式', tiles: page.sourceTiles };
+    const request = page.generate();
+    const options = generate.mock.lastCall![3];
+    state.next({ ...snapshot, endpoints: [
+      { ...mode, choices: [...mode.choices], value: 'high', telemetryMinimumIntervalMs: 5000 },
+      { ...snapshot.endpoints[1], id: 3, unit: 'K' },
+    ] });
+    finish(proposal);
+    await request;
+    expect(options.signal.aborted).toBe(false);
+    expect(page.tiles[0].value).toBe('high');
+    expect(page.canApply).toBe(true);
+  });
+
   it('aborts generation when the device manifest changes', async () => {
     await select('ai'); let finish!: (value: unknown) => void;
     generate.mockReturnValueOnce(new Promise(resolve => { finish = resolve; }));

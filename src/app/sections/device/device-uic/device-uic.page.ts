@@ -1033,20 +1033,20 @@ export class DeviceUicPage implements OnInit, OnDestroy {
     this.render();
   }
 
-  // Console visibility and edit rights can change without a new device manifest.
-  // Live values never change the identity of a draft.
+  // Keep the endpoint binding and the fields sent by workflowManifest, even
+  // when the manifest fingerprint is unchanged. Exclude live samples.
   private visibleBindings(): string {
     const snapshot = this.snapshot;
     if (!snapshot?.manifestAccepted || snapshot.accessInvalidated || !this.canEdit || this.device?.config.disabled) return '';
     const hidden = new Set(this.device?.config.hiddenEndpointKeys);
     return JSON.stringify(snapshot.endpoints.filter(field => !hidden.has(field.key))
-      .map(field => [field.id, field.key, field.role, field.valueType, field.readable, field.writable]));
+      .map(field => [field.id, field.key, field.role, field.valueType, field.readable, field.writable,
+        field.notifies, field.minimum, field.maximum, field.step, field.maxLength, field.unit, field.choices]));
   }
 
   private syncAiInputs(updateReadings = false): void {
     if (this.selected !== 'ai' || !this.device || !this.isV2 || !this.snapshot) return;
-    // A range, unit, permission or session transition can retire the original
-    // confirmation without changing the modern editor's visible field list.
+    // The original editor also checks its own field types and session.
     if (this.originalCheck && !this.currentOriginalApproval(this.originalCheck)) {
       this.cancelOriginalApply();
       this.render();
