@@ -40,6 +40,17 @@ describe('device card production template (state/connectivity/image doubles)', (
 
   const card = () => fixture.nativeElement.querySelector('.device-card') as HTMLElement;
 
+  it.each([false, true])('keeps nearby evidence labelled without changing the Cloud route (linked=%s)', linked => {
+    if (linked) fixture.componentRef.setInput('linkedArtwork', { name: '旧卡', image: 'img/legacy-import/devices/plant1.png' });
+    connectivity.next({ ...connectivity.value, bleNearby: true });
+    fixture.detectChanges();
+    const nearby = card().querySelector('.device-nearby')!;
+    expect(nearby.getAttribute('aria-label')).toBe('蓝牙在附近，非当前控制通道');
+    expect(nearby.getAttribute('title')).toBe(nearby.getAttribute('aria-label'));
+    expect(card().querySelector('.device-status')?.getAttribute('aria-label')).toBe('云端已同步');
+    expect(card().querySelector('.device-state-icon')?.classList.contains('fa-wifi')).toBe(true);
+  });
+
   it('uses one header, image and single footer in either size, leaving the wide side empty', () => {
     expect(card().children.length).toBe(3);
     expect(card().querySelector('.device-heading .device-name-text')?.textContent).toBe('客厅设备');

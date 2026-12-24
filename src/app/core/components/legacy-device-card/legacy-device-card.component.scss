@@ -18,6 +18,13 @@
 .device-id, .device-note { display: block; padding: 0 7% 9px; font-size: 12px; }
 .device-id { white-space: nowrap; text-overflow: ellipsis; overflow: hidden; }
 .device-note { overflow-wrap: anywhere; }
+.device-type {
+  display: block;
+  padding: 0 7% 9px;
+  font-size: 12px;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
 .sr-only {
   position: absolute;
   width: 1px;

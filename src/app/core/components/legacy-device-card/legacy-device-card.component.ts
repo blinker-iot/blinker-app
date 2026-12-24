@@ -83,6 +83,7 @@ export class LegacyDeviceFace implements OnChanges {
   template: `
     <app-legacy-device-face [name]="name" [image]="image" [status]="status" [active]="status === '已注册'"
       [bluetooth]="bluetooth" [hasNote]="hasNote" />
+    @if (bluetooth) { <span class="device-type">蓝牙设备</span> }
     @if (identifier) { <span class="device-id" [title]="identifier">{{ identifier }}</span> }
     @if (note) { <span class="device-note">{{ note }}</span> }
     <span class="sr-only">{{ action }}</span>
