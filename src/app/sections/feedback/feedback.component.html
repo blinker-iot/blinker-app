@@ -182,7 +182,7 @@
           </p>
         </section>
         }
-        <p class="diagnostics-note" role="status">{{ diagnosticsLoading ? '正在整理日志…' : diagnosticsNotice }}</p>
+        <p class="diagnostics-note" role="status">{{ diagnosticsLoading ? '正在检查可附带的日志。取消勾选即可仅提交文字。' : diagnosticsNotice }}</p>
         @if (diagnosticsPreview) { <pre class="diagnostics-preview" tabindex="0" [attr.aria-label]="reviewing ? '上次提交的诊断日志' : '将发送的诊断日志'">{{ diagnosticsPreview }}</pre> }
         }
       </div>

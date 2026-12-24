@@ -17,25 +17,38 @@ type ReadingMode = 'initial' | 'manual';
 export const SNAPSHOT_BUDGET_MS = 500;
 const STANDARD_LOOKUP_MS = 500;
 const EXTENDED_LOOKUP_MS = 2000;
+const ANDROID_MANUAL_LOOKUP_MS = 15_000;
 
 // Only the feedback page makes this anonymous check. A legacy server rejects
 // any extra fields. Resolve the format before preview and never retry a POST.
-async function gatewaySupport(mode: ReadingMode): Promise<GatewaySupport> {
+async function gatewaySupport(mode: ReadingMode, cancel?: AbortSignal): Promise<GatewaySupport> {
   let timer: ReturnType<typeof setTimeout> | undefined;
+  let stop: (() => void) | undefined;
   try {
-    // Android's first request can be delayed by WebView navigation. Give just
-    // that check the manual refresh deadline, without issuing a second request.
-    const extended = mode === 'manual' || Capacitor.getPlatform() === 'android';
+    // The slower deadline is opt-in. A cold visit must not wait for a
+    // congested Android WebView, and a refresh must never resend feedback.
+    const android = Capacitor.getPlatform() === 'android';
+    const budget = android && mode === 'manual' ? ANDROID_MANUAL_LOOKUP_MS
+      : android || mode === 'manual' ? EXTENDED_LOOKUP_MS : STANDARD_LOOKUP_MS;
     const controller = new AbortController();
     const deadline = new Promise<GatewaySupport>(resolve => {
+      stop = () => {
+        resolve({ screen: 'unavailable', aiGeneration: false });
+        controller.abort();
+      };
+      cancel?.addEventListener('abort', stop, { once: true });
       timer = setTimeout(() => {
         resolve({ screen: 'timeout', aiGeneration: false });
         controller.abort();
-      }, extended ? EXTENDED_LOOKUP_MS : STANDARD_LOOKUP_MS);
+      }, budget);
     });
+    if (cancel?.aborted) { stop?.(); return await deadline; }
     return await Promise.race([fetchSupport(controller.signal), deadline]);
   } catch { return { screen: 'unavailable', aiGeneration: false }; }
-  finally { clearTimeout(timer); }
+  finally {
+    clearTimeout(timer);
+    if (stop) cancel?.removeEventListener('abort', stop);
+  }
 }
 
 async function fetchSupport(signal: AbortSignal): Promise<GatewaySupport> {
@@ -102,11 +115,11 @@ function stillCurrent(screen: FeedbackScreen | undefined): screen is FeedbackScr
 }
 
 export async function readFeedbackSupport(mode: ReadingMode = 'initial',
-  onLocal?: (screen: FeedbackScreen) => void): Promise<{ display?: DisplayReading; aiGeneration: boolean }> {
+  onLocal?: (screen: FeedbackScreen) => void, cancel?: AbortSignal): Promise<{ display?: DisplayReading; aiGeneration: boolean }> {
   // Start both reads once. Showing local metrics never grants permission to attach them.
-  const pending = gatewaySupport(mode);
+  const pending = gatewaySupport(mode, cancel);
   const screen = await localScreen();
-  if (mode === 'initial' && onLocal && stillCurrent(screen)) onLocal({ ...screen });
+  if (onLocal && stillCurrent(screen) && (mode === 'initial' || Capacitor.getPlatform() === 'android')) onLocal({ ...screen });
   const support = await pending;
   const { aiGeneration } = support;
   // A slow gateway can outlast a rotation even if the native call already finished.

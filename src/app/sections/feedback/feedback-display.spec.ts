@@ -127,7 +127,7 @@ describe('independent AI and display support in feedback', () => {
     request.mockResolvedValue({ status: 200, headers: new Headers({ 'content-type': 'application/json' }),
       json: () => new Promise(() => {}) });
     const reading = readFeedbackSupport(mode);
-    await vi.advanceTimersByTimeAsync(2000);
+    await vi.advanceTimersByTimeAsync(mode === 'manual' ? 15_000 : 2000);
     expect(await reading).toMatchObject({ aiGeneration: false, display: { include: false, limitation: 'timeout' } });
     expect(request).toHaveBeenCalledTimes(1);
     expect(request.mock.calls[0][1].signal.aborted).toBe(true);
@@ -231,11 +231,25 @@ describe('optional screen metrics in the private feedback preview', () => {
     expect(vi.getTimerCount()).toBe(0);
   });
 
-  it('stops an unresponsive manual gateway lookup after two seconds and keeps the native reading local', async () => {
+  it.each(['ios', 'web'])('keeps a two-second manual deadline on %s', async name => {
+    platform.mockReturnValue(name);
     vi.useFakeTimers();
     request.mockReturnValue(new Promise(() => {}));
     const manual = readFeedbackDisplay('manual');
-    await vi.advanceTimersByTimeAsync(2001);
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(await manual).toMatchObject({ include: false, limitation: 'timeout' });
+    expect(request).toHaveBeenCalledTimes(1);
+    expect(request.mock.calls[0][1].signal.aborted).toBe(true);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('bounds an Android manual check at fifteen seconds and keeps the native reading local', async () => {
+    vi.useFakeTimers();
+    request.mockReturnValue(new Promise(() => {}));
+    const manual = readFeedbackDisplay('manual');
+    await vi.advanceTimersByTimeAsync(14999);
+    expect(request.mock.calls[0][1].signal.aborted).toBe(false);
+    await vi.advanceTimersByTimeAsync(1);
     expect(await manual).toMatchObject({ include: false, limitation: 'timeout', screen: { pixelWidth: 1080, pixelHeight: 2376 } });
     expect(request.mock.calls[0][1].signal.aborted).toBe(true);
     expect(request).toHaveBeenCalledTimes(1);

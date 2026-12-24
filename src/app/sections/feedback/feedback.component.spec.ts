@@ -1004,6 +1004,41 @@ describe('FeedbackPage', () => {
     } finally { platform.mockRestore(); vi.useRealTimers(); }
   });
 
+  it.each(['supported', 'unsupported', 'opt out', 'leave'])('protects the slow Android manual preview on %s', async result => {
+    vi.useFakeTimers();
+    const platform = vi.spyOn(Capacitor, 'getPlatform').mockReturnValue('android');
+    try {
+      const ready = deferred<Response>();
+      const request = vi.fn().mockReturnValue(ready.promise);
+      vi.stubGlobal('fetch', request);
+      vi.stubGlobal('screen', { width: 360, height: 760 });
+      page.includeDiagnostics = true;
+      const reading = page.refreshDiagnostics('manual');
+      expect(page.refreshDiagnostics('manual')).toBe(reading);
+      await vi.advanceTimersByTimeAsync(10030);
+      expect(page.diagnosticsLoading).toBe(true);
+      expect(page.diagnosticsPreview).toBe('');
+      expect(page.screenPreview?.width).toBe(360);
+      expect(page.diagnosticsSnapshot).toBeNull();
+      await page.submit();
+      if (result === 'opt out') {
+        page.includeDiagnostics = false;
+        page.onDiagnosticsChange();
+      } else if (result === 'leave') fixture.destroy();
+      const cancelled = result === 'opt out' || result === 'leave';
+      expect(request.mock.calls[0][1].signal.aborted).toBe(cancelled);
+      if (cancelled) await reading; // Cancellation does not depend on the transport responding.
+      ready.resolve(Response.json({ status: 200, data: { screen: result !== 'unsupported' } }));
+      await vi.advanceTimersByTimeAsync(0);
+      await reading;
+      expect(page.diagnosticsLoading).toBe(false);
+      expect(!!page.diagnosticsSnapshot).toBe(!cancelled);
+      expect(!!page.diagnosticsSnapshot?.viewport.screen).toBe(result === 'supported');
+      expect(request).toHaveBeenCalledTimes(1);
+      expect(feedbackService.newFeedback).not.toHaveBeenCalled();
+    } finally { platform.mockRestore(); vi.useRealTimers(); }
+  });
+
   it('shows local screen measurements without attaching anything after metadata collection fails', async () => {
     diagnosticsMock.collect.mockRejectedValueOnce(Error('unavailable'));
     vi.stubGlobal('screen', { width: 360, height: 760 });

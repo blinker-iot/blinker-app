@@ -149,6 +149,7 @@ export class FeedbackPage implements OnInit, OnDestroy {
   private diagnosticsCollection?: Promise<void>;
   holdPreviewHeight = false;
   private captureGeneration = 0;
+  private capabilityCheck?: AbortController;
   private destroyed = false;
   isSubmitting = false;
   isDone = false;
@@ -198,6 +199,7 @@ export class FeedbackPage implements OnInit, OnDestroy {
 
   ngOnDestroy(): void {
     this.destroyed = true;
+    this.capabilityCheck?.abort();
     if (!this.isDone && !this.isSubmitting) {
       this.saveDraft();
     }
@@ -363,6 +365,8 @@ export class FeedbackPage implements OnInit, OnDestroy {
       this.localScreen = undefined;
       this.localGeneration = undefined;
       ++this.captureGeneration;
+      this.capabilityCheck?.abort();
+      this.capabilityCheck = undefined;
       this.diagnosticsCollection = undefined;
       this.diagnosticsLoading = false;
       this.diagnosticsSnapshot = null;
@@ -376,6 +380,7 @@ export class FeedbackPage implements OnInit, OnDestroy {
   refreshDiagnostics(mode: 'initial' | 'manual' = 'initial', section?: HTMLElement): Promise<void> {
     if (this.destroyed || !this.isCurrentSession() || !this.includeDiagnostics || this.formLocked || this.diagnosticsCollection) return this.diagnosticsCollection ?? Promise.resolve();
     const generation = ++this.captureGeneration;
+    const check = this.capabilityCheck = typeof AbortController === 'function' ? new AbortController() : undefined;
     // Keep the scroll range stable while removing the previous attachment immediately.
     if (mode === 'manual' && section && this.diagnosticsSnapshot) {
       section.style.setProperty('--preview-height', `${section.offsetHeight}px`);
@@ -408,7 +413,7 @@ export class FeedbackPage implements OnInit, OnDestroy {
               this.localScreen = { screen, include: false };
               this.changes.markForCheck();
             });
-          }),
+          }, check?.signal),
         ]));
         if (!current()) return;
         this.localScreen = support.display && { ...support.display, include: false };
@@ -430,6 +435,7 @@ export class FeedbackPage implements OnInit, OnDestroy {
         }
       } finally {
         if (generation === this.captureGeneration) {
+          this.capabilityCheck = undefined;
           this.holdPreviewHeight = false;
           this.diagnosticsCollection = undefined;
           this.diagnosticsLoading = false;
