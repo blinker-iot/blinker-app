@@ -42,6 +42,10 @@ if (testFirst || testPaste) args.pop();
 const manyWidgets = args.at(-1) === '--ai-large';
 const testAI = manyWidgets || args.at(-1) === '--ai-preview';
 if (testAI) args.pop();
+// --startup-recovery injects a single 503 on a restored device directory.
+const testStartupRecovery = args.at(-1) === '--startup-recovery';
+if (testStartupRecovery) args.pop();
+let startupReads;
 const smallRecovery = args.at(-1) === '--feedback-recovery-small';
 const testRecovery = smallRecovery || args.at(-1) === '--feedback-recovery';
 const testRefresh = testRecovery || args.at(-1) === '--feedback-refresh';
@@ -279,6 +283,12 @@ async function intercept(request, who) {
     'Access-Control-Allow-Methods': pairPeer ? 'GET,OPTIONS,POST,DELETE' : 'GET,OPTIONS,POST',
     'Access-Control-Allow-Headers': request.headers()['access-control-request-headers'] || 'authorization,content-type' };
   if (method === 'OPTIONS') return request.respond({ status: 204, headers });
+  if (startupReads && method === 'GET' && name === '/api/v2/devices') {
+    startupReads.push(Date.now());
+    if (startupReads.length === 1) {
+      return request.respond({ status: 503, headers, body: JSON.stringify({status: 503, code: 'ERR_OFFLINE_FIXTURE'}) });
+    }
+  }
   if (offlineGateway) {
     if (method !== 'GET') return deny();
     result.offlineGets.push(name);
@@ -802,6 +812,20 @@ try {
   assert.equal(home.cards.length, withSharedCard ? 2 : 1);
   assert.ok(home.cards.some(t => t.includes(name)));
   if (withSharedCard) assert.ok(home.cards.some(t => t.includes('接收端样例')));
+  // Exercise the first directory read after restoring an existing session.
+  if (testStartupRecovery) {
+    result.step = 'recover an unavailable directory on a restored home';
+    startupReads = [];
+    await page.reload({ waitUntil: 'domcontentloaded' });
+    await page.waitForFunction(() => !!document.querySelector('app-tab-device .inventory-notice button'), { timeout: 45000 });
+    await page.waitForFunction(() => !document.querySelector('app-tab-device .inventory-notice') &&
+      !!document.querySelector('.device-card-item[role="link"]'), { timeout: 45000 });
+    const attempts = startupReads;
+    startupReads = undefined;
+    assert.equal(attempts.length, 2);
+    assert.ok(attempts[1] - attempts[0] >= 2800);
+    result.startupRecovery = { attempts: attempts.length, elapsedMs: attempts[1] - attempts[0] };
+  }
   result.step = 'device';
   await tap(withSharedCard ? card + '[data-id="' + id + '"]' : card);
   await waitVisible('app-device app-page-layout-panel .cell');
