@@ -1300,20 +1300,25 @@ try {
     await waitForOriginal();
     result.pasteSample = sampleGeometry;
     const testSettings = !migrateBlank && !reopenOffline;
+    const openConfig = async () => {
+      await tap(detail + ' button.more');
+      await waitText(detail + ' .open-config', '界面配置');
+      await tap(detail + ' .open-config');
+      await waitText(detail + ' .legacy-settings h2', '配置导出');
+      await waitVisible(detail + ' .configzone');
+      await waitText(detail + ' .ieconfig .btn40', '更新配置');
+      return page.$eval(detail + ' .configzone', el => el.value);
+    };
+    const closeConfig = async () => {
+      await tap(detail + ' .menu-dismiss');
+      await waitVisible(detail + ' .open-config');
+      await tap(detail + ' .menu-dismiss');
+      await waitVisible(detail + ' .quick-edit');
+    };
     if (testSettings) {
       result.step = '2.0 settings export, invalid text, direct update, and readback';
       const field = detail + ' .configzone';
-      const back = detail + ' .menu-dismiss';
       const update = detail + ' .ieconfig .btn40';
-      const openConfig = async () => {
-        await tap(detail + ' button.more');
-        await waitText(detail + ' .open-config', '界面配置');
-        await tap(detail + ' .open-config');
-        await waitText(detail + ' .legacy-settings h2', '配置导出');
-        await waitVisible(field);
-        await waitText(update, '更新配置');
-        return page.$eval(field, el => el.value);
-      };
       const replace = async text => {
         await page.focus(field);
         await page.keyboard.down('Control');
@@ -1322,12 +1327,6 @@ try {
         await page.type(field, text);
         assert.equal(await page.$eval(field, el => el.value), text);
         await tap(update);
-      };
-      const close = async () => {
-        await tap(back);
-        await waitVisible(detail + ' .open-config');
-        await tap(back);
-        await waitVisible(detail + ' .quick-edit');
       };
       const initial = await openConfig();
       assert.ok(initial.includes('旧版温度') && !initial.startsWith('{"'));
@@ -1339,12 +1338,12 @@ try {
       assert.equal(dimensions.fit, true);
       await replace('{broken');
       await waitText(detail + ' .ieconfig [role=alert]', '原布局已保留');
-      await close();
+      await closeConfig();
       await waitForOriginal();
       assert.equal(await openConfig(), initial);
       await replace(sample);
       await waitText(detail + ' .ieconfig [role=status]', '配置已更新');
-      await close();
+      await closeConfig();
       await waitText(oldBoard, '点我开关灯');
       assert.deepEqual(await tileGeometry(oldBoard), sampleGeometry);
       await tap(detail + ' .quick-edit');
@@ -1363,7 +1362,7 @@ try {
         ],
       }));
       await waitText(detail + ' .ieconfig [role=status]', '使用原背景');
-      await close();
+      await closeConfig();
       await waitVisible(oldBoard + ' .dashboard-slider.vertical');
       await page.waitForFunction(s => {
         const a = document.querySelectorAll(s + ' .dashboard-slider');
@@ -1393,7 +1392,7 @@ try {
       result.originalSlidersAndOffer = sliders;
       await replace(initial);
       await waitText(detail + ' .ieconfig [role=status]', '配置已更新');
-      await close();
+      await closeConfig();
       await waitForOriginal();
       result.zipsonSettings = { ...dimensions, readback: true, restored: true };
     }
@@ -1520,11 +1519,8 @@ try {
     }, {}, board, savedCaption);
     if (testSettings) {
       result.step = 'round-trip an exported layout without stripping the custom picture';
-      await tap(detail + ' button.more');
-      await tap(detail + ' .open-config');
+      const exported = await openConfig();
       const zone = detail + ' .configzone';
-      await waitVisible(zone);
-      const exported = await page.$eval(zone, el => el.value);
       assert.ok(exported.includes('当前温度') && !exported.includes('account.webp'));
       await page.$eval(zone, el => {
         el.value = el.value.replace('当前温度', '当前温度读数');
@@ -1532,9 +1528,7 @@ try {
       });
       await tap(detail + ' .ieconfig .btn40');
       await waitText(detail + ' .ieconfig [role=status]', '配置已更新');
-      await tap(detail + ' .menu-dismiss');
-      await waitVisible(detail + ' .open-config');
-      await tap(detail + ' .menu-dismiss');
+      await closeConfig();
       await waitForSavedCaption(oldBoard);
       await loaded(image, true);
       result.preservedCustomPicture = true;
@@ -1588,6 +1582,97 @@ try {
     else await waitText(oldBoard, '花园温度');
     assert.equal(stats.create, 0);
     result.pendingCanvasReopened = true;
+    if (testSettings) {
+      const originalTitle = 'blinker入门示例';
+      const editedTitle = '花园//照明';
+      const heading = ' gridster-item[data-key="tex-272"]';
+      const checkGarden = async (board, expected) => {
+        await page.waitForFunction((s, text) => {
+          const title = document.querySelector(s);
+          return title && title.offsetWidth && title.offsetHeight && !title.closest('.ion-page-hidden')
+            && title.innerText.trim() === text;
+        }, {}, board + heading + ' widget-text .title', expected);
+        assert.deepEqual(await tileGeometry(board), sampleGeometry);
+      };
+      const previewGarden = async (text, expected) => {
+        await tap(detail + ' button.more');
+        await tap(detail + ' .original-menu button:last-child');
+        await tap(paste + ' summary');
+        const input = paste + ' .paste-source';
+        await waitVisible(input);
+        // Exercise the App's textarea with in-memory paste data only.
+        await page.$eval(input, (field, value) => {
+          field.focus();
+          const data = new DataTransfer();
+          data.setData('text/plain', value);
+          if (!field.dispatchEvent(new ClipboardEvent('paste', {
+            bubbles: true, cancelable: true, clipboardData: data,
+          }))) throw new Error('layout paste cancelled before insertion');
+          field.value = value;
+          field.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertFromPaste', data: value }));
+        }, text);
+        await tap(paste + ' .parse-paste');
+        await checkGarden(pastedBoard, expected);
+        assert.ok(await page.$eval(pastedBoard, b => b.hasAttribute('inert') && !b.querySelector('.original-handle')));
+        const decoded = JSON.parse(await page.$eval(paste + ' .parsed-json', field => field.value));
+        assert.deepEqual(decoded.dashboard.map(w => [w.type, w.key, w.t0, w.x, w.y, w.cols, w.rows]), [
+          ['btn', 'btn-abc', '点我开关灯', 6, 1, 2, 2],
+          ['tex', 'tex-272', expected, 0, 0, 4, 1],
+          ['num', 'num-abc', '点击按键', 0, 1, 2, 2],
+          ['btn', 'btn-123', '点我计数', 4, 1, 2, 2],
+        ]);
+      };
+      result.step = 'paste and save the original four-tile ZIPSON on the garden card';
+      await previewGarden(sample, originalTitle);
+      await tap(paste + ' .confirm-paste');
+      await checkGarden(oldBoard, originalTitle);
+      await tap(detail + ' .save-layout');
+      await waitVisible(detail + ' .quick-edit');
+      const beforeEdit = await openConfig();
+      assert.ok(beforeEdit.includes(originalTitle));
+      await closeConfig();
+
+      result.step = 'edit the saved garden title through the widget properties';
+      await tap(detail + ' .quick-edit');
+      await tap(oldBoard + heading + ' .original-handle');
+      const titleField = detail + ' .properties input[name=title]';
+      await waitVisible(titleField);
+      assert.equal(await page.$eval(titleField, input => input.value), originalTitle);
+      await page.focus(titleField);
+      await page.keyboard.down('Control');
+      await page.keyboard.press('a');
+      await page.keyboard.up('Control');
+      await page.type(titleField, editedTitle);
+      await tap(detail + ' .properties .apply-widget');
+      await checkGarden(oldBoard, editedTitle);
+      await tap(detail + ' .save-layout');
+      await waitVisible(detail + ' .quick-edit');
+      await checkGarden(oldBoard, editedTitle);
+
+      result.step = 'visit the greenhouse and reopen the edited garden from home';
+      await tap(detail + ' ion-back-button');
+      await tap(source + '[href$="' + first.sourceId + '"]');
+      await waitForSavedCaption(oldBoard);
+      await loaded(image, true);
+      await tap(detail + ' ion-back-button');
+      await tap(garden);
+      await checkGarden(oldBoard, editedTitle);
+
+      result.step = 're-export the reopened garden and render that ZIPSON in a fresh preview';
+      const exported = await openConfig();
+      assert.notEqual(exported, beforeEdit);
+      assert.ok(exported.includes(editedTitle) && !exported.includes(originalTitle) && !exported.includes('account.webp'));
+      assert.throws(() => JSON.parse(exported), SyntaxError);
+      await closeConfig();
+      await previewGarden(exported, editedTitle);
+      await tap(paste + ' .confirm-paste');
+      await checkGarden(oldBoard, editedTitle);
+      await tap(detail + ' .cancel-layout');
+      await waitVisible(detail + ' .quick-edit');
+      await checkGarden(oldBoard, editedTitle);
+      assert.deepEqual(stats, { preview: 1, sync: 1, create: 0, reveal: 0 });
+      result.gardenZipson = { editedTitle, crossedCards: true, renderedAgain: true, exportHash: digest(exported) };
+    }
     await tap(detail + ' ion-back-button');
     await waitText(source, title);
     await tap(source + '[href$="' + first.sourceId + '"]');
