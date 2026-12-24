@@ -798,12 +798,13 @@ export class DeviceSharePage implements OnInit, OnDestroy {
 
     const epoch = this.dataService.sessionEpoch, deviceId = this.id, pageEpoch = this.pageEpoch;
 
+    const access = this.access;
     this.busyId = item.invitationId;
 
     try {
       const invitation = await this.sharing.getInvitation(deviceId, item.invitationId);
 
-      if (this.current(epoch, deviceId, pageEpoch)) this.invitationDetails = invitation;
+      if (this.current(epoch, deviceId, pageEpoch) && this.access === access) this.invitationDetails = invitation;
     } catch {
       if (this.current(epoch, deviceId, pageEpoch)) {
         await this.notices.showToast('邀请链接暂不可用，请刷新后重试');

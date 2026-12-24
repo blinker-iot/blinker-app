@@ -54,6 +54,28 @@ describe('DeviceSharePage sharing contract', () => {
   const ownerList = (...invitations: unknown[]) => ({ logicalDeviceId: 'device-one', shares: [], invitations });
   const open = { ...pending, invitationCode: 'A'.repeat(43) };
 
+  it('does not restore old invitation permissions after a newer owner directory arrives', async () => {
+    const f = fixture();
+    const original = ownerList(pending);
+    f.data.share.byDevice = { 'device-one': original };
+    let finish!: (value: unknown) => void;
+    Object.assign(f.sharing, { getInvitation: vi.fn(() => new Promise(resolve => { finish = resolve; })) });
+    const reading = f.page.openInvitation(pending);
+    expect(f.page.busyId).toBe(pending.invitationId);
+    const updated = { ...pending, role: 'operator' as const };
+    f.data.share.byDevice = { 'device-one': ownerList(updated) };
+    finish(open);
+    await reading;
+    expect(f.page.invitationDetails).toBeNull();
+    expect(f.page.invitationLink).toBe('');
+    expect(f.page.busyId).toBe('');
+    // An explicit fresh read can still open the current permissions.
+    (f.sharing as any).getInvitation.mockResolvedValue({ ...open, ...updated });
+    await f.page.openInvitation(updated);
+    expect(f.page.invitationDetails?.role).toBe('operator');
+    expect(f.page.invitationLink).toContain(open.invitationCode);
+  });
+
   it.each(['pending', 'offline'])('stops copying and editing at the exact deadline when the directory is %s', async mode => {
     vi.useFakeTimers();
     const f = fixture(), expiresAt = Date.now() + 1000;
