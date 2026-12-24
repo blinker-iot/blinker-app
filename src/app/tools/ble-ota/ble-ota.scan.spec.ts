@@ -35,6 +35,7 @@ async function render() {
   const element = fixture.nativeElement as HTMLElement;
   return { page: fixture.componentInstance, fixture, element, create, present,
     paint: () => fixture.detectChanges(),
+    scanButton: () => element.querySelector('.secondary-button')?.textContent?.trim(),
     emptyTitle: () => element.querySelector('.result-empty strong')?.textContent?.trim(),
   };
 }
@@ -71,15 +72,18 @@ describe('BLE OTA scan terminal state on the real page template', () => {
     ports.run.mockReturnValueOnce(scan.promise);
     const f = await render();
     expect(f.emptyTitle()).toBe('等待扫描');
+    expect(f.scanButton()).toBe('扫描 OTA 设备');
     const work = f.page.startScan(); f.paint();
     expect(f.emptyTitle()).toBe('正在准备扫描…');
     expect(ports.run).not.toHaveBeenCalled();
     init.resolve(); await turn(); f.paint();
     expect(f.emptyTitle()).toBe('正在发现设备…');
+    expect(f.scanButton()).toBe('停止扫描');
     expect(ports.run).toHaveBeenCalledExactlyOnceWith(
       [BLE_OTA_SERVICE_UUID], 12000, expect.any(AbortSignal), expect.any(Function));
     scan.resolve(); await work; f.paint();
     expect(f.emptyTitle()).toBe('扫描已完成，未发现 OTA 设备');
+    expect(f.scanButton()).toBe('未发现设备 · 重新扫描');
     expect(f.element.textContent).toContain('请确认设备已进入 BLE OTA 模式后重新扫描');
     expect(f.element.querySelector('.ota-status')).toBeNull();
     expect(f.present).not.toHaveBeenCalled();
@@ -93,6 +97,7 @@ describe('BLE OTA scan terminal state on the real page template', () => {
     ports.run.mock.calls[0][3]({ device: { deviceId: 'synthetic-ota', name: '测试设备' }, rssi: -70 });
     scan.resolve(); await work; f.paint();
     expect(f.element.querySelector('.scan-status')?.textContent).toContain('扫描完成，发现 1 台 OTA 设备');
+    expect(f.scanButton()).toBe('发现 1 台 · 重新扫描');
     expect(f.element.querySelector('.ota-status')?.textContent).toContain('原传输失败');
     expect(f.page.state).toBe('error');
     expect(f.element.querySelector('.scan-status')?.textContent).not.toContain('synthetic-ota');
@@ -106,9 +111,11 @@ describe('BLE OTA scan terminal state on the real page template', () => {
     const same = f.page.stopScan(); await turn(); f.paint();
     expect(done).toBe(false);
     expect(f.emptyTitle()).toBe('正在停止扫描…');
+    expect(f.scanButton()).toBe('正在停止扫描…');
     expect(f.element.querySelector<HTMLButtonElement>('.secondary-button')!.disabled).toBe(true);
     scan.reject(Error('BLE_SCAN_CANCELLED')); await Promise.all([work, stop, same]); f.paint();
     expect(f.emptyTitle()).toBe('扫描已停止');
+    expect(f.scanButton()).toBe('已停止 · 重新扫描');
     expect(ports.run).toHaveBeenCalledOnce();
     expect(f.present).not.toHaveBeenCalled();
   });
@@ -162,6 +169,7 @@ describe('BLE OTA scan terminal state on the real page template', () => {
     ports.ble.requestDevice.mockResolvedValueOnce({ deviceId: 'synthetic-web-choice', name: '测试 OTA' });
     const f = await render(); await f.page.startScan(); f.paint();
     expect(f.page.selectedDevice?.deviceId).toBe('synthetic-web-choice');
+    expect(f.scanButton()).toBe('选择 OTA 设备');
     expect(f.page.scanPhase).toBe('completed');
     expect(f.page.canUpload).toBe(false);
     expect(ports.ble.requestDevice).toHaveBeenCalledExactlyOnceWith({ services: [BLE_OTA_SERVICE_UUID] });
@@ -175,6 +183,7 @@ describe('BLE OTA scan terminal state on the real page template', () => {
       const stop = f.page.stopScan(); scan.reject(Error(code));
       await Promise.all([work, stop]); f.paint();
       expect(f.emptyTitle()).toBe('扫描失败');
+      expect(f.scanButton()).toBe('扫描失败 · 重试');
       expect(f.page.scanPhase).toBe('failed');
       expect(f.element.textContent).not.toContain('等待扫描');
       expect(f.present).toHaveBeenCalledOnce();

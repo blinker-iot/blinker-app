@@ -162,6 +162,14 @@ export class BleOtaPage implements OnDestroy {
     if (this.scanPhase === 'requesting') return this.isWeb ? '取消选择' : '取消扫描请求';
     if (this.scanPhase === 'stopping') return '正在停止扫描…';
     if (this.isScanning) return '停止扫描';
+    // On short screens the result list can start below the fold.
+    if (!this.isWeb) {
+      if (this.scanPhase === 'completed') {
+        return this.devices.length ? `发现 ${this.devices.length} 台 · 重新扫描` : '未发现设备 · 重新扫描';
+      }
+      if (this.scanPhase === 'stopped') return '已停止 · 重新扫描';
+      if (this.scanPhase === 'failed') return '扫描失败 · 重试';
+    }
     return this.isWeb ? '选择 OTA 设备' : '扫描 OTA 设备';
   }
 
