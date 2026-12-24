@@ -1545,6 +1545,51 @@ describe('original Blinker document editing and safe endpoint binding', () => {
     expect(create().cells[0].widget['t0']).toBe(action === 'delete' ? '电源' : '第二版');
   });
 
+  it('protects an unmatched local paste and picture until the owner restores and saves in the same edit', () => {
+    const { page, record, data, create } = fixture();
+    const key = originalDraftKey(record, data.auth)!;
+    const paste = parseOriginalLayoutPaste(encodeOriginalZipson({
+      dashboard: [{ type: 'tex', key: 'local', t0: '本机标题' }],
+    }));
+    const skin = { headerColor: 'transparent', headerStyle: 'light',
+      background: { img: 'assets/img/bg/f1.jpg', isFull: true } } as const;
+    page.edit();
+    page.applyPastedLayout(paste);
+    page.openBackground();
+    page.finishBackground(skin);
+    page.save();
+    const saved = localStorage.getItem(key)!;
+    expect(create().skin).toEqual(skin);
+    record.snapshot.layout.data.dashboard[0].key = 'changed';
+    const next = create();
+    next.devicePage = true;
+    next.openSettings();
+    next.openConfig();
+    next.configPage!.source = '[]';
+    next.updateConfig();
+    expect(next.configPage!.error).toContain('恢复原版');
+    expect(localStorage.getItem(key)).toBe(saved);
+    next.edit();
+    next.restore();
+    next.cancel();
+    next.edit();
+    next.save();
+    expect(next.saveError).toContain('恢复原版');
+    expect(next.editing).toBe(true);
+    expect(localStorage.getItem(key)).toBe(saved);
+    record.snapshot.layout.data.dashboard[0].key = 'power';
+    const recovered = create();
+    expect(recovered.cells[0].widget['t0']).toBe('本机标题');
+    expect(recovered.skin).toEqual(skin);
+    record.snapshot.layout.data.dashboard[0].key = 'changed';
+    next.restore();
+    expect(localStorage.getItem(key)).toBe(saved);
+    next.save();
+    expect(next.editing).toBe(false);
+    expect(create().cells[0].widget.key).toBe('changed');
+    expect(create().customized).toBe(true);
+  });
+
   it('does not reuse a previous baseline after a failed load or write under a different owner', () => {
     const { page, record, data } = fixture();
     const key = originalDraftKey(record, data.auth)!;

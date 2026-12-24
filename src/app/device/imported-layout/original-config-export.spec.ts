@@ -80,6 +80,24 @@ describe('copy an existing 2.0 canvas', () => {
     expect(parsed.document.dashboard.map(w => pastedDraftEntry(w).widget)).toEqual(parsed.document.dashboard);
   });
 
+  it('keeps // between label words through ZIPSON without exporting embedded URLs', () => {
+    const encoded = copy(
+      cell('tex', { t0: '开关//状态', t1: '水泵 // Pump 2' }),
+      cell('sli', { tex: 'ON//OFF' }),
+      cell('cha', { t0: '1//2', t1: '室内//室外', t2: '温度//湿度' }),
+      cell('btn', { t0: '查看 https://private.invalid/PRIVATE', t1: '图片 //private.invalid/PRIVATE' }),
+      cell('tab', { t0: '灯//private.invalid', t1: '//PRIVATE', t2: 'file:///PRIVATE', t3: '说明 data:PRIVATE', t4: '查看 //PRIVATE' }),
+    );
+    expect(encoded).not.toMatch(/PRIVATE|private\.invalid/);
+    const { dashboard } = parseOriginalLayoutPaste(encoded).document;
+    expect(dashboard[0]).toMatchObject({ t0: '开关//状态', t1: '水泵 // Pump 2' });
+    expect(dashboard[1]).toMatchObject({ t0: 'ON//OFF', tex: 'ON//OFF' });
+    expect(dashboard[2]).toMatchObject({ t0: '1//2', t1: '室内//室外', t2: '温度//湿度' });
+    expect(dashboard[3]).toMatchObject({ t0: '', t1: '' });
+    expect(dashboard[4]).toMatchObject({ t0: '', t1: '', t2: '', t3: '', t4: '' });
+    expect(() => copy(cell('btn', { key: 'a//b' }))).toThrow('ORIGINAL_CONFIG_EXPORT_KEY');
+  });
+
   it('omits private links, metadata, readings and commands without evaluating accessors or mutating the draft', () => {
     const url = 'https://private.invalid/pic?t=PRIVATE';
     const custom = { ...skin, owner: 'PRIVATE', background: { img: url, isFull: true, token: 'PRIVATE' } };

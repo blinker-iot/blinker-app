@@ -133,10 +133,13 @@ function savedItem(doc: OriginalDocument, { index, widget }: DraftEntry) {
   return { index, props, images: images?.some(url => url !== null) ? images : undefined };
 }
 
+export class OriginalDraftUnavailableError extends Error {}
+
 // Passing null requires an absent draft. Omit expected only for unconditional
 // writes. A conflict returns undefined; storage and validation errors still throw.
 export function storeOriginalDraft(
   key: string, doc: OriginalDocument, entries: DraftEntry[], skin?: OriginalSkin, expected?: string | null,
+  options?: { replaceUnavailable: boolean },
 ): string | undefined {
   const appearance = checkedOriginalSkin(skin);
   if (skin !== undefined && !appearance) throw new Error('Invalid background');
@@ -146,7 +149,11 @@ export function storeOriginalDraft(
   const inherited = appearance && JSON.stringify(appearance) === JSON.stringify(originalSkin(doc));
   const encoded = JSON.stringify({ identity: identity(doc), items, skin: inherited ? null : appearance });
   if (!restoreOriginalDraft(encoded, doc)) throw new Error('Invalid edit');
+  // The same account and source can receive a different dashboard. Matching
+  // storage alone does not mean the owner saw the old draft before saving.
+  const unavailable = expected != null && !options?.replaceUnavailable && !restoreOriginalDraft(expected, doc);
   if (expected !== undefined && localStorage.getItem(key) !== expected) return undefined;
+  if (unavailable) throw new OriginalDraftUnavailableError('Original draft unavailable');
   localStorage.setItem(key, encoded);
   return encoded;
 }

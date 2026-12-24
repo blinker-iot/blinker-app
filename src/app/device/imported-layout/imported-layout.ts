@@ -14,7 +14,7 @@ import { configList, widgetList } from '../layouter2/widgets/config';
 import { checkedOriginalSkin, isOriginalImagePath, originalBackgroundChoice, originalSkin, type OriginalSkin, readOriginalDocument, type OriginalDocument, type OriginalWidget } from './imported-document';
 import { acceptsOriginalCommand, canUseOriginalControl, originalField, type ImportedCommand } from './original-binding';
 import {
-  entriesOf, pastedDraftEntry, originalDraftKey, originalLinkedBlankDraftKey, originalPendingDraftKey,
+  entriesOf, pastedDraftEntry, originalDraftKey, OriginalDraftUnavailableError, originalLinkedBlankDraftKey, originalPendingDraftKey,
   restoreOriginalDraft, restoreOriginalSkin, storeOriginalDraft, type DraftEntry, type OriginalLayoutContext,
 } from './original-draft';
 import { OriginalAiStudioComponent } from './original-ai-studio.component';
@@ -257,6 +257,7 @@ export class ImportedLayoutComponent implements OnChanges, OnDestroy {
   // Only advance alongside the displayed document or our own successful write.
   // null means no saved draft. undefined means we could not read the baseline.
   private loadedRaw?: string | null;
+  private replacingUnavailableDraft = false;
   private epoch = -1;
   private saved: DraftEntry[] = [];
   private press?: { x: number; y: number };
@@ -358,6 +359,7 @@ export class ImportedLayoutComponent implements OnChanges, OnDestroy {
   }
 
   private resetBoard(editing: boolean): void {
+    this.replacingUnavailableDraft = false;
     this.clearedDraft = false;
     this.example = undefined;
     this.relocationFor = undefined;
@@ -573,12 +575,17 @@ export class ImportedLayoutComponent implements OnChanges, OnDestroy {
       return '打开时未能读取本机布局，无法安全保存。当前草稿已保留，请核对后重新打开设备。';
     }
     try {
-      const written = storeOriginalDraft(this.storageKey!, this.original, entries, skin, this.loadedRaw);
+      const written = storeOriginalDraft(this.storageKey!, this.original, entries, skin, this.loadedRaw,
+        { replaceUnavailable: this.editing && this.replacingUnavailableDraft });
       if (written === undefined) {
         return '其他页面已更改这台设备的布局，未覆盖。当前草稿已保留，请核对后重新打开设备。';
       }
       this.loadedRaw = written;
-    } catch {
+    } catch (error) {
+      if (error instanceof OriginalDraftUnavailableError) {
+        const action = this.allowBlank ? '清空画布' : '恢复原版';
+        return `未能载入原有本机布局，已保留原记录。若要替换，请在编辑界面选择「${action}」后再保存。`;
+      }
       return '未能保存到本机，请检查存储权限和可用空间后重试。';
     }
     this.settingsPicture = undefined;
@@ -596,7 +603,10 @@ export class ImportedLayoutComponent implements OnChanges, OnDestroy {
     this.cells = entriesOf(this.original).map(cell);
     this.clearedDraft = !this.cells.length;
     this.form = this.selected = undefined;
-    this.status = '已载入原布局，保存后生效。';
+    this.replacingUnavailableDraft = this.loadedRaw != null && !this.customized;
+    this.status = this.replacingUnavailableDraft
+      ? '保存将替换未能载入的本机布局和背景。取消编辑可保留原记录。'
+      : '已载入原布局，保存后生效。';
   }
 
   field(w: OriginalWidget): DeviceUiEndpoint | undefined {

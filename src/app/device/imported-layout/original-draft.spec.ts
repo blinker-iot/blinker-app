@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { originalSkin, readOriginalDocument, type OriginalSkin } from './imported-document';
-import { entriesOf, originalDraftKey, restoreOriginalDraft, restoreOriginalSkin, storeOriginalDraft, type NativeOriginalContext } from './original-draft';
+import { entriesOf, originalDraftKey, OriginalDraftUnavailableError, restoreOriginalDraft, restoreOriginalSkin, storeOriginalDraft, type NativeOriginalContext } from './original-draft';
 
 const key = 'blinker-test-original-draft';
 describe('native original draft region storage', () => {
@@ -55,6 +55,24 @@ describe('local layouter2 appearance and per-widget settings', () => {
       expect(localStorage.getItem(key)).toBeNull();
       expect(write).not.toHaveBeenCalled();
     } finally { write.mockRestore(); }
+  });
+
+  it('does not overwrite an unseen local layout and picture when the synced source no longer matches', () => {
+    const doc = source();
+    const saved = storeOriginalDraft(key, doc, entriesOf(doc), skin, null)!;
+    const changed = source();
+    changed.dashboard[0].key = 'new-plot';
+    expect(restoreOriginalDraft(saved, changed)).toBeUndefined();
+    expect(() => storeOriginalDraft(key, changed, entriesOf(changed), originalSkin(), saved))
+      .toThrow(OriginalDraftUnavailableError);
+    expect(localStorage.getItem(key)).toBe(saved);
+    expect(restoreOriginalSkin(saved, doc)).toEqual(skin);
+    const latest = storeOriginalDraft(key, doc, entriesOf(doc), originalSkin(), saved);
+    const replace = { replaceUnavailable: true };
+    expect(storeOriginalDraft(key, changed, entriesOf(changed), originalSkin(), saved, replace)).toBeUndefined();
+    expect(localStorage.getItem(key)).toBe(latest);
+    const replaced = storeOriginalDraft(key, changed, entriesOf(changed), originalSkin(), latest, replace);
+    expect(restoreOriginalDraft(replaced!, changed)).toEqual(entriesOf(changed));
   });
 
   it('restores edits to each series, toggle, tab and stream without duplicating external media or commands', () => {

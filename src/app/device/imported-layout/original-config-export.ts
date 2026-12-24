@@ -13,6 +13,13 @@ function field(value: unknown, key: string | number): unknown {
   return value && typeof value === 'object' ? Object.getOwnPropertyDescriptor(value, key)?.value : undefined;
 }
 
+// Some 2.0 captions use // as a divider. Only allow plain, non-empty words
+// on both sides, never a leading //, a host with a dot, a scheme or a path.
+function isDividedCaption(name: string, value: string): boolean {
+  return /^t[0-4]$/.test(name) && value.includes('//') && !/\s\/\/\S/.test(value) &&
+    value.split('//').every(part => /^[\p{L}\p{N}][\p{L}\p{N}_ -]*$/u.test(part.trim()));
+}
+
 // Only read scalar settings, including older spellings that the tile still displays.
 // Do not spread the source widget, evaluate model getters or serialize nested data.
 function displayWidget(source: OriginalWidget): OriginalWidget {
@@ -71,7 +78,7 @@ function displayWidget(source: OriginalWidget): OriginalWidget {
     if (binding && (/["\\\u0000-\u001f]/.test(value) ||
       ['__proto__', 'prototype', 'constructor', 'layouterData'].includes(value))) invalid('KEY');
     // A link can also be embedded in a caption or icon, outside an image slot.
-    if (/\/\/|\b(?:data|blob|javascript|file):/i.test(value)) {
+    if (/\/\/|\b(?:data|blob|javascript|file):/i.test(value) && !isDividedCaption(name, value)) {
       if (binding || name === 'type') invalid('KEY');
       widget[name] = '';
     }
