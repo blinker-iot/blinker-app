@@ -11,6 +11,13 @@ import { setTimeout as sleep } from 'node:timers/promises';
 
 const require = createRequire(import.meta.url);
 const args = process.argv.slice(2);
+// Standalone owner-only, GET-only sharing fixture. Never combine it with the Rust pair.
+const testSharePermissions = args.at(-1) === '--sharing-permissions';
+if (args.includes('--sharing-permissions')) {
+  assert.ok(testSharePermissions && args.slice(0, -1).every(arg => !arg.startsWith('--') || arg === '--slow-start'),
+    'Use [--slow-start] --sharing-permissions as a standalone case');
+  args.pop();
+}
 // --ai-preview covers both generations of the layout designer with fixture replies only.
 const testInputs = args.at(-1) === '--widget-inputs';
 if (testInputs) args.pop();
@@ -168,7 +175,7 @@ const fixtures = new Map([
   ['/api/v2/messages', { items: [], nextCursor: null }],
   ['/api/v2/share-invitations/received', { items: [], nextCursor: null }],
   [api + '/console', panel],
-  ...(testSharing || browserPair ? [[api + '/console-link', { publicAccessEnabled: false, link: null }]] : []),
+  ...(testSharing || browserPair || testSharePermissions ? [[api + '/console-link', { publicAccessEnabled: false, link: null }]] : []),
   [api + '/manifest', manifest],
   [api + '/ui-config', { revision: 0 }],
 ]);
@@ -207,6 +214,8 @@ if (testFirst || testPaste) {
   fixtures.set('/api/v2/shares/summary', { ownedSharedDeviceCount: 0 });
 }
 const ai = testAI ? (await import('./cloud-webview80-ai.mjs')).createPreviewFixture({ panel, id, fixtures, api, manyWidgets }) : null;
+const sharePermissions = testSharePermissions
+  ? (await import('./cloud-webview80-sharing-permissions.mjs')).createPermissionsFixture({ id, api }) : null;
 const migration = testMigration
   ? (await import('./cloud-webview80-migration.mjs')).createMigrationFixture({ device, panel, manifest, fixtures, pendingFirst: onlyBackground })
   : undefined;
@@ -442,6 +451,11 @@ async function intercept(request, who) {
       return ok({ items: !filter || filter === alarm.category ? [...alarmHistory, alarm] : [], nextCursor: null });
     }
     return deny();
+  }
+  if (sharePermissions && (name === api + '/shares' || name.startsWith(api + '/share-invitations/'))) {
+    if (method !== 'GET' || who !== 'owner' || url.search) return deny();
+    const data = sharePermissions.read(name);
+    return data ? ok(data) : deny();
   }
   if ((testSharing || testPaste) && name === api + '/shares' && method === 'GET') {
     result.ownerReads = (result.ownerReads ?? 0) + 1;
@@ -1415,6 +1429,7 @@ try {
     assert.equal(await page.$eval(inline + ' .paste-source', el => el.value), '');
     await waitText(oldBoard, '当前温度');
     result.pasteGuard = true;
+    if (!migrateBlank && !reopenOffline) await migration.exercisePasteGuards({ page, result, tap, waitVisible, waitText, detail, oldBoard, inline, draft });
     result.step = 'save the current custom URL without previewing an older image';
     await tap(detail + ' .edit-background');
     const picker = detail + ' app-original-background-picker';
@@ -1800,6 +1815,7 @@ try {
     otherTab = await openIsolatedTab(await browser.createIncognitoBrowserContext(), 'guest');
     await runSharingPair({ owner: page, guest: otherTab, pair: pairPeer, result, tap, waitVisible, origin, email: guestEmail, code });
   }
+  if (sharePermissions) await sharePermissions.exercise({ page, tap, waitVisible, result });
   if (testSharing) {
     if (testRevoked) {
       fixtures.set('/api/v2/shares/received', { devices: [] });
