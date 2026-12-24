@@ -1270,7 +1270,8 @@ try {
     await tap(detail + ' .cancel-layout');
     await waitForOriginal();
     result.pasteSample = sampleGeometry;
-    if (!migrateBlank && !reopenOffline) {
+    const testSettings = !migrateBlank && !reopenOffline;
+    if (testSettings) {
       result.step = '2.0 settings export, invalid text, direct update, and readback';
       const field = detail + ' .configzone';
       const back = detail + ' .menu-dismiss';
@@ -1429,7 +1430,7 @@ try {
     assert.equal(await page.$eval(inline + ' .paste-source', el => el.value), '');
     await waitText(oldBoard, '当前温度');
     result.pasteGuard = true;
-    if (!migrateBlank && !reopenOffline) await migration.exercisePasteGuards({ page, result, tap, waitVisible, waitText, detail, oldBoard, inline, draft });
+    if (testSettings) await migration.exercisePasteGuards({ page, result, tap, waitVisible, waitText, detail, oldBoard, inline, draft });
     result.step = 'save the current custom URL without previewing an older image';
     await tap(detail + ' .edit-background');
     const picker = detail + ' app-original-background-picker';
@@ -1463,7 +1464,12 @@ try {
     const loaded = async (img, full, container = detail) => {
       await page.waitForFunction((s, src) => {
         const e = document.querySelector(s + ' .device-bg img');
-        return e && e.src === src && e.complete && e.naturalWidth > 0;
+        // A decoded image can still have a full-size box while the backdrop directive hides it.
+        if (!e || e.src !== src || !e.complete || !e.naturalWidth || !e.naturalHeight ||
+            !e.closest('.device-page.image-ready') || getComputedStyle(e).visibility !== 'visible') return false;
+        // The picker reveals the top of the editor. Allow a partially scrolled page on return.
+        const box = e.getBoundingClientRect();
+        return box.bottom > 0 && box.top < innerHeight && box.right > 0 && box.left < innerWidth;
       }, {}, container, img);
       const box = await page.$eval(container + ' .device-bg img', e => {
         const b = e.getBoundingClientRect();
@@ -1476,7 +1482,14 @@ try {
     const custom = await loaded(image, true);
     await tap(detail + ' .save-layout');
     await waitVisible(detail + ' .get-key');
-    if (!migrateBlank && !reopenOffline) {
+    // The unedited caption is a prefix of the edited one. Match the single title exactly on reopen.
+    const savedCaption = testSettings ? '当前温度读数' : '当前温度';
+    const waitForSavedCaption = board => page.waitForFunction((s, expected) => {
+      const titles = document.querySelectorAll(s + ' widget-text .title');
+      return titles.length === 1 && titles[0].offsetHeight && !titles[0].closest('.ion-page-hidden')
+        && titles[0].innerText.trim() === expected;
+    }, {}, board, savedCaption);
+    if (testSettings) {
       result.step = 'round-trip an exported layout without stripping the custom picture';
       await tap(detail + ' button.more');
       await tap(detail + ' .open-config');
@@ -1493,11 +1506,11 @@ try {
       await tap(detail + ' .menu-dismiss');
       await waitVisible(detail + ' .open-config');
       await tap(detail + ' .menu-dismiss');
-      await waitText(oldBoard, '当前温度读数');
+      await waitForSavedCaption(oldBoard);
       await loaded(image, true);
       result.preservedCustomPicture = true;
     }
-    await waitText(oldBoard, '当前温度');
+    await waitForSavedCaption(oldBoard);
     await tap(detail + ' ion-back-button');
     result.step = 'return home after picking a theme';
     await waitText('.wizard h1', '已保存');
@@ -1549,7 +1562,7 @@ try {
     await tap(detail + ' ion-back-button');
     await waitText(source, title);
     await tap(source + '[href$="' + first.sourceId + '"]');
-    await waitText(oldBoard, '当前温度');
+    await waitForSavedCaption(oldBoard);
     const reopened = await loaded(image, true);
     await tap(detail + ' button.more');
     await tap(detail + ' button.edit-layout');
@@ -1569,7 +1582,7 @@ try {
     await page.waitForFunction(id => location.pathname === '/device/' + id, {}, targetId);
     if (migrateBlank) {
       result.step = 'verify the same pending canvas after enrollment';
-      await waitText('app-device:not(.ion-page-hidden) app-original-board', '当前温度');
+      await waitForSavedCaption('app-device:not(.ion-page-hidden) app-original-board');
       result.linkedCanvasVisible = true;
     }
     await tap('app-device ion-back-button');
@@ -1589,7 +1602,7 @@ try {
       const linked = card + '[data-id="' + targetId + '"]';
       const board = 'app-device:not(.ion-page-hidden) app-original-board';
       await tap(linked);
-      await waitText(board, '当前温度');
+      await waitForSavedCaption(board);
       result.linkedImage = await loaded(image, true, 'app-device:not(.ion-page-hidden)');
       await tap('app-device ion-back-button');
       await waitText(linked, title);
@@ -1603,7 +1616,7 @@ try {
       assert.deepEqual(await ordered(), { active: 2, pending: 1, after: true, footer: true });
       result.step = 'open cached legacy layout without enabling control';
       await tap(linked);
-      await waitText(board, '当前温度');
+      await waitForSavedCaption(board);
       result.offlineImage = await loaded(image, true, 'app-device:not(.ion-page-hidden)');
       await waitText('app-device .original-state', '本机预览');
       assert.equal(await page.$$eval(board + ' fieldset', list => list.length > 0 && list.every(f => f.disabled)), true);
@@ -1615,7 +1628,7 @@ try {
       await waitVisible('app-device .device-info .close-info');
       assert.equal(!!(await page.$('app-device .device-info app-original-layout-paste')), false);
       await tap('app-device .device-info .close-info');
-      await waitText(board, '当前温度');
+      await waitForSavedCaption(board);
       await tap('app-device ion-back-button');
       await waitText(linked, title);
       result.cachedLayout = true;
@@ -1659,7 +1672,7 @@ try {
           await page.goto(origin + '/', { waitUntil: 'domcontentloaded' });
           await waitText(linked, title);
           await tap(linked);
-          await waitText(board, '当前温度');
+          await waitForSavedCaption(board);
           await page.waitForFunction((target, src, bad) => {
             const picture = document.querySelector(target + ' .device-bg img');
             return picture && picture.src === src && picture.complete && (picture.naturalWidth === 0) === bad;
