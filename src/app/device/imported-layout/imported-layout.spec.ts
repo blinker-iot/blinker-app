@@ -283,6 +283,52 @@ describe('original Blinker document editing and safe endpoint binding', () => {
     return { data, record, view, root, board, send, generate, key, click, enterEditor };
   }
 
+  it('keeps an edited caption mounted but isolates duplicate keys, replacements and cancelled drafts', async () => {
+    const { root, view, board, enterEditor, click, send } = await mountPasteEditor();
+    const tiles = () => Array.from(root.querySelectorAll('gridster-item'));
+    try {
+      enterEditor();
+      const original = tiles()[0];
+      const handle = original.querySelector<HTMLButtonElement>('.original-handle')!;
+      const old = board.cells[0];
+      click('.original-handle');
+      const title = root.querySelector<HTMLInputElement>('.properties input[name=title]')!;
+      title.value = '新的温度';
+      title.dispatchEvent(new Event('input'));
+      view.detectChanges();
+      click('.properties .apply-widget');
+      expect(board.cells[0]).not.toBe(old);
+      expect(board.cells[0].widget['t0']).toBe('新的温度');
+      expect(tiles()[0]).toBe(original);
+      expect(original.textContent).toContain('新的温度');
+      click('.original-handle');
+      expect(board.selected).toBe(board.cells[0]);
+      click('.properties .back');
+
+      const source = root.querySelector<HTMLTextAreaElement>('.draft-paste .paste-source')!;
+      source.value = JSON.stringify([0, 4].map(x => ({
+        type: 'tex', key: 'old', t0: '位置' + x, x, y: 0, cols: 4, rows: 1,
+      })));
+      source.dispatchEvent(new Event('input'));
+      view.detectChanges();
+      click('.parse-paste');
+      click('.confirm-paste');
+      const [first, second] = tiles();
+      expect(first).not.toBe(original);
+      expect(first.textContent).toContain('位置0');
+      expect(second.textContent).toContain('位置4');
+      click('.original-handle');
+      click('.properties .delete');
+      expect(tiles()[0]).toBe(second);
+      click('.cancel-layout');
+      expect(tiles()[0]).not.toBe(second);
+      expect(tiles()[0].textContent).toContain('旧版温度');
+      handle.click();
+      expect(board.selected).toBeUndefined();
+      expect(send).not.toHaveBeenCalled();
+    } finally { view.destroy(); }
+  });
+
   it('opens the original settings and prefilled ZIPSON, saves once, and returns without committing later input', async () => {
     const { click, board, root, view, key, record, send, generate } = await mountPasteEditor();
     const sample = '{¨config¨{¨background¨{¨img¨¨assets/img/headerbg.jpg¨¨isFull¨»}}¨dashboard¨|{¨type¨¨tex¨¨key¨¨temp¨¨t0¨¨当前温度¨¨cols¨Í¨rows¨Ê´x´É´y´É}÷}';

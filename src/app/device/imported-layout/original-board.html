@@ -1,5 +1,6 @@
 <gridster [options]="gridOptions" [class.editing]="editing" [class.offline]="offline">
-  @for (item of cells; track item) {
+  <!-- Each placement owns a separate grid, even when bindings or imported indices repeat. -->
+  @for (item of cells; track item.grid) {
     @let w = item.widget;
     @let target = field(w);
     <gridster-item [item]="drawing[$index]" [attr.data-key]="w.key"

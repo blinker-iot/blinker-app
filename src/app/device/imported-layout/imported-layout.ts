@@ -242,7 +242,8 @@ export class ImportedLayoutComponent implements OnChanges, OnDestroy {
   selected?: Cell;
   form?: OriginalWidget;
   relocationFor?: OriginalWidget;
-  editSession = 0;
+  protected pasteSession = { id: 0 };
+  get editSession(): number { return this.pasteSession.id; }
   private feedback = '';
   saveError = '';
   get status(): string { return this.saveError || this.feedback; }
@@ -374,7 +375,7 @@ export class ImportedLayoutComponent implements OnChanges, OnDestroy {
     this.menuOpen = this.infoOpen = false;
     this.configPage = undefined;
     if (this.shared || this.record.previewOnly || !this.editable || !this.original || this.editing) return;
-    this.editSession++;
+    this.pasteSession = { id: this.editSession + 1 };
     this.resetBoard(true);
     this.status = '';
     this.editingChange.emit(true);
@@ -541,7 +542,7 @@ export class ImportedLayoutComponent implements OnChanges, OnDestroy {
     }
     this.revealPreview();
     this.cells = originalAiDraft(entries, endpoints).map(cell);
-    this.editSession++; // A pending paste belonged to the board that was just replaced.
+    this.pasteSession = { id: this.editSession + 1 }; // Retire the previous board's paste preview.
     this.generatedScope = scopeKey;
     this.status = '已应用到草稿，确认后请点保存。';
   }
@@ -699,8 +700,9 @@ export class ImportedLayoutComponent implements OnChanges, OnDestroy {
     }
     const old = this.selected?.grid;
     let destination: { x: number; y: number } | undefined;
-    if ((!old || old.x !== w.x || old.y !== w.y || old.cols !== w.cols || old.rows !== w.rows || old.layerIndex !== (w['layerIndex'] ?? 1))
-        && !this.free(w, this.selected)) {
+    const samePlacement = old && old.x === w.x && old.y === w.y && old.cols === w.cols && old.rows === w.rows
+      && old.layerIndex === (w['layerIndex'] ?? 1);
+    if (!samePlacement && !this.free(w, this.selected)) {
       // Recheck the slot on confirmation in case size or layer changed.
       // Never move another widget or alter an unchanged legacy overlap.
       destination = this.emptySlot(w, this.selected);
@@ -733,6 +735,11 @@ export class ImportedLayoutComponent implements OnChanges, OnDestroy {
       if (w[key] === null) w[key] = fallback;
     }
     const replacement = cell({ index: this.selected?.index ?? -1, widget: { ...w, ...destination } });
+    // A static caption can update in place. Interactive controls, relocation,
+    // new layouts and cancelled edits still get fresh Gridster instances.
+    if (samePlacement && !old.initCallback && w.type === 'tex' && this.selected?.widget.type === 'tex') {
+      replacement.grid = old;
+    }
     if (this.devicePage && (destination || !this.selected)) {
       // Gridster resolves overlaps into separate drawing layers. Use the
       // mounted element for this exact cell, never a possibly repeated key.
