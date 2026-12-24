@@ -1,5 +1,5 @@
 // Offline smoke test for the unmodified cloud app in Chromium 80.
-// Usage: node tools/cloud-webview80-flow.mjs <managed build cache root> [relative browser directory] [--slow-start] [--original-history|--original-series|--widget-inputs|--paired-directory|--paired-ble-first|--first-device|--sharing-preview|--sharing-existing|--sharing-accepted|--sharing-paste|--sharing-paste-legacy|--sharing-paste-console|--sharing-pair|--sharing-pair-leave|--feedback-refresh|--feedback-recovery|--feedback-recovery-small|--catalog-offline|--sharing|--sharing-revoked|--alarm-retry|--alarm|--alarm-shortcut|--alarm-scroll|--migration|--migration-gateway|--migration-blank|--migration-offline|--migration-blank-offline|--migration-background-offline]
+// Usage: node tools/cloud-webview80-flow.mjs <managed build cache root> [relative browser directory] [--slow-start] [--original-history|--original-series|--widget-inputs|--paired-directory|--paired-ble-first|--first-device|--sharing-preview|--sharing-existing|--sharing-accepted|--sharing-paste|--sharing-paste-legacy|--sharing-paste-console|--sharing-pair|--sharing-pair-leave|--feedback-refresh|--feedback-recovery|--feedback-recovery-small|--catalog-offline|--sharing|--sharing-revoked|--alarm-repeat|--alarm-retry|--alarm|--alarm-shortcut|--alarm-scroll|--migration|--migration-gateway|--migration-blank|--migration-offline|--migration-blank-offline|--migration-background-offline]
 // Blank profiles only, no existing sessions or real devices. The --sharing-pair,
 // --sharing-pair-leave and --migration-gateway cases use a disposable loopback gateway.
 import assert from 'node:assert/strict';
@@ -67,9 +67,10 @@ if (testMigration) args.pop();
 const testRevokedExpiry = args.at(-1) === '--revoked-expiry';
 if (testRevokedExpiry) args.pop();
 const testAlarmScroll = args.at(-1) === '--alarm-scroll';
+const testAlarmRepeat = args.at(-1) === '--alarm-repeat';
 const testAlarmRetry = args.at(-1) === '--alarm-retry';
 const testAlarmShortcut = args.at(-1) === '--alarm-shortcut';
-const testAlarm = testAlarmShortcut || testAlarmScroll || testAlarmRetry || args.at(-1) === '--alarm';
+const testAlarm = testAlarmShortcut || testAlarmScroll || testAlarmRetry || testAlarmRepeat || args.at(-1) === '--alarm';
 let rejectAlarmSwitch = testAlarmRetry;
 if (testAlarm) args.pop();
 const testRevoked = args.at(-1) === '--sharing-revoked';
@@ -134,6 +135,11 @@ const alarmHistory = testAlarmScroll ? Array.from({ length: 11 }, (_, i) => ({
   title: '温度记录 ' + (i + 1), createdAt: now + 11 - i, unread: false, readAt: now,
 })) : [];
 if (testAlarmScroll) alarm.body += '\n' + '温室传感器已达到温度上限，请及时检查通风设备。\n'.repeat(18).trim();
+// A second threshold crossing can have the exact same timestamp and content.
+// Only its server message ID distinguishes it from the first occurrence.
+const repeatedAlarm = { ...alarm, id: '00000000-0000-4000-8000-000000000031' };
+if (testAlarmRepeat) alarmHistory.push(repeatedAlarm);
+const alarmRows = [...alarmHistory, alarm];
 let confirmAlarm;
 const alarmReceipt = new Promise(resolve => { confirmAlarm = resolve; });
 const tenantId = 'demo-tenant';
@@ -431,25 +437,29 @@ async function intercept(request, who) {
     return deny();
   }
   if (testAlarm && name.startsWith('/api/v2/messages')) {
-    const details = '/api/v2/messages/' + alarm.id;
+    const selected = testAlarmRepeat && name.startsWith('/api/v2/messages/' + repeatedAlarm.id) ? repeatedAlarm : alarm;
+    const details = '/api/v2/messages/' + selected.id;
     if (name === details + ':read' && method === 'POST') {
       result.receipts = (result.receipts ?? 0) + 1;
+      if (testAlarmRepeat) (result.receiptIds ??= []).push(selected.id);
       await alarmReceipt;
-      alarm.unread = false;
-      alarm.readAt = Date.now();
-      return ok({ id: alarm.id, readAt: alarm.readAt });
+      selected.unread = false;
+      selected.readAt = Date.now();
+      return ok({ id: selected.id, readAt: selected.readAt });
     }
     if (method !== 'GET') return deny();
     if (name === details) {
       result.detailReads = (result.detailReads ?? 0) + 1;
-      return ok(alarm);
+      if (testAlarmRepeat) (result.detailIds ??= []).push(selected.id);
+      return ok(selected);
     }
     if (name === '/api/v2/messages/unread-summary') {
       // On a filtered list the summary also includes other categories.
       if (testAlarmScroll) return ok(alarm.unread
         ? { total: 2, categories: { device_alarm: 1, device_sharing: 1 }, beforeCursor: 'test-alarm' }
         : { total: 1, categories: { device_sharing: 1 }, beforeCursor: 'test-share' });
-      return ok(alarm.unread ? { total: 1, categories: { device_alarm: 1 }, beforeCursor: 'test-alarm' }
+      const total = alarmRows.filter(item => item.unread).length;
+      return ok(total ? { total, categories: { device_alarm: total }, beforeCursor: 'test-alarm' }
         : { total: 0, categories: {}, beforeCursor: null });
     }
     if (name === '/api/v2/messages') {
@@ -461,7 +471,7 @@ async function intercept(request, who) {
         }
       }
       if (filter === alarm.category) result.filtered = true;
-      return ok({ items: !filter || filter === alarm.category ? [...alarmHistory, alarm] : [], nextCursor: null });
+      return ok({ items: !filter || filter === alarm.category ? alarmRows : [], nextCursor: null });
     }
     return deny();
   }
@@ -1872,6 +1882,25 @@ try {
     await waitVisible('.message-filters button:nth-child(3)[aria-pressed=true]');
     await waitVisible('.message-item.is-unread .message-open');
     assert.equal(result.filtered, true);
+    const checkRepeated = async unread => {
+      const count = unread.filter(Boolean).length;
+      await waitText('.message-summary strong', '全部分类共 ' + count + ' 条未读');
+      const badges = await page.$eval('.message-filters button:nth-child(3)[aria-pressed=true]',
+        el => el.querySelector('span')?.innerText.trim() ?? '');
+      assert.equal(badges, count ? String(count) : '');
+      const rows = await page.$$eval('.message-list .message-item', items => items.map(item => ({
+        title: item.querySelector('.message-title').innerText.trim(),
+        body: item.querySelector('.message-preview').innerText.trim(),
+        unread: item.classList.contains('is-unread'),
+        dot: !!item.querySelector('.unread-dot'),
+      })));
+      assert.deepEqual(rows, unread.map(value => ({ title: alarm.title, body: alarm.body, unread: value, dot: value })));
+      (result.alarmCounts ??= []).push(count);
+    };
+    if (testAlarmRepeat) {
+      await checkRepeated([true, true]);
+      assert.equal(result.receipts ?? 0, 0);
+    }
     const row = '.message-item:last-child .message-open';
     const position = () => page.evaluate(async () => {
       const scroll = await document.querySelector('app-message ion-content').getScrollElement();
@@ -1917,7 +1946,7 @@ try {
       assert.ok(detail.scroll <= 1 && detail.top >= 0 && detail.top < detail.height, 'detail headline must be visible');
       assert.ok(Math.abs(list.top - back.top) < 4, 'back returns to the opened row');
     }
-    await tap('.message-item.is-unread .message-open');
+    await tap(testAlarmRepeat ? row : '.message-item.is-unread .message-open');
     await displayed('正在同步已读状态…');
     assert.equal(result.detailReads, 2);
     assert.equal(result.receipts, 1);
@@ -1936,6 +1965,20 @@ try {
     }
     assert.equal(result.receipts, 1);
     result.alarm = 'reopened-before-receipt-marked-once';
+    if (testAlarmRepeat) {
+      result.step = 'same-content alarm remains independently unread';
+      await checkRepeated([true, false]);
+      assert.deepEqual(result.detailIds, [alarm.id, alarm.id]);
+      assert.deepEqual(result.receiptIds, [alarm.id]);
+      await tap('.message-item:first-child.is-unread .message-open');
+      await displayed('已读');
+      await tap('app-message ion-button.header-back');
+      await checkRepeated([false, false]);
+      assert.deepEqual(result.detailIds, [alarm.id, alarm.id, repeatedAlarm.id]);
+      assert.deepEqual(result.receiptIds, [alarm.id, repeatedAlarm.id]);
+      assert.equal(result.receipts, 2);
+      result.alarm = 'identical-content-two-independent-receipts';
+    }
   }
   if (browserPair) {
     const { runSharingPair } = await import('./cloud-webview80-sharing-pair.mjs');
