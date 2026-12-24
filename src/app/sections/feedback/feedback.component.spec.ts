@@ -1,5 +1,9 @@
 import { renderFeedbackDiagnosticSnapshot as renderContractSnapshot } from './feedback-diagnostics-contract.js';
+import { collectFeedbackDiagnosticSnapshot } from './feedback-diagnostics';
+import { App } from '@capacitor/app';
+import { Capacitor } from '@capacitor/core';
 import { vi } from 'vitest';
+vi.mock('@capacitor/app', () => ({ App: { getInfo: vi.fn() } }));
 const diagnosticsMock = { collect: vi.fn(), render: vi.fn(), record: vi.fn() };
 import 'zone.js';
 import {
@@ -938,6 +942,47 @@ describe('FeedbackPage', () => {
     fixture=TestBed.createComponent(FeedbackPage);page=fixture.componentInstance;fixture.detectChanges();
     expect(page.title).toBe('保留标题');expect(page.diagnosticsSnapshot).toBeNull();expect(page.diagnosticsPreview).not.toContain('MUST_NOT_PREVIEW');
     page.onFormChange();expect(localStorage.getItem('blinker_feedback_draft')).not.toContain('MUST_NOT_PREVIEW');
+  });
+
+  it.each([true, false])('keeps the preview when native app metadata stalls (screen support: %s)', async supported => {
+    vi.useFakeTimers();
+    const native = vi.spyOn(Capacitor, 'isNativePlatform').mockReturnValue(true);
+    try {
+      const info = deferred<Awaited<ReturnType<typeof App.getInfo>>>();
+      vi.mocked(App.getInfo).mockReset().mockReturnValueOnce(info.promise);
+      vi.stubGlobal('screen', { width: 360, height: 760 });
+      vi.stubGlobal('fetch', vi.fn().mockResolvedValue(Response.json({ status: 200, data: { screen: supported } })));
+      diagnosticsMock.collect.mockImplementationOnce(collectFeedbackDiagnosticSnapshot);
+      page.includeDiagnostics = true;
+      const capture = page.refreshDiagnostics();
+      await vi.advanceTimersByTimeAsync(500);
+      await capture;
+      fixture.detectChanges();
+      expect(App.getInfo).toHaveBeenCalledOnce();
+      expect(page.diagnosticsLoading).toBe(false);
+      expect(page.diagnosticsSnapshot).toMatchObject({
+        appVersion: 'unavailable', appBuild: 'unavailable', native: true,
+      });
+      expect(page.screenPreview).toMatchObject({ width: 360, height: 760 });
+      const coverage = fixture.nativeElement.querySelector('.screen-coverage')?.textContent;
+      if (supported) {
+        expect(page.diagnosticsSnapshot?.viewport.screen).toMatchObject({ width: 360, height: 760 });
+        expect(coverage).toContain('日志包含上方屏幕参数');
+      } else {
+        expect(page.diagnosticsSnapshot?.viewport).not.toHaveProperty('screen');
+        expect(coverage).toContain('其他参数仅在本机显示');
+        expect(coverage).toContain('服务暂不支持详细参数');
+      }
+      const preview = page.diagnosticsPreview;
+      expect(preview).toContain('[App diagnostics v2]');
+      info.resolve({ name: 'private', id: 'private', version: '3.0.59', build: '3000059' });
+      await vi.advanceTimersByTimeAsync(1);
+      expect(page.diagnosticsPreview).toBe(preview);
+      expect(feedbackService.newFeedback).not.toHaveBeenCalled();
+    } finally {
+      native.mockRestore();
+      vi.useRealTimers();
+    }
   });
 
   it('uses a bounded 500ms capture and a late result cannot replace the displayed snapshot', async () => {
