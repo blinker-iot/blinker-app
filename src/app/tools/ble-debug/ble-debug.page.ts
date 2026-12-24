@@ -148,6 +148,18 @@ export class BleDebugPage implements OnInit, OnDestroy {
 
   showMoreMenu = false;
   isScanning = false;
+  scanState: 'idle' | 'requesting' | 'scanning' | 'stopping' | 'completed' | 'stopped' | 'failed' = 'idle';
+  get scanEmptyTitle(): string {
+    if (this.scanCloseFailed) return '扫描停止未确认，请重新打开应用';
+    if (this.scanState === 'failed') return '扫描未完成，请重试';
+    if (this.scanState === 'stopping') return '正在停止扫描…';
+    if (this.scanState === 'requesting') return '正在准备扫描…';
+    if (this.isScanning) return '正在发现设备…';
+    if (this.devices.length) return '没有符合筛选条件的设备';
+    if (this.scanState === 'completed') return '扫描完成，未发现设备';
+    if (this.scanState === 'stopped') return '扫描已停止';
+    return '还没有扫描结果';
+  }
   isRefreshingGatt = false;
   connectingId = '';
   searchKeyword = '';
@@ -188,6 +200,7 @@ export class BleDebugPage implements OnInit, OnDestroy {
   readonly isWeb = Capacitor.getPlatform() === 'web';
   readonly isAndroid = Capacitor.getPlatform() === 'android';
   private initialized = false;
+  private scanCloseFailed = false;
   private scanAbort?: AbortController;
   private scanWork?: Promise<void>;
   private rssiMonitorTimer?: ReturnType<typeof setInterval>;
@@ -326,9 +339,10 @@ export class BleDebugPage implements OnInit, OnDestroy {
   }
 
   get scanButtonLabel(): string {
-    if (this.isScanning) return '停止';
-
-    return this.isWeb ? '选择设备' : '扫描';
+    if (this.scanState === 'stopping') return '正在停止扫描…';
+    if (this.scanState === 'requesting') return this.isWeb ? '取消选择' : '取消扫描请求';
+    if (this.isScanning) return '停止扫描';
+    return this.isWeb ? '选择 BLE 设备' : '开始扫描';
   }
 
   get writeByteLength(): number {
@@ -346,19 +360,21 @@ export class BleDebugPage implements OnInit, OnDestroy {
   }
 
   async toggleScan(): Promise<void> {
-    if (this.isScanning) await this.stopScan();
+    if (this.scanAbort) await this.stopScan();
     else await this.startScan();
   }
 
   async startScan(): Promise<void> {
-    if (this.scanAbort) return;
+    if (this.scanAbort || this.destroyed) return;
 
     const abort = new AbortController(); this.scanAbort = abort;
+    this.scanState = 'requesting';
+    this.markForCheck();
 
     try {
-      await this.ensureInitialized();
+      await this.ensureInitialized(abort.signal);
 
-      if (abort.signal.aborted) return;
+      if (abort.signal.aborted || this.destroyed) return;
 
       this.clearPermissionProblem();
 
@@ -366,8 +382,10 @@ export class BleDebugPage implements OnInit, OnDestroy {
 
       if (this.isWeb) {
         const device = await BleClient.requestDevice();
+        if (abort.signal.aborted || this.destroyed || this.scanAbort !== abort) return;
 
         this.upsertDevice({ device });
+        this.scanState = 'completed';
 
         this.addLog(
           'system',
@@ -379,16 +397,30 @@ export class BleDebugPage implements OnInit, OnDestroy {
       }
 
       this.isScanning = true;
+      this.scanState = 'scanning';
       this.screen = 'scanner';
 
       this.addLog('system', '开始扫描', '低延迟模式 · 自动停止 15 秒');
       this.markForCheck();
 
-      this.scanWork = bleScanner.run([], 15000, abort.signal, result => this.zone.run(() => this.upsertDevice(result)));
+      this.scanWork = bleScanner.run([], 15000, abort.signal, result => {
+        if (!abort.signal.aborted && !this.destroyed && this.scanAbort === abort)
+          this.zone.run(() => this.upsertDevice(result));
+      });
 
-      try { await this.scanWork; }
-      catch (error) { if (!abort.signal.aborted) throw error; }
+      await this.scanWork;
+      this.scanCloseFailed = false;
+      if (!abort.signal.aborted && !this.destroyed && this.scanAbort === abort) this.scanState = 'completed';
     } catch (error) {
+      if (this.destroyed || this.scanAbort !== abort) return;
+      // The coordinator reports cancellation only after native shutdown.
+      const code = error instanceof Error ? error.message : '';
+      if (abort.signal.aborted && (!this.scanWork || code === 'BLE_SCAN_CANCELLED')) {
+        if (this.scanWork) this.scanCloseFailed = false;
+        return;
+      }
+      if (code === 'BLE_SCAN_CLOSE_FAILED') this.scanCloseFailed = true;
+      this.scanState = 'failed';
       this.isScanning = false;
 
       this.capturePermissionProblem(error);
@@ -397,9 +429,13 @@ export class BleDebugPage implements OnInit, OnDestroy {
       const message = failure?.message ?? this.errorMessage(error);
 
       this.addLog('error', '扫描失败', failure?.detail ?? message);
-      await this.showToast(message);
+      if (!abort.signal.aborted) await this.showToast(message);
     } finally {
       if (this.scanAbort === abort) {
+        if (abort.signal.aborted && this.scanState !== 'failed' && !this.destroyed) {
+          this.scanState = 'stopped';
+          this.addLog('system', '扫描已停止', `共发现 ${this.devices.length} 台设备`);
+        }
         this.scanAbort = undefined;
         this.scanWork = undefined;
         this.isScanning = false;
@@ -410,23 +446,13 @@ export class BleDebugPage implements OnInit, OnDestroy {
   }
 
   async stopScan(): Promise<void> {
-    this.scanAbort?.abort();
-
-    if (!this.isScanning) return;
-
-    this.isScanning = false;
-
-    try {
-      await this.scanWork?.catch(() => undefined);
-
-      this.addLog(
-        'system',
-        '扫描已停止',
-        `共发现 ${this.devices.length} 台设备`
-      );
-    } catch (error) {
-      this.addLog('error', '停止扫描失败', this.errorMessage(error));
-    }
+    const abort = this.scanAbort;
+    if (!abort) return;
+    if (this.scanState !== 'failed') this.scanState = 'stopping';
+    abort.abort();
+    this.markForCheck();
+    // startScan owns the single terminal message, including close failures.
+    await this.scanWork?.catch(() => undefined);
   }
 
   async connect(device: DebugDevice): Promise<void> {
@@ -439,6 +465,7 @@ export class BleDebugPage implements OnInit, OnDestroy {
     if (this.connectingId) return;
 
     await this.stopScan();
+    if (this.destroyed || this.scanCloseFailed || this.scanAbort) return;
 
     if (this.connectedDevice) await this.disconnect();
 
@@ -1218,7 +1245,7 @@ export class BleDebugPage implements OnInit, OnDestroy {
 
   ionViewWillLeave(): void { void this.stopScan(); }
 
-  private async ensureInitialized(): Promise<void> {
+  private async ensureInitialized(signal?: AbortSignal): Promise<void> {
     if (!this.initialized) {
       try {
         // 本工具不通过 BLE 扫描结果推导用户位置。Android 12+ 因此只需
@@ -1233,11 +1260,14 @@ export class BleDebugPage implements OnInit, OnDestroy {
       }
     }
 
+    if (signal?.aborted || this.destroyed) return;
     const enabled = await BleClient.isEnabled();
+    if (signal?.aborted || this.destroyed) return;
 
     if (!enabled && this.isAndroid) await BleClient.requestEnable();
     else if (!enabled) throw new Error('请先开启系统蓝牙');
 
+    if (signal?.aborted || this.destroyed) return;
     if (this.isAndroid && this.androidNeedsLegacyLocation()) {
       const locationEnabled = await BleClient.isLocationEnabled().catch(
         () => true
