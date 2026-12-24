@@ -309,6 +309,12 @@ describe('original Blinker document editing and safe endpoint binding', () => {
       expect(root.querySelector('.ieconfig [role=alert]')).toBeTruthy();
       expect(box.value).toBe('{bad');
       expect(localStorage.getItem(key)).toBeNull();
+      // The repeated dashboard key is a Zipson reference to the first one.
+      type(box, '{¨dashboard¨|{¨type¨¨tex¨¨key¨´a´}÷ß0|÷}');
+      click('.btn40');
+      expect(root.querySelector('.ieconfig [role=alert]')).toBeTruthy();
+      expect(localStorage.getItem(key)).toBeNull();
+      expect(board.cells[0].widget.key).toBe('old');
       type(box, sample);
       click('.btn40');
       expect(root.querySelector('.ieconfig [role=status]')?.textContent).toContain('已更新');
@@ -556,6 +562,40 @@ describe('original Blinker document editing and safe endpoint binding', () => {
     view.detectChanges();
     expect(board.cells.map(item => item.widget)).toEqual([map]);
     view.destroy();
+  });
+
+  it.each([false, true])('reviews a reopened ZIPSON preview before saving, even without retyping (empty=%s)', async empty => {
+    const { view, root, board, key, click, enterEditor, send } = await mountPasteEditor();
+    try {
+      enterEditor();
+      const details = root.querySelector<HTMLDetailsElement>('.draft-paste details')!;
+      details.open = true;
+      const source = details.querySelector<HTMLTextAreaElement>('.paste-source')!;
+      source.value = encodeOriginalZipson({ dashboard: empty ? [] : [
+        { type: 'tex', key: 'temp', t0: '原温度', x: 0, y: 0, cols: 4, rows: 1 },
+      ] });
+      source.dispatchEvent(new Event('input'));
+      view.detectChanges();
+      click('.parse-paste');
+      click('.confirm-paste');
+      expect(board.cells).toHaveLength(empty ? 0 : 1);
+      if (!empty) board.cells[0].widget['t0'] = '修改后';
+      click('.parse-paste');
+      expect(details.querySelector('.confirm-paste')).not.toBeNull();
+      details.open = false;
+      click('.save-layout');
+      expect(board.editing).toBe(true);
+      expect(localStorage.getItem(key)).toBeNull();
+      expect(details.open).toBe(true);
+      expect(details.querySelector('.discard-paste')).not.toBeNull();
+      click('.cancel-paste');
+      expect(details.querySelector('.discard-paste')).toBeNull();
+      click('.save-layout');
+      expect(board.editing).toBe(false);
+      expect(localStorage.getItem(key)).not.toBeNull();
+      if (!empty) expect(board.cells[0].widget['t0']).toBe('修改后');
+      expect(send).not.toHaveBeenCalled();
+    } finally { view.destroy(); localStorage.removeItem(key); }
   });
 
   it.each(['confirm', 'discard'])('keeps unsaved paste input on Save until the user chooses to %s', async choice => {

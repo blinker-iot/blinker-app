@@ -116,7 +116,10 @@ export class OriginalLayoutPasteComponent {
   parsedSource = '';
   error = '';
   candidate?: OriginalLayoutPaste;
-  pendingInput = false;
+  private inputChanged = false;
+
+  // A confirmed source remains available for preview even without a new input event.
+  get pendingInput(): boolean { return this.inputChanged || !!this.candidate; }
 
   private resetPreview(): void {
     this.candidate = undefined;
@@ -133,8 +136,8 @@ export class OriginalLayoutPasteComponent {
 
   change(value: string): void {
     this.source = value;
-    this.pendingInput = !!value.trim();
-    if (!this.pendingInput) {
+    this.inputChanged = !!value.trim();
+    if (!this.inputChanged) {
       this.reviewRequired.set(false);
       this.parsedSource = this.json = '';
     }
@@ -158,10 +161,13 @@ export class OriginalLayoutPasteComponent {
     const candidate = this.candidate;
     if (!candidate) return;
     this.resetPreview();
-    this.pendingInput = false;
+    this.inputChanged = false;
     this.reviewRequired.set(false);
     this.confirmed.emit(candidate);
   }
 
-  cancel(): void { this.resetPreview(); }
+  cancel(): void {
+    this.resetPreview();
+    if (!this.inputChanged) this.reviewRequired.set(false);
+  }
 }

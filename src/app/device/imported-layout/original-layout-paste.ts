@@ -54,23 +54,41 @@ function normalizeSettings(widget: OriginalWidget, position: number): void {
   }
 }
 
+// In valid JSON every colon outside a string introduces one object field.
+// JSON.parse silently drops earlier duplicate fields, even for escaped names.
+// Compare this count with the fields still present during validation.
+function jsonFieldCount(text: string): number {
+  let count = 0, quoted = false;
+  for (let i = 0; i < text.length; i++) {
+    if (quoted && text[i] === '\\') i++;
+    else if (text[i] === '"') quoted = !quoted;
+    else if (!quoted && text[i] === ':') count++;
+  }
+  return count;
+}
+
 /** Data only: the original Blinker export is a dashboard object or an array. */
 export function parseOriginalLayoutPaste(input: string): OriginalLayoutPaste {
   if (typeof input !== 'string' || input.length > 256 * 1024 || !input.trim()) throw invalid();
   const text = input.trim();
   let source: unknown;
-  try { source = JSON.parse(text); }
-  catch {
+  let expectedFields: number | undefined;
+  try {
+    source = JSON.parse(text);
+    expectedFields = jsonFieldCount(text);
+  } catch {
     try { source = decodeOriginalZipson(text); } catch { throw invalid(); }
   }
-  let nodes = 32768, characters = 1024 * 1024;
+  let nodes = 32768, characters = 1024 * 1024, fields = 0;
   const check = (value: unknown, depth = 0): void => {
     if (--nodes < 0 || depth > 20) throw invalid();
     if (typeof value === 'string') { characters -= value.length; }
     else if (typeof value === 'number') { if (!Number.isFinite(value)) throw invalid(); }
     else if (value !== null && typeof value !== 'boolean') {
       if (typeof value !== 'object' || !value) throw invalid();
-      for (const key of Object.keys(value)) {
+      const names = Object.keys(value);
+      if (!Array.isArray(value)) fields += names.length;
+      for (const key of names) {
         characters -= key.length;
         if (['__proto__', 'constructor', 'prototype'].includes(key)) throw invalid();
         check((value as Record<string, unknown>)[key], depth + 1);
@@ -79,6 +97,7 @@ export function parseOriginalLayoutPaste(input: string): OriginalLayoutPaste {
     if (characters < 0) throw invalid();
   };
   check(source);
+  if (expectedFields !== undefined && fields !== expectedFields) throw invalid();
   const items = Array.isArray(source) ? source : object(source) ? source['dashboard'] : undefined;
   if (!Array.isArray(items) || items.length > 200 ||
       (object(source) && source['config'] !== undefined && !object(source['config']))) throw invalid();

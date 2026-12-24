@@ -88,7 +88,9 @@ export function decodeOriginalZipson(input: string): unknown {
     const fields: Field[] = [];
     while (input[pos] !== '‡') {
       if (fields.length >= 32 || --nodes < 0) throw new RangeError();
-      fields.push({ name: key(), nested: template(depth + 1) });
+      const name = key();
+      if (fields.some(field => field.name === name)) throw new SyntaxError();
+      fields.push({ name, nested: template(depth + 1) });
     }
     pos++;
     if (!fields.length && !keyed) throw new SyntaxError();
@@ -112,7 +114,11 @@ export function decodeOriginalZipson(input: string): unknown {
           if (shape && input[pos] === '—') {
             pos++;
             shape = undefined;
-          } else result[key()] = read(depth + 1, shape);
+          } else {
+            const name = key();
+            if (name in result) throw new SyntaxError();
+            result[name] = read(depth + 1, shape);
+          }
         }
         pos++;
         return result;

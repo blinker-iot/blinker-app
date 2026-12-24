@@ -51,6 +51,30 @@ describe('original Blinker layout paste parsing', () => {
       expect(() => decodeOriginalZipson(text)).toThrow();
     });
 
+  it.each([
+    '{¨dashboard¨|{¨type¨¨tex¨¨key¨´a´}÷ß0|÷}',
+    '{¨dashboard¨|¦¨type¨¨key¨ß2‡¨tex¨´a´´b´—÷}',
+  ])('rejects a second value for a ZIPSON object or template field: %s', text => {
+    expect(() => decodeOriginalZipson(text)).toThrow(SyntaxError);
+    expect(() => parseOriginalLayoutPaste(text)).toThrow();
+  });
+
+  it.each([
+    '{"dashboard":[{"type":"tex","key":"temp"}],"dashboard":[]}',
+    '{"dashboard":[{"type":"tex","key":"a","ke\\u0079":"b"}]}',
+  ])('rejects a JSON field that would silently replace its earlier value: %s', text => {
+    expect(() => parseOriginalLayoutPaste(text)).toThrow();
+  });
+
+  it('keeps explicit empty arrays, string punctuation and repeated bindings on different widgets', () => {
+    const copy = { dashboard: [
+      { type: 'tex', key: 'temp', t0: '温度: "内部"', extra: { 'a:b': '\\":' } },
+      { type: 'tex', key: 'temp', t0: 'Time 12:00' },
+    ] };
+    expect(JSON.parse(parseOriginalLayoutPaste(JSON.stringify(copy)).json)).toEqual(copy);
+    expect(parseOriginalLayoutPaste('[]').document.dashboard).toEqual([]);
+  });
+
   it('decodes the same Zipson export as the original editor and keeps its JSON', () => {
     const before = JSON.stringify(layout);
     const result = parseOriginalLayoutPaste(originalExport);
