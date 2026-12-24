@@ -467,6 +467,39 @@ describe('DeviceSharePage sharing contract', () => {
     } finally { f.page.ngOnDestroy(); vi.useRealTimers(); }
   });
 
+  it.each(['foreground', 'leave'] as const)('recovers an expired invitation after exhausted offline polls only on the current visit (%s)', async mode => {
+    vi.useFakeTimers();
+    const f = fixture(), service = new DeviceV2SharingService({} as any, { active: f.active } as any);
+    f.sharing.watchOwnerChanges.mockImplementation(read => service.watchOwnerChanges(read));
+    f.data.share.byDevice = { 'device-one': ownerList({ ...pending, expiresAt: Date.now() + 9000 }) };
+    f.sharing.listDevice.mockRejectedValue(Error('offline'));
+    f.page.ionViewDidEnter();
+    try {
+      await vi.advanceTimersByTimeAsync(195000);
+      expect(f.sharing.listDevice).toHaveBeenCalledTimes(3);
+      expect(f.page.pendingShares).toEqual([]);
+      expect(f.page.activeShares).toEqual([]);
+      expect(f.page.membersError).toContain('重试');
+      expect(f.notices.showToast).not.toHaveBeenCalled();
+      f.sharing.listDevice.mockResolvedValue({ ...ownerList(), shares: [member] });
+      if (mode === 'leave') f.page.ionViewWillLeave();
+      window.dispatchEvent(new Event('online'));
+      window.dispatchEvent(new Event('online'));
+      await vi.advanceTimersByTimeAsync(2000);
+      expect(f.sharing.listDevice).toHaveBeenCalledTimes(mode === 'foreground' ? 4 : 3);
+      expect(f.page.activeShares).toEqual(mode === 'foreground' ? [member] : []);
+      expect(f.notices.showToast).toHaveBeenCalledTimes(mode === 'foreground' ? 1 : 0);
+      if (mode === 'foreground') {
+        expect(f.page.membersError).toBe('');
+        expect(f.notices.showToast).toHaveBeenCalledWith(expect.stringContaining('已接受'));
+      }
+      expect(f.sharing.createInvitation).not.toHaveBeenCalled();
+      expect(f.sharing.revokeInvitation).not.toHaveBeenCalled();
+      expect(f.sharing.updateShare).not.toHaveBeenCalled();
+      expect(f.sharing.revokeShare).not.toHaveBeenCalled();
+    } finally { f.page.ngOnDestroy(); vi.useRealTimers(); }
+  });
+
   it.each(['retry', 'pause', 'account'])('publishes a manual retry only for the original foreground owner (%s)', async mode => {
     vi.useFakeTimers();
     const f = fixture(), push = new Subject<string>();

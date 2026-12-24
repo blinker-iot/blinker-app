@@ -508,6 +508,68 @@ describe('ShareManagerPage input and inventory', () => {
     } finally { f.page.ngOnDestroy(); vi.useRealTimers(); }
   });
 
+  it('preserves the last regular pending check when another device recovers just before it', async () => {
+    vi.useFakeTimers();
+    const f = fixture();
+    const service = new DeviceV2SharingService({} as any, { active: f.active } as any);
+    f.sharing.watchOwnerChanges.mockImplementation(read => service.watchOwnerChanges(read));
+    const row = { logicalDeviceId: 'owned', invitations: [], shares: [] };
+    f.data.device.list = ['owned'];
+    f.data.share.byDevice = { owned: { ...row, invitations: [{ state: 'pending', expiresAt: Date.now() + 9000 }] } };
+    f.sharing.listDevice.mockRejectedValue(Error('offline'));
+    f.page.ionViewDidEnter();
+    try {
+      await vi.advanceTimersByTimeAsync(189000); // Next regular poll at t=190s.
+      const other = { logicalDeviceId: 'another', invitations: [], shares: [] };
+      f.data.device.list = ['owned', 'another'];
+      f.data.share.byDevice.another = { ...other, invitations: [{ state: 'pending', expiresAt: Date.now() + 2000 }] };
+      f.sharing.listDevice.mockResolvedValueOnce(row).mockResolvedValueOnce({
+        ...other, shares: [{ shareId: 'confirmed', state: 'active', version: 1 }],
+      });
+      window.dispatchEvent(new Event('online'));
+      await vi.advanceTimersByTimeAsync(1001);
+      expect(f.sharing.listDevice.mock.calls.slice(-2)).toEqual([['owned'], ['another']]);
+      expect(f.page.activeShareCount('another')).toBe(1);
+    } finally { f.page.ngOnDestroy(); vi.useRealTimers(); }
+  });
+
+  it('recovers the first accepted member on online after expired invitation retries are exhausted', async () => {
+    vi.useFakeTimers();
+    const f = fixture();
+    const service = new DeviceV2SharingService({} as any, { active: f.active } as any);
+    f.sharing.watchOwnerChanges.mockImplementation(read => service.watchOwnerChanges(read));
+    f.data.device.list = ['owned', 'unrelated'];
+    const row = { logicalDeviceId: 'owned', invitations: [], shares: [] };
+    f.data.share.byDevice = { owned: { ...row, invitations: [{ state: 'pending', expiresAt: Date.now() + 9000 }] } };
+    f.sharing.listDevice.mockRejectedValue(Error('offline'));
+    f.page.ngOnInit();
+    f.page.ionViewDidEnter();
+    try {
+      await vi.advanceTimersByTimeAsync(189001);
+      expect(f.sharing.listDevice.mock.calls).toEqual([['owned'], ['owned'], ['owned']]);
+      expect(f.page.pendingShareCount('owned')).toBe(0);
+      expect(f.page.activeShareCount('owned')).toBe(0);
+      expect(f.page.loadError).toBe(overview.PARTIAL);
+      expect(f.notices.showToast).not.toHaveBeenCalled();
+
+      f.sharing.listDevice.mockResolvedValue({ ...row, shares: [{ shareId: 'member', state: 'active', version: 1 }] });
+      window.dispatchEvent(new Event('online'));
+      await vi.advanceTimersByTimeAsync(2000);
+      expect(f.sharing.listDevice.mock.calls).toEqual([['owned'], ['owned'], ['owned'], ['owned']]);
+      expect(f.page.activeShareCount('owned')).toBe(1);
+      expect(f.page.loadError).toBe('');
+      expect(f.notices.showToast).toHaveBeenCalledOnce();
+
+      // Later confirmation reads must not repeat the join notification.
+      await vi.advanceTimersByTimeAsync(25000);
+      expect(f.sharing.listDevice.mock.calls.every(([id]) => id === 'owned')).toBe(true);
+      expect(f.page.activeShareCount('owned')).toBe(1);
+      expect(f.notices.showToast).toHaveBeenCalledOnce();
+      expect(f.sharing.acceptInvitation).not.toHaveBeenCalled();
+      expect(f.sharing.leaveShare).not.toHaveBeenCalled();
+    } finally { f.page.ngOnDestroy(); vi.useRealTimers(); }
+  });
+
   it.each(['manual', 'pause', 'account'])('keeps manual retries and delayed pushes in one owner scope (%s)', async mode => {
     const f = fixture(), delayed = deferred<any>();
     f.data.device = { list: ['owned'], dict: { owned: { config: { customName: '客厅' } } } };

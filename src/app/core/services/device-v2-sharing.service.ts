@@ -71,15 +71,27 @@ export class OwnerPollRetries {
 
   due(id: string): boolean {
     const check = this.checks.get(id);
-    if (check?.current()) return true;
+    if (check?.current()) return check.remaining > 0;
     this.checks.delete(id);
     return false;
   }
 
   failed(id: string, wasPending: boolean, current: () => boolean): void {
     const remaining = wasPending ? 2 : (this.checks.get(id)?.remaining ?? 0) - 1;
-    if (remaining > 0) this.checks.set(id, { remaining, current });
+    // A zero balance never polls. Retain only the failed invitation's
+    // snapshot so a later network recovery can check its actual outcome.
+    if (remaining >= 0) this.checks.set(id, { remaining, current });
     else this.checks.delete(id);
+  }
+
+  resumeOnReconnect(): string | undefined {
+    let first: string | undefined;
+    for (const [id, check] of this.checks) {
+      if (!check.current()) { this.checks.delete(id); continue; }
+      if (check.remaining === 0) check.remaining = 1;
+      first ??= id;
+    }
+    return first;
   }
 
   clear(id?: string): void {
@@ -126,18 +138,22 @@ export class DeviceV2SharingService {
 
   // A push ID is only a hint. Only the authenticated owner list may change
   // membership. The caller selects pending invitations for the slower fallback.
-  watchOwnerChanges(read: (hint: boolean, current: () => boolean) => Promise<void>): Subscription {
+  watchOwnerChanges(read: (hint: boolean, current: () => boolean, reconnected?: boolean) => Promise<void>): Subscription {
     const watch = new Subscription();
     let active = this.visibility?.active.value ?? true;
     let timer: ReturnType<typeof setTimeout> | undefined;
     let generation = 0;
     let hinted = false;
+    let reconnected = false;
+    let failedSinceReconnect = false;
+    let ordinaryAt = 0;
     let reading = false;
     let delay = 5000;
     let nextHintAt = 0;
-    const schedule = (ms: number) => {
+    const schedule = (ms: number, recoveryOnly = false) => {
       clearTimeout(timer);
       if (!active || watch.closed || reading) return;
+      if (!recoveryOnly) ordinaryAt = Date.now() + ms;
       const arm = () => setTimeout(check, ms);
       timer = this.zone ? this.zone.runOutsideAngular(arm) : arm();
     };
@@ -147,17 +163,31 @@ export class DeviceV2SharingService {
       if (!current()) return;
       reading = true;
       nextHintAt = Date.now() + 2000;
-      const hint = hinted;
-      hinted = false;
+      const hint = hinted, online = reconnected && !hint;
+      // An expedited targeted read must not move the last pre-expiry poll
+      // of a different device. Keep both reads serial on this one timer.
+      const restoreAt = online ? ordinaryAt : 0;
+      if (online) failedSinceReconnect = false;
+      hinted = reconnected = false;
       try {
-        await read(hint, current);
+        await read(hint, current, online);
         delay = 5000;
       } catch {
         // Keep confirmed members usable and cap retries while offline.
+        if (current()) failedSinceReconnect = true;
         delay = Math.min(60000, delay * 2);
       } finally {
         reading = false;
-        schedule(hinted ? 2000 : delay);
+        if (hinted) schedule(2000);
+        else if (reconnected) {
+          // Online arrived during a pending read; its trailing check does
+          // not itself count as the next regular tick.
+          ordinaryAt = restoreAt || Date.now() + delay;
+          schedule(2000, true);
+        } else {
+          const remaining = restoreAt ? Math.max(0, restoreAt - Date.now()) : delay;
+          schedule(Math.min(remaining, delay));
+        }
       }
     };
     const wake = () => {
@@ -166,13 +196,27 @@ export class DeviceV2SharingService {
         schedule(Math.max(300, Math.min(2000, nextHintAt - Date.now())));
       }
     };
+    // An online event carries no share information. Coalesce it with the
+    // existing timer, but never turn it into a full inventory/push sweep.
+    if (typeof window !== 'undefined') {
+      const online = () => {
+        if (!active || reconnected || hinted || (!failedSinceReconnect && !reading)) return;
+        reconnected = true;
+        if (reading) return;
+        const now = Date.now();
+        schedule(Math.min(Math.max(0, ordinaryAt - now), Math.max(300, nextHintAt - now)), true);
+      };
+      window.addEventListener('online', online);
+      watch.add(() => window.removeEventListener('online', online));
+    }
     watch.add(() => clearTimeout(timer));
     watch.add(this.visibility?.active.subscribe(next => {
       if (active === next) return;
       active = next;
       generation++;
       clearTimeout(timer);
-      hinted = false;
+      failedSinceReconnect = false;
+      hinted = reconnected = false;
       if (active) wake();
     }));
     watch.add(this.push?.messageIds$.subscribe(wake));

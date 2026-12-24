@@ -120,6 +120,53 @@ describe('DeviceV2SharingService', () => {
     } finally { watch.unsubscribe(); vi.useRealTimers(); }
   });
 
+  it('leaves a healthy pending invitation on its original polling deadline when connectivity changes', async () => {
+    vi.useFakeTimers();
+    const service = new DeviceV2SharingService({} as any);
+    const read = vi.fn().mockResolvedValue(undefined);
+    const watch = service.watchOwnerChanges(read);
+    try {
+      await vi.advanceTimersByTimeAsync(4200);
+      window.dispatchEvent(new Event('online'));
+      await vi.advanceTimersByTimeAsync(799);
+      expect(read).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(1);
+      expect(read).toHaveBeenCalledExactlyOnceWith(false, expect.any(Function), false);
+    } finally { watch.unsubscribe(); vi.useRealTimers(); }
+  });
+
+  it('coalesces an online burst during a read, without treating it as a push or reviving a retired watch', async () => {
+    vi.useFakeTimers();
+    const active = new BehaviorSubject(true);
+    const service = new DeviceV2SharingService({} as any, { active } as any);
+    let finish!: () => void;
+    const pending = new Promise<void>(resolve => { finish = resolve; });
+    const read = vi.fn().mockReturnValueOnce(pending).mockResolvedValue(undefined);
+    const watch = service.watchOwnerChanges(read);
+    const recover = () => window.dispatchEvent(new Event('online'));
+    try {
+      await vi.advanceTimersByTimeAsync(5000);
+      recover(); recover();
+      await vi.advanceTimersByTimeAsync(5000);
+      expect(read).toHaveBeenCalledOnce();
+      finish();
+      await vi.advanceTimersByTimeAsync(2001);
+      expect(read).toHaveBeenCalledTimes(2);
+      expect(read).toHaveBeenLastCalledWith(false, expect.any(Function), true);
+      active.next(false); recover();
+      await vi.advanceTimersByTimeAsync(6000);
+      expect(read).toHaveBeenCalledTimes(2);
+      active.next(true);
+      await vi.advanceTimersByTimeAsync(400);
+      expect(read).toHaveBeenCalledTimes(3);
+      expect(read.mock.calls.at(-1)?.[0]).toBe(true);
+      expect(read.mock.calls.at(-1)?.[2]).toBeFalsy();
+      watch.unsubscribe(); recover();
+      await vi.advanceTimersByTimeAsync(10000);
+      expect(read).toHaveBeenCalledTimes(3);
+    } finally { watch.unsubscribe(); vi.useRealTimers(); }
+  });
+
   it('backs off missed-push checks on failures and allows only one trailing refresh', async () => {
     vi.useFakeTimers();
     const incoming = new Subject<string>();

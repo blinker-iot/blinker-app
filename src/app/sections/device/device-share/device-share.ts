@@ -290,16 +290,18 @@ export class DeviceSharePage implements OnInit, OnDestroy {
     // An Ionic transition can finish before the account and inventory restore.
     if (this.entered && this.ownerView && !this.memberWatch
       && this.dataService.authRestoreCompleted?.value !== false && this.dataService.initCompleted?.value !== false) {
-      this.memberWatch = this.sharing.watchOwnerChanges((hint, active) => this.refreshMembers(hint, active));
+      this.memberWatch = this.sharing.watchOwnerChanges((hint, active, reconnected) =>
+        this.refreshMembers(hint, active, reconnected));
     }
   }
 
-  private async refreshMembers(hint: boolean, active: () => boolean): Promise<void> {
+  private async refreshMembers(hint: boolean, active: () => boolean, reconnected = false): Promise<void> {
     const current = this.scope();
     // The watcher consumes each hint once. Keep it through an in-flight entry
     // read, an open editor or a failed GET until a valid owner read settles.
     if (hint && current() && active()) this.pendingMemberHint = () => current() && active();
     const pending = this.pendingMemberHint;
+    if (reconnected && !hint && !pending?.() && this.pollRetries.resumeOnReconnect() !== this.id) return;
     const generation = this.readGeneration;
     const before = this.access;
     // A clipboard fallback only displays the link. Keep checking it so a

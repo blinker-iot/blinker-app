@@ -282,8 +282,8 @@ export class ShareManagerPage implements OnInit, OnDestroy {
   private watchMembers(): void {
     if (this.memberWatch) return;
     const current = this.scope();
-    this.memberWatch = this.sharing.watchOwnerChanges((hint, active) =>
-      this.refreshMembers(hint, () => current() && active()));
+    this.memberWatch = this.sharing.watchOwnerChanges((hint, active, reconnected) =>
+      this.refreshMembers(hint, () => current() && active(), reconnected));
   }
 
   private stopMemberWatch(): void {
@@ -302,9 +302,11 @@ export class ShareManagerPage implements OnInit, OnDestroy {
     this.removedVersions.clear();
   }
 
-  private async refreshMembers(hint: boolean, active: () => boolean): Promise<void> {
+  private async refreshMembers(hint: boolean, active: () => boolean, reconnected = false): Promise<void> {
     const current = this.scope();
     if (!current() || !active() || !this.authenticated || this.visibility?.active.value === false) return;
+    const resumeId = reconnected && !hint ? this.pollRetries.resumeOnReconnect() : undefined;
+    if (reconnected && !hint && (!resumeId || this.tab !== 'sharing')) return;
     if (this.tab === 'received' && !hint) {
       const retry = this.receivedRetry;
       if (retry?.current() && !this.loading && !this.invitationsLoading && !this.busyDeviceId) {
@@ -388,7 +390,8 @@ export class ShareManagerPage implements OnInit, OnDestroy {
     }
     const checkActive = activeOnly.length > 0 && ++this.activeOwnerTicks >= 4;
     if (!activeOnly.length || checkActive) this.activeOwnerTicks = 0;
-    const id = wake?.remaining.values().next().value ??
+    if (resumeId && !ids.includes(resumeId)) return;
+    const id = resumeId ?? wake?.remaining.values().next().value ??
       (checkActive ? activeOnly[this.activeOwnerCursor++ % activeOnly.length] :
         candidates.length ? candidates[this.memberCursor++ % candidates.length] : undefined);
     if (!id) return;
