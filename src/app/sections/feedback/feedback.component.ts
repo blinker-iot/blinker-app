@@ -29,7 +29,7 @@ import {
 } from './feedback.service';
 import { validateFeedbackDiagnosticSnapshot } from './feedback-diagnostics-contract.js';
 import type { FeedbackDiagnosticSnapshot } from './feedback-diagnostics';
-import { INITIAL_PREVIEW_BUDGET_MS, previewWithDisplay, readFeedbackSupport, type DisplayReading } from './feedback-display';
+import { SNAPSHOT_BUDGET_MS, previewWithDisplay, readFeedbackSupport, type DisplayReading } from './feedback-display';
 import { latestGeneration } from './feedback-generation';
 import { DataService } from 'src/app/core/services/data.service';
 type FeedbackTypeId = 'device' | 'account' | 'feature' | 'other';
@@ -398,7 +398,7 @@ export class FeedbackPage implements OnInit, OnDestroy {
         const [snapshot, support] = await this.zone.runOutsideAngular(() => Promise.all([
           Promise.race([
             Promise.resolve().then(() => this.diagnostics.collect()),
-            new Promise<null>(resolve => { timer = setTimeout(() => resolve(null), INITIAL_PREVIEW_BUDGET_MS); }),
+            new Promise<null>(resolve => { timer = setTimeout(() => resolve(null), SNAPSHOT_BUDGET_MS); }),
           ]).finally(() => clearTimeout(timer)),
           readFeedbackSupport(mode),
         ]));

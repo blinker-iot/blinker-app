@@ -944,6 +944,30 @@ describe('FeedbackPage', () => {
     page.onFormChange();expect(localStorage.getItem('blinker_feedback_draft')).not.toContain('MUST_NOT_PREVIEW');
   });
 
+  it('keeps the first Android snapshot while awaiting one delayed screen capability response', async () => {
+    fixture.destroy();
+    localStorage.clear();
+    vi.useFakeTimers();
+    const platform = vi.spyOn(Capacitor, 'getPlatform').mockReturnValue('android');
+    try {
+      const request = vi.fn(() => new Promise(resolve => setTimeout(() =>
+        resolve(Response.json({ status: 200, data: { screen: true } })), 900)));
+      vi.stubGlobal('fetch', request);
+      vi.stubGlobal('screen', { width: 360, height: 760 });
+      fixture = TestBed.createComponent(FeedbackPage);
+      page = fixture.componentInstance;
+      fixture.detectChanges();
+      await vi.advanceTimersByTimeAsync(500);
+      expect(page.diagnosticsLoading).toBe(true);
+      expect(page.diagnosticsSnapshot).toBeNull();
+      await vi.advanceTimersByTimeAsync(400);
+      expect(page.diagnosticsSnapshot?.viewport.screen).toMatchObject({ width: 360, height: 760 });
+      expect(page.diagnosticsLoading).toBe(false);
+      expect(request).toHaveBeenCalledTimes(1);
+      expect(feedbackService.newFeedback).not.toHaveBeenCalled();
+    } finally { platform.mockRestore(); vi.useRealTimers(); }
+  });
+
   it.each(['supported', 'timeout', 'opt out'])('checks the cold gateway once within the first preview budget: %s', async outcome => {
     fixture.destroy();
     localStorage.clear();

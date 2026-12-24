@@ -13,21 +13,25 @@ export interface DisplayReading { screen: FeedbackScreen; include: boolean; limi
 interface GatewaySupport { screen: 'supported' | ScreenLimitation; aiGeneration: boolean }
 type ReadingMode = 'initial' | 'manual';
 
-// The capability GET (including its body) and the snapshot run in parallel.
-// Use the existing first-preview budget for both, not the shorter native bridge timeout.
-export const INITIAL_PREVIEW_BUDGET_MS = 500;
+// Bound the local snapshot independently of the optional capability GET.
+export const SNAPSHOT_BUDGET_MS = 500;
+const STANDARD_LOOKUP_MS = 500;
+const EXTENDED_LOOKUP_MS = 2000;
 
 // Only the feedback page makes this anonymous check. A legacy server rejects
 // any extra fields. Resolve the format before preview and never retry a POST.
 async function gatewaySupport(mode: ReadingMode): Promise<GatewaySupport> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
+    // Android's first request can be delayed by WebView navigation. Give just
+    // that check the manual refresh deadline, without issuing a second request.
+    const extended = mode === 'manual' || Capacitor.getPlatform() === 'android';
     const controller = new AbortController();
     const deadline = new Promise<GatewaySupport>(resolve => {
       timer = setTimeout(() => {
         resolve({ screen: 'timeout', aiGeneration: false });
         controller.abort();
-      }, mode === 'manual' ? 2000 : INITIAL_PREVIEW_BUDGET_MS);
+      }, extended ? EXTENDED_LOOKUP_MS : STANDARD_LOOKUP_MS);
     });
     return await Promise.race([fetchSupport(controller.signal), deadline]);
   } catch { return { screen: 'unavailable', aiGeneration: false }; }

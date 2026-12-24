@@ -4,9 +4,10 @@ import {
   MAX_BYTES, validateFeedbackDiagnosticSnapshot, renderFeedbackDiagnosticSnapshot, parseFeedbackDiagnosticText,
 } from './feedback-diagnostics-contract.js';
 
+const platform = vi.hoisted(() => vi.fn());
 const getSize = vi.hoisted(() => vi.fn());
 vi.mock('@capacitor/core', () => ({
-  Capacitor: { getPlatform: () => 'android', isPluginAvailable: () => true },
+  Capacitor: { getPlatform: platform, isPluginAvailable: () => true },
   registerPlugin: () => ({ getSize }),
 }));
 
@@ -28,6 +29,7 @@ const supported = { status: 200, data: { screen: true } };
 beforeEach(() => {
   vi.stubGlobal('screen', { width: 320, height: 704 });
   vi.stubGlobal('fetch', request.mockReset().mockResolvedValue(Response.json(supported)));
+  platform.mockReset().mockReturnValue('android');
   getSize.mockReset().mockResolvedValue({ pixelWidth: 1080, pixelHeight: 2376, serial: 'do-not-send' });
 });
 afterEach(() => { vi.useRealTimers(); vi.unstubAllGlobals(); });
@@ -125,7 +127,7 @@ describe('independent AI and display support in feedback', () => {
     request.mockResolvedValue({ status: 200, headers: new Headers({ 'content-type': 'application/json' }),
       json: () => new Promise(() => {}) });
     const reading = readFeedbackSupport(mode);
-    await vi.advanceTimersByTimeAsync(mode === 'initial' ? 500 : 2000);
+    await vi.advanceTimersByTimeAsync(2000);
     expect(await reading).toMatchObject({ aiGeneration: false, display: { include: false, limitation: 'timeout' } });
     expect(request).toHaveBeenCalledTimes(1);
     expect(request.mock.calls[0][1].signal.aborted).toBe(true);
@@ -199,7 +201,20 @@ describe('optional screen metrics in the private feedback preview', () => {
     expect(request).toHaveBeenCalledTimes(3);
   });
 
-  it('lets an explicit refresh use one slower capability response without delaying the first preview', async () => {
+  it('allows a cold Android lookup beyond the local deadline without probing twice', async () => {
+    vi.useFakeTimers();
+    request.mockImplementation(() => new Promise(resolve => setTimeout(() => resolve(Response.json(supported)), 900)));
+    const first = readFeedbackDisplay();
+    await vi.advanceTimersByTimeAsync(500);
+    expect(request.mock.calls[0][1].signal.aborted).toBe(false);
+    await vi.advanceTimersByTimeAsync(400);
+    expect(await first).toMatchObject({ include: true, screen: { pixelHeight: 2376 } });
+    expect(request).toHaveBeenCalledTimes(1);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it.each(['ios', 'web'])('preserves the short initial lookup on %s and allows a manual refresh', async name => {
+    platform.mockReturnValue(name);
     vi.useFakeTimers();
     request.mockImplementation(() => new Promise(resolve => setTimeout(() => resolve(Response.json(supported)), 900)));
     const first = readFeedbackDisplay();
@@ -211,7 +226,8 @@ describe('optional screen metrics in the private feedback preview', () => {
     expect(request).toHaveBeenCalledTimes(2);
     expect(result?.include).toBe(true);
     expect(result?.limitation).toBeUndefined();
-    expect(previewWithDisplay(base, result).viewport.screen?.pixelHeight).toBe(2376);
+    expect(previewWithDisplay(base, result).viewport.screen?.width).toBe(320);
+    expect(getSize).not.toHaveBeenCalled();
     expect(vi.getTimerCount()).toBe(0);
   });
 
@@ -231,7 +247,7 @@ describe('optional screen metrics in the private feedback preview', () => {
     request.mockReturnValue(new Promise(() => {}));
     getSize.mockReturnValue(new Promise(() => {}));
     const read = readFeedbackDisplay();
-    await vi.advanceTimersByTimeAsync(500);
+    await vi.advanceTimersByTimeAsync(2000);
     expect(await read).toMatchObject({ include: false, screen: { pixelWidth: null, pixelHeight: null } });
     expect(request.mock.calls[0][1].signal.aborted).toBe(true);
   });
