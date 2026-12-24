@@ -387,10 +387,13 @@ export class LegacyImportService {
     }
   }
 
-  linkedLayout(logicalDeviceId: string) {
+  linkedLayout(logicalDeviceId: string, onOpening?: (summary: LegacyImportRecord) => void) {
     return defer(() => {
+      const epoch = this.data.sessionEpoch, cache = this.cacheKey;
       let previous: LegacySource | undefined;
       return this.linkedTo(logicalDeviceId).pipe(switchMap(record => {
+        if (!this.data.auth?.accessToken || this.data.sessionEpoch !== epoch || this.cacheKey !== cache) return of(undefined);
+        const opening = !previous;
         const replaced = previous && record && !sameSource(previous, record);
         previous = record;
         if (!record?.snapshot.layout || record.snapshot.layout.format === 'none') return of(record);
@@ -403,7 +406,17 @@ export class LegacyImportService {
           map(row => row.logicalDeviceId === logicalDeviceId ? row : undefined),
           catchError(() => of(this.loadedEpoch === this.data.sessionEpoch ? record : undefined)),
         );
-        return replaced || record.snapshot.disabled ? detail.pipe(startWith(record)) : detail;
+        if (replaced || record.snapshot.disabled) return detail.pipe(startWith(record));
+        // Home has usually finished listing devices by the time a card is
+        // opened. Paint only its sanitized, disabled projection while the
+        // authenticated detail is in flight. A later directory refresh must
+        // not replace an already live board (or its editor) with a preview.
+        if (opening) {
+          const preview = this.cachedLayout(record);
+          if (preview?.logicalDeviceId === logicalDeviceId) return detail.pipe(startWith(preview));
+          onOpening?.(record);
+        }
+        return detail;
       }));
     });
   }

@@ -14,7 +14,7 @@ import { originalIcons } from './original-editor-icons';
 import { originalStyles } from './original-editor-styles';
 import { hasNumericInput, originalRange, originalRangeSettings } from './original-range';
 import { OriginalTileComponent } from './original-tile';
-import { defaultColor, readingScale, rgb, textSize, widgetValue } from './original-widget-values';
+import { defaultColor, readingScale, rgb, textSize, displayWidgetValue as widgetValue } from './original-widget-values';
 
 @Component({
   selector: 'app-original-widget-editor',

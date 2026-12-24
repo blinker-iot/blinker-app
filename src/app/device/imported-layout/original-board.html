@@ -3,12 +3,13 @@
   @for (item of cells; track item.grid) {
     @let w = item.widget;
     @let target = field(w);
-    <gridster-item [item]="drawing[$index]" [attr.data-key]="w.key"
+    @let busy = !editing && !!target && pending.has(w.key);
+    <gridster-item [attr.aria-busy]="busy ? 'true' : null" [item]="drawing[$index]" [attr.data-key]="w.key"
       [class.spacer]="(!editing || !showKeys) && isSpacer(w)"
       [class.translucent]="w.bg === 1" [class.transparent]="background(w) === 2" [class.round]="w.bg === 3">
-      <app-original-tile [chartLookup]="chartLookup" [chartEditing]="editing" [widget]="w" [endpoint]="target" [value]="target?.readable ? target?.value : undefined"
-        [interactive]="!editing && !!enabled && enabled(w, target)" [controlScope]="controlScope"
-        (tileCommand)="!editing && enabled && enabled(w, target) && command.emit({item, value: $event})" />
+      <app-original-tile [class.awaiting]="busy" [chartLookup]="chartLookup" [chartEditing]="editing" [widget]="w" [endpoint]="target" [value]="w.type === 'deb' ? monitor : target?.readable ? target?.value : undefined"
+        [interactive]="!busy && !editing && !!enabled && enabled(w, target)" [controlScope]="controlScope"
+        (tileCommand)="!busy && !editing && enabled && enabled(w, target) && command.emit({item, value: $event})" />
       @if (editing) {
         <button type="button" class="original-handle" [attr.aria-label]="'编辑 ' + (w['t0'] || w.key || w.type)"
           (pointerdown)="beginHandle(item, $event)" (pointermove)="moveHandle($event)"
@@ -16,8 +17,9 @@
           (click)="clickHandle(item, $event)">
           @if (showKeys && w.key) { <span class="key">{{ w.key }}</span> }
         </button>
-      } @else if (pending.has(w.key) && target) {
-        <span class="pending">发送中</span>
+      } @else if (busy) {
+        <span role="status" class="pending" [class.lens]="w.type === 'btn' && (+(w.lstyle ?? 0) === 1 || +(w.lstyle ?? 0) === 3)"
+          [attr.aria-label]="(w['t0'] || w.key) + '，等待设备确认'"></span>
       }
     </gridster-item>
   }

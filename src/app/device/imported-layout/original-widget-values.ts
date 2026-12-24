@@ -3,6 +3,19 @@ import type { OriginalWidget } from './imported-document';
 
 // Read old exports in place. A blank override, false or zero is an edit,
 // never a request to resurrect a value under the original name.
+export function displayWidgetValue(w: OriginalWidget, key: string): unknown {
+  const value = w?.[key];
+  // Both old button factories stored a text-widget placeholder. It wasn't
+  // an on-caption. Normalize only the view (including the editor), never
+  // rewrite imported documents or remove the second line of a text widget.
+  if (w?.type === 'btn' && key === 't1') {
+    const onLabel = value ?? w['tex1'];
+    return typeof onLabel === 'string' && /^[\s\u200b]*文本[\s\u200b]*[2２][\s\u200b]*$/.test(onLabel)
+      ? '' : onLabel;
+  }
+  return widgetValue(w, key);
+}
+
 export function widgetValue(w: OriginalWidget, key: string): unknown {
   const value = w?.[key];
   if (value != null || !w || w.type === 'cha') return value;

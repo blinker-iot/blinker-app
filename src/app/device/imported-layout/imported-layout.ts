@@ -651,7 +651,8 @@ export class ImportedLayoutComponent implements OnChanges, OnDestroy {
     if (reserved[type] && this.cells.some(c => c.widget.type === type)) {
       this.status = '画布上已有该组件，轻点它即可编辑。'; return;
     }
-    const form = { ...defaults, ...(type === 'tex' ? { t0: '文本1', t1: '文本2', size: 14, ico: 'fal fa-font' } : {}),
+    const form = { ...defaults, ...(type === 'btn' ? { t1: '' } : {}),
+      ...(type === 'tex' ? { t0: '文本1', t1: '文本2', size: 14, ico: 'fal fa-font' } : {}),
       bg: 0, cols, rows, lstyle: 0, x: 0, y: 0, key: reserved[type] ?? type + '-' + id };
     const slot = this.emptySlot(form);
     if (slot) {

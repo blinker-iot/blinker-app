@@ -190,6 +190,7 @@ export class DeviceV2Page implements OnInit, OnChanges, OnDestroy {
   }
 
   beginPanelEdit(): boolean {
+    if (this.openingOriginal) return false;
     if (this.showOriginal) {
       // The first-device wizard can switch themes and request edit in the
       // same turn. Materialize the conditional child before using ViewChild.
@@ -249,6 +250,14 @@ export class DeviceV2Page implements OnInit, OnChanges, OnDestroy {
 
   legacyRecord?: LegacyImportRecord;
   private linkedSession?: number;
+  private openingLayout?: { title: string; modern: boolean };
+  get openingOriginal(): string | undefined {
+    if (!this.openingLayout || this.openingLayout.modern) return undefined;
+    if (this.host.authenticated && this.host.sessionVersion === this.linkedSession
+      && !this.device.config.isShared && !this.device.config.isPreview && !this.device.config.disabled
+      && !this.customMode && !this.snapshot.accessInvalidated && !this.editingOriginal) return this.openingLayout.title;
+    return undefined;
+  }
   private savedCanvas?: LegacyImportRecord;
   hasOriginal = false;
   creatingOriginal = false;
@@ -256,7 +265,7 @@ export class DeviceV2Page implements OnInit, OnChanges, OnDestroy {
   editingOriginal = false;
   private nativeOriginal?: NativeOriginalContext;
   private get nativeOriginalAllowed(): boolean {
-    return !this.legacyRecord && !!this.logicalDeviceId && this.host.authenticated && !this.customMode
+    return !this.legacyRecord && !this.openingLayout && !!this.logicalDeviceId && this.host.authenticated && !this.customMode
       && !this.device.config.isShared && !this.device.config.isPreview && !this.device.config.disabled
       && !this.snapshot.accessInvalidated && this.canEdit && this.device.config.canEditConsole !== false;
   }
@@ -1003,6 +1012,7 @@ export class DeviceV2Page implements OnInit, OnChanges, OnDestroy {
     this.cloudAccountReady = undefined;
 
     this.originalRead = undefined;
+    this.openingLayout = undefined;
     this.legacyRecord = undefined;
     this.savedCanvas = undefined;
     this.linkedSession = undefined;
@@ -1014,7 +1024,17 @@ export class DeviceV2Page implements OnInit, OnChanges, OnDestroy {
     if (this.host.authenticated && !this.device.config.isShared && this.legacyImports) {
       const session = this.host.sessionVersion;
       this.linkedSession = session;
-      this.deviceSubscriptions.add(this.legacyImports.linkedLayout(nextId).subscribe(record => {
+      this.deviceSubscriptions.add(this.legacyImports.linkedLayout(nextId, summary => {
+        // The directory can supply a title but never an editable board.
+        if (session !== this.host.sessionVersion) return;
+        this.openingLayout = { title: summary.snapshot.displayName || this.device.config.customName || '旧设备',
+          modern: this.legacyThemes?.read(summary) === 'modern' };
+        this.requestRender();
+      }).subscribe(record => {
+        if (this.openingLayout) {
+          this.openingLayout = undefined;
+          this.requestRender();
+        }
         const next = session === this.host.sessionVersion ? record : undefined;
         // Unrelated directory refreshes must not retire an in-progress native edit.
         if (!next && !this.legacyRecord) return;

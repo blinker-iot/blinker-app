@@ -51,4 +51,18 @@ gridster-item {
   text-overflow: ellipsis;
 }
 .round .key { width: 100%; text-align: center; }
-.pending { position: absolute; right: 3px; bottom: 2px; font-size: 11px; color: #666; background: white; }
+.pending:not(.lens) {
+  position: absolute;
+  top: 5px;
+  right: 5px;
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  border: 2px solid rgba(82, 124, 160, .25);
+  border-top-color: #2879bc;
+  background: rgba(255, 255, 255, .65);
+  pointer-events: none;
+  animation: pending-orbit .8s linear infinite;
+  @media (prefers-reduced-motion: reduce) { animation: none; }
+}
+@keyframes pending-orbit { to { transform: rotate(1turn); } }

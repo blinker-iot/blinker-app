@@ -169,6 +169,12 @@ describe('imported original Blinker tiles', () => {
     expect(face.getAttribute('aria-label')).toBe('点我开关灯');
     expect(caption()).toBe('点我开关灯');
     expect(t.widget['t1']).toBe('文本2');
+    for (const source of [{ t1: ' 文本2 ' }, { t1: '文本 ２' }, { t1: undefined, tex1: '文本2' }, { t1: '' }]) {
+      t.set('widget', { ...t.widget, ...source });
+      expect(caption()).toBe('点我开关灯');
+    }
+    t.set('widget', { ...t.widget, t1: undefined, tex1: '通电' });
+    expect(caption()).toBe('通电');
     t.set('widget', { ...t.widget, t1: '文本2号灯已开启' });
     expect(caption()).toBe('文本2号灯已开启');
     t.set('value', false);

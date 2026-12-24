@@ -41,6 +41,24 @@ ion-content {
   &::before { display: none; }
 }
 ion-back-button[originalBack] { display: block; --color: var(--legacy-header); }
+.original-opening {
+  --legacy-header: #555;
+  max-width: 760px;
+  margin: 0 auto;
+  color: var(--legacy-header);
+  text-align: center;
+  header {
+    display: grid;
+    grid-template-columns: 48px minmax(0, 1fr) 48px;
+    align-items: center;
+    height: 42px;
+    padding-top: var(--ion-safe-area-top, env(safe-area-inset-top, 0px));
+    box-sizing: content-box;
+  }
+  strong { font-size: 15px; font-weight: 500; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+  [role="status"] { padding: 48px 16px; font-size: 14px; }
+  ion-spinner { display: block; margin: 0 auto 12px; --color: currentColor; }
+}
 .original-state {
   font-size: 10px;
   line-height: 12px;

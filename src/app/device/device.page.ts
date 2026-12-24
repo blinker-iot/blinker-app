@@ -63,6 +63,7 @@ interface LoadedDeviceComponent {
   readonly panelEditReady?: boolean;
   readonly legacyRecord?: unknown;
   readonly showOriginal?: boolean;
+  readonly openingOriginal?: string;
   readonly originalThemeAvailable?: boolean;
   readonly originalThemeSelected?: boolean;
   readonly editingOriginal?: boolean;
@@ -300,7 +301,8 @@ export class DevicePage implements OnInit, OnDestroy {
 
   get panelEditing(): boolean { return !!this.editablePanel?.panelEditSession; }
   get originalDeviceHeader(): boolean {
-    return this.usesV2DevicePage && !this.panelEditing && !!this.editablePanel?.showOriginal;
+    return this.usesV2DevicePage && !this.panelEditing
+      && !!(this.editablePanel?.showOriginal || this.editablePanel?.openingOriginal);
   }
   get panelEditor(): PanelEditorPage | undefined { return this.editablePanel?.panelEditor; }
 

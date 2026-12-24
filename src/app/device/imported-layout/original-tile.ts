@@ -11,7 +11,7 @@ import { originalSkin, type OriginalWidget } from './imported-document';
 import type { DeviceUiEndpoint } from '../../core/device-v2/device-ui.port';
 import { acceptsOriginalCommand } from './original-binding';
 import { adjacentValue, originalRange } from './original-range';
-import { defaultColor, numeric, rgb, seriesColors, textSize, widgetValue } from './original-widget-values';
+import { defaultColor, numeric, rgb, seriesColors, textSize, displayWidgetValue as widgetValue } from './original-widget-values';
 
 const SPECIAL = new Map([
   ['map', ['地图', 'fal fa-map']], ['vid', ['视频', 'fal fa-video']],
@@ -182,7 +182,9 @@ export class OriginalTileComponent implements DoCheck {
     this.showTextIcon = !!text(glyph);
     this.textColor = rgb(widgetValue(w, 'clr'));
     this.captionColor = this.type === 'tex' ? captionInk(this.textColor) : undefined;
-    this.monitor = this.type === 'deb' ? reading(this.value ?? w['val'] ?? w['value']) : '';
+    this.monitor = this.type === 'deb'
+      ? typeof this.value === 'string' ? this.value.slice(0, 4096) : reading(this.value ?? w['val'] ?? w['value'])
+      : '';
     this.series = this.type === 'cha' ? chartSeries(w) : [];
     const mask = text(this.value ?? w?.['val']);
     this.tabs = this.type === 'tab' ? [0, 1, 2, 3, 4].flatMap(i => {
@@ -198,7 +200,7 @@ export class OriginalTileComponent implements DoCheck {
     if (this.type === 'tim' && typeof state === 'string' && /^[01]{3}$/.test(state)) this.on = state !== '000';
     // Both button factories seed t1 with a placeholder. Layouter2 kept
     // showing t0 when switched on. Only a custom on-label should replace it.
-    if (this.type === 'btn' && this.toggle && this.on && w['t1'] !== '文本2') {
+    if (this.type === 'btn' && this.toggle && this.on) {
       this.label = this.subtitle || this.label;
     }
     const numericControl = this.type === 'ran' || this.numericInput;

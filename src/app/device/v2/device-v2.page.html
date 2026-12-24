@@ -1,4 +1,4 @@
-@if (!embedded && !showOriginal) {
+@if (!embedded && !showOriginal && !openingOriginal) {
 <ion-header class="control-page-header">
   <ion-toolbar color="transparent">
     <ion-buttons slot="start">
@@ -23,12 +23,20 @@
 }
 
 <ion-content [fullscreen]="true" [scrollY]="!customPanel || !!panelEditSession">
-  <main class="v2-content" [class.content-under-header]="!showOriginal"
-    [class.original-content]="showOriginal" [class.custom-panel-view]="!!customPanel && !panelEditSession">
+  <main class="v2-content" [class.content-under-header]="!showOriginal && !openingOriginal"
+    [class.original-content]="showOriginal || !!openingOriginal" [class.custom-panel-view]="!!customPanel && !panelEditSession">
 
     @if (panelEditSession; as session) {
       <app-panel-editor [embeddedSession]="session" [liveSnapshot]="snapshot" [hostRevision]="panelRevision"
         [editingActive]="viewActive" (changed)="panelEditChanged.emit()" (saved)="acceptPanelEdit($event)" />
+    } @else if (openingOriginal; as title) {
+      <section class="original-opening" aria-busy="true">
+        <header>
+          <ion-back-button originalBack text="" defaultHref="/home/device" aria-label="返回" />
+          <strong>{{ title }}</strong>
+        </header>
+        <div role="status"><ion-spinner name="crescent" aria-hidden="true" />正在加载旧版界面…</div>
+      </section>
     } @else {
 
     <small class="client-timing" hidden data-client-timing-page="control" [attr.data-client-timings]="timingJson">{{ timingText }}</small>

@@ -307,6 +307,58 @@ describe('legacy source inventory', () => {
     }
   });
 
+  it('starts only the first linked read with a scoped display projection and never demotes a live editor on refresh', async () => {
+    const first = new Subject<unknown>(), refresh = new Subject<unknown>();
+    const { service, get } = harness(vi.fn().mockReturnValueOnce(of({ status: 200, data: full }))
+      .mockReturnValueOnce(page([summary])).mockReturnValueOnce(first)
+      .mockReturnValueOnce(page([summary])).mockReturnValueOnce(refresh));
+    await service.detail(source);
+    await service.load();
+    const update = vi.fn(), opening = vi.fn();
+    const sub = service.linkedLayout('device_a', opening).subscribe(update);
+    try {
+      expect(update).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+        previewOnly: true, logicalDeviceId: 'device_a', snapshot: expect.objectContaining({ disabled: true }),
+      }));
+      expect(JSON.stringify(update.mock.lastCall)).not.toMatch(/private-|sensitive|secret-value/);
+      expect(opening).not.toHaveBeenCalled();
+      first.next({ status: 200, data: full });
+      await vi.waitFor(() => expect(update).toHaveBeenLastCalledWith(full));
+      await service.load();
+      expect(update).toHaveBeenCalledTimes(2);
+      expect(update).toHaveBeenLastCalledWith(full);
+      expect(get).toHaveBeenCalledTimes(5);
+      refresh.next({ status: 200, data: full });
+      await vi.waitFor(() => expect(update).toHaveBeenCalledTimes(3));
+    } finally { sub.unsubscribe(); }
+  });
+
+  it('never borrows a display from another account, target or an ambiguous link on entry', async () => {
+    const seed = harness(vi.fn().mockReturnValue(of({ status: 200, data: full })));
+    await seed.service.detail(source);
+    const other = harness(vi.fn().mockReturnValueOnce(page([summary])).mockReturnValueOnce(new Subject()));
+    other.data.auth.uuid = 'other-owner';
+    await other.service.load();
+    const update = vi.fn(), opening = vi.fn();
+    const sub = other.service.linkedLayout('device_a', opening).subscribe(update);
+    expect(opening).toHaveBeenCalledExactlyOnceWith(summary);
+    expect(update).not.toHaveBeenCalled();
+    sub.unsubscribe();
+
+    const { service, get } = harness(vi.fn().mockReturnValueOnce(page([summary, { ...summary, sourceId: 'b'.repeat(24) }])));
+    await service.load();
+    const ambiguous = service.linkedLayout('device_a', opening).subscribe(update);
+    expect(update).toHaveBeenCalledExactlyOnceWith(undefined);
+    expect(get).toHaveBeenCalledOnce();
+    ambiguous.unsubscribe();
+    service.records.next([{ ...summary, logicalDeviceId: 'device_b' }]);
+    get.mockReturnValueOnce(new Subject());
+    const reassigned = service.linkedLayout('device_b', opening).subscribe(update);
+    expect(update).toHaveBeenCalledOnce();
+    expect(opening.mock.lastCall?.[0].logicalDeviceId).toBe('device_b');
+    reassigned.unsubscribe();
+  });
+
   it('does not restart or grant an enrollment read over a concurrent list completion', async () => {
     const slow = new Subject<unknown>();
     const { service } = harness(vi.fn().mockReturnValueOnce(page([source])).mockReturnValueOnce(slow)
