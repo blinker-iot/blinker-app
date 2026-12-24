@@ -31,7 +31,7 @@ interface InventoryActivity extends SessionFence {
   pending?: () => boolean;
   appliedAt?: number;
   recovering?: boolean;
-  gap?: { source: 'regions' | 'received' | 'both'; retryable: boolean; cause: unknown };
+  gap?: { source: 'regions' | 'received' | 'both' | 'startup'; retryable: boolean; cause: unknown };
 }
 
 function transientReadError(error: unknown): boolean {
@@ -87,8 +87,11 @@ export class UserService {
 
   get inventoryGap() {
     const last = this.lastInventory;
-    return last?.gap && last.gap.cause === this.dataService.configLoadError.value &&
-      this.sessionMatches(last) && last.authority === API.BASE_URL ? last.gap : undefined;
+    if (!last?.gap || !this.sessionMatches(last) || last.authority !== API.BASE_URL) return;
+    const cause = last.gap.source === 'startup'
+      ? this.dataService.userLoadError.value ?? this.dataService.deviceLoadError.value
+      : this.dataService.configLoadError.value;
+    return last.gap.cause === cause ? last.gap : undefined;
   }
 
   // A fresh ownership snapshot must accompany any restored grants. Reuse the
@@ -97,7 +100,8 @@ export class UserService {
     const gap = this.inventoryGap;
     if (!gap?.retryable || gap.cause !== cause || this.lastInventory?.pending?.() ||
       !this.dataService.auth?.uuid || !this.dataService.auth.accessToken ||
-      this.dataService.deviceLoadError.value || this.dataService.userLoadError.value || !current()) return false;
+      !current()) return false;
+    if (gap.source !== 'startup' && (this.dataService.deviceLoadError.value || this.dataService.userLoadError.value)) return false;
     return this.loadInventory('interactive', current, true);
   }
 
@@ -165,6 +169,20 @@ export class UserService {
       return false;
     }
 
+    // A cold WebView can time out on the whole first batch. Offer one quiet
+    // retry only if every failure is transient. Never retry a partial grant,
+    // an authorization error or a response asking the client to wait.
+    if (mode === 'startup' && !current && !session.recovering &&
+        (userResult.status === 'rejected' || deviceResult.status === 'rejected') &&
+        (userResult.status === 'rejected' || userResult.value?.data?.id === this.dataService.auth?.uuid) &&
+        (regionResult.status === 'rejected' || isRegionSnapshot(regionResult.value?.data)) &&
+        [userResult, deviceResult, receivedResult, regionResult].every(
+          result => result.status === 'fulfilled' || transientReadError(result.reason))) {
+      const cause = userResult.status === 'rejected' ? userResult.reason
+        : deviceResult.status === 'rejected' ? deviceResult.reason : undefined;
+      if (cause) session.gap = { source: 'startup', cause, retryable: true };
+    }
+
     if (userResult.status === 'rejected' || !userResult.value?.data?.id) {
       this.dataService.userLoadError.next(
         userResult.status === 'rejected'
@@ -177,7 +195,7 @@ export class UserService {
 
     const configFailure = (source: 'regions' | 'received', cause: unknown) => {
       const prior = session.gap;
-      session.gap = {
+      if (prior?.source !== 'startup') session.gap = {
         source: prior ? 'both' : source, cause,
         retryable: !session.recovering && !this.dataService.deviceLoadError.value &&
           (!prior || prior.retryable) && transientReadError(cause),

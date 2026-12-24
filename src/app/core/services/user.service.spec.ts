@@ -93,6 +93,86 @@ describe('UserService API contracts', () => {
   });
 
 
+  async function failOwned(mode: 'startup' | 'interactive' = 'startup') {
+    const loading = service.getAllInfo(mode), requests = inventoryRequests();
+    respondToProfile(requests);
+    requests.owned.flush({}, { status: 503, statusText: 'Unavailable' });
+    requests.shared.flush({ status: 200, data: { devices: [] } });
+    await loading;
+    return dataService.deviceLoadError.value;
+  }
+
+  it('recovers a cold start once and quietly after all four inventory GETs time out', async () => {
+    vi.useFakeTimers();
+    const boot = service.getAllInfo('startup'), pending = inventoryRequests();
+    await vi.advanceTimersByTimeAsync(8_000);
+    await expect(boot).resolves.toBe(false);
+    expect(Object.values(pending).every(request => request.cancelled)).toBe(true);
+    expect(dataService.device.list).toEqual([]);
+    const cause = dataService.userLoadError.value;
+    expect(cause).toMatchObject({ name: 'TimeoutError' });
+    expect(service.inventoryGap).toMatchObject({ source: 'startup', retryable: true, cause });
+    const retry = service.recoverInventoryGap(cause, () => true);
+    const requests = inventoryRequests();
+    await expect(service.recoverInventoryGap(cause, () => true)).resolves.toBe(false);
+    flushInventory(requests, true);
+    await expect(retry).resolves.toBe(true);
+    expect(dataService.device.list).toEqual(['ble_one']);
+    expect(dataService.userLoadError.value).toBeNull();
+    expect(service.inventoryGap).toBeUndefined();
+    expect(TestBed.inject(NoticeService).hideLoading).toHaveBeenCalledOnce();
+  });
+
+  it('offers one startup recovery for an owned outage even if the retry also fails', async () => {
+    dataService.loadGatewayData({ id: 'legacy-uuid' } as any, [owner] as any, []);
+    const cause = await failOwned();
+    expect(dataService.device.list).toEqual(['owned']);
+    expect(service.inventoryGap).toMatchObject({ source: 'startup', retryable: true, cause });
+    const retry = service.recoverInventoryGap(cause, () => true);
+    const requests = inventoryRequests();
+    for (const request of Object.values(requests)) request.flush({}, { status: 503, statusText: 'Unavailable' });
+    await expect(retry).resolves.toBe(false);
+    expect(dataService.device.list).toEqual(['owned']);
+    expect(service.inventoryGap?.retryable).not.toBe(true);
+    await expect(service.recoverInventoryGap(dataService.userLoadError.value, () => true)).resolves.toBe(false);
+  });
+
+  it.each([401, 403, 404, 503])('blocks startup recovery when another GET returns %s or Retry-After', async status => {
+    const boot = service.getAllInfo('startup'), requests = inventoryRequests();
+    respondToProfile(requests);
+    requests.owned.flush({}, { status: 502, statusText: 'Bad Gateway' });
+    requests.shared.flush({}, { status, statusText: 'Rejected', headers: status === 503 ? { 'Retry-After': '90' } : {} });
+    await boot;
+    expect(service.inventoryGap?.retryable).not.toBe(true);
+    await expect(service.recoverInventoryGap(dataService.deviceLoadError.value, () => true)).resolves.toBe(false);
+  });
+
+  it('does not infer a startup outage from a manual failure or a verified empty directory', async () => {
+    const manual = await failOwned('interactive');
+    await expect(service.recoverInventoryGap(manual, () => true)).resolves.toBe(false);
+    const boot = service.getAllInfo('startup');
+    flushInventory(inventoryRequests(), false);
+    await expect(boot).resolves.toBe(true);
+    expect(service.inventoryGap).toBeUndefined();
+  });
+
+  it.each(['leave', 'logout', 'newer read'])('discards a delayed startup recovery after %s', async action => {
+    const cause = await failOwned();
+    let current = true;
+    const retry = service.recoverInventoryGap(cause, () => current), stale = inventoryRequests();
+    if (action === 'leave') current = false;
+    else if (action === 'logout') dataService.auth = null;
+    else {
+      const manual = service.getAllInfo();
+      flushInventory(inventoryRequests(), false);
+      await manual;
+    }
+    expect(stale.owned.request.context.get(INVENTORY_RECOVERY)?.beginRetry()).toBe(false);
+    flushInventory(stale, true);
+    await expect(retry).resolves.toBe(false);
+    expect(dataService.device.list).toEqual([]);
+  });
+
   async function failShares(status = 503) {
     const boot = service.getAllInfo('startup');
     const requests = inventoryRequests();

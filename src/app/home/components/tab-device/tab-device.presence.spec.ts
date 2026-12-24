@@ -11,6 +11,7 @@ describe('home BLE presence lifetime', () => {
   const harness = (alreadyInitialized = false) => {
     const data = { auth: { uuid: 'owner-a' } as { uuid: string } | null, sessionEpoch: 1,
       initCompleted: new BehaviorSubject(alreadyInitialized), configLoadError: new BehaviorSubject<unknown>(null),
+      userLoadError: new BehaviorSubject<unknown>(null), deviceLoadError: new BehaviorSubject<unknown>(null),
       device: { list: ['device-a'] }, deviceDataLoader: new BehaviorSubject(true),
       userDataLoader: new BehaviorSubject(true), authDataChanged: new Subject<void>() };
     const events = new Subject<unknown>(), active = new BehaviorSubject(true), adapter = new BehaviorSubject<boolean | null>(true);
@@ -47,7 +48,11 @@ describe('home BLE presence lifetime', () => {
       { markForCheck: vi.fn() } as any,
       { onDestroy: (cb: () => void) => { callbacks.add(cb); return () => callbacks.delete(cb); } } as any,
       { active } as any, editor as any, alerts as any, platform as any, undefined, { refreshInventoryOnReturn,
-        inventoryGap: { source: 'received', retryable: true }, recoverInventoryGap } as any);
+        get inventoryGap() {
+          const startup = data.userLoadError.value ?? data.deviceLoadError.value;
+          const cause = startup ?? data.configLoadError.value;
+          return cause ? { source: startup ? 'startup' : 'received', cause, retryable: true } : undefined;
+        }, recoverInventoryGap } as any);
     component.ngOnInit();
     return { data, events, active, navigateForward, adapter, refresh, watchAdapter, component, editor, alert, alerts, backSubscription,
       ui, refreshInventoryOnReturn, recoverInventoryGap,
@@ -69,6 +74,19 @@ describe('home BLE presence lifetime', () => {
     expect(current()).toBe(true);
     h.active.next(false);
     expect(current()).toBe(false);
+    h.destroy();
+  });
+
+  it.each(['userLoadError', 'deviceLoadError'] as const)('schedules only the startup gap for %s', async field => {
+    const h = harness();
+    const cause = new Error('startup timeout');
+    h.data[field].next(cause);
+    await vi.advanceTimersByTimeAsync(2000);
+    h.data.configLoadError.next(new Error('regions unavailable'));
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(h.recoverInventoryGap).toHaveBeenCalledWith(cause, expect.any(Function));
+    await vi.advanceTimersByTimeAsync(10000);
+    expect(h.recoverInventoryGap).toHaveBeenCalledOnce();
     h.destroy();
   });
 

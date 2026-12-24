@@ -245,9 +245,6 @@ export class TabDeviceComponent implements OnInit {
         this.retryFailed = false;
         this.cd.markForCheck();
       });
-    for (const source of [this.dataService.userLoadError, this.dataService.deviceLoadError, this.dataService.configLoadError]) {
-      source?.pipe(takeUntilDestroyed(this.destroyRef)).subscribe(() => this.cd.markForCheck());
-    }
     combineLatest([this.homeVisible, this.visibility.active])
       .pipe(map(([home, active]) => home && active), distinctUntilChanged(), takeUntilDestroyed(this.destroyRef))
       .subscribe(visible => {
@@ -263,15 +260,21 @@ export class TabDeviceComponent implements OnInit {
       });
     let recovery: ReturnType<typeof setTimeout> | undefined;
     this.destroyRef.onDestroy(() => clearTimeout(recovery));
-    this.dataService.configLoadError?.pipe(takeUntilDestroyed(this.destroyRef)).subscribe(cause => {
+    const scheduleRecovery = (cause: unknown) => {
+      this.cd.markForCheck();
+      const gap = this.users?.inventoryGap;
+      if (!gap?.retryable) { clearTimeout(recovery); return; }
+      if (!cause || gap.cause !== cause) return;
       clearTimeout(recovery);
-      if (!cause || !this.users?.inventoryGap?.retryable) return;
       const current = this.inventoryGuard(this.inventoryVisit);
       if (!current()) return;
       recovery = setTimeout(() => {
         if (current()) void this.users?.recoverInventoryGap(cause, current).catch(() => undefined);
       }, 3000);
-    });
+    };
+    for (const source of [this.dataService.userLoadError, this.dataService.deviceLoadError, this.dataService.configLoadError]) {
+      source?.pipe(takeUntilDestroyed(this.destroyRef)).subscribe(scheduleRecovery);
+    }
     combineLatest([this.homeVisible, this.visibility.active])
       .pipe(
         map(([home, active]) => home && active),
