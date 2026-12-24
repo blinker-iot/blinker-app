@@ -129,7 +129,7 @@
           @if (includeDiagnostics && !reviewing) { <button type="button" class="diagnostics-refresh" (click)="refreshDiagnostics('manual', diagnosticsSection)" [disabled]="isSubmitting || diagnosticsLoading"><i class="fa-light fa-arrows-rotate" aria-hidden="true"></i>{{ diagnosticsLoading ? '刷新中…' : '刷新' }}</button> }
         </div>
         @if (includeDiagnostics) {
-        @if (diagnosticsSnapshot?.viewport; as view) {
+        @let view = diagnosticsSnapshot?.viewport;
         @if (generationPreview; as generation) {
         <section class="screen-summary generation-summary" aria-label="最近一次 AI 生成">
           <div class="screen-heading">
@@ -140,6 +140,7 @@
           <p>{{ generationLocalOnly ? '仅在本机显示，本次日志不会附带生成结果分类。' : '日志仅记录生成类型、时间和结果分类，不含输入或生成内容。' }}</p>
         </section>
         }
+        @if (view || screenPreview) {
         <section class="screen-summary" aria-label="屏幕参数">
           <div class="screen-heading">
             <strong>屏幕参数</strong>
@@ -154,14 +155,18 @@
               }
               <div><dt>逻辑屏幕</dt><dd>{{ screen.width }} × {{ screen.height }} CSS px</dd></div>
             }
-            <div><dt>应用窗口</dt><dd>{{ view.width }} × {{ view.height }} CSS px</dd></div>
-            <div><dt>像素比</dt><dd>{{ view.pixelRatio }}×</dd></div>
+            @if (view) {
+              <div><dt>应用窗口</dt><dd>{{ view.width }} × {{ view.height }} CSS px</dd></div>
+              <div><dt>像素比</dt><dd>{{ view.pixelRatio }}×</dd></div>
+            }
             @if (screenPreview; as screen) {
               <div><dt>安全区边距</dt><dd>上 {{ screen.insetTop }}　右 {{ screen.insetRight }}　下 {{ screen.insetBottom }}　左 {{ screen.insetLeft }} </dd></div>
             }
           </dl>
           <p class="screen-coverage">
-            @if (view.screen) {
+            @if (!view) {
+              {{ diagnosticsLoading ? '仅在本机显示，正在确认能否附带屏幕参数。' : '仅在本机显示，本次反馈不附带屏幕参数。' }}
+            } @else if (view.screen) {
               日志包含上方屏幕参数。
             } @else {
               仅包含窗口尺寸和像素比。@if (screenPreview) { 其他参数仅在本机显示。 }

@@ -960,12 +960,85 @@ describe('FeedbackPage', () => {
       await vi.advanceTimersByTimeAsync(500);
       expect(page.diagnosticsLoading).toBe(true);
       expect(page.diagnosticsSnapshot).toBeNull();
+      fixture.detectChanges();
+      expect(fixture.nativeElement.querySelector('.screen-coverage')?.textContent).toContain('仅在本机显示');
+      expect(page.screenPreview).toMatchObject({ width: 360, height: 760 });
+      expect(page.diagnosticsPreview).toBe('');
       await vi.advanceTimersByTimeAsync(400);
       expect(page.diagnosticsSnapshot?.viewport.screen).toMatchObject({ width: 360, height: 760 });
       expect(page.diagnosticsLoading).toBe(false);
       expect(request).toHaveBeenCalledTimes(1);
       expect(feedbackService.newFeedback).not.toHaveBeenCalled();
     } finally { platform.mockRestore(); vi.useRealTimers(); }
+  });
+
+  it.each(['headers', 'body'])('keeps local metrics while Android waits for %s and ignores a late capability', async stage => {
+    vi.useFakeTimers();
+    const platform = vi.spyOn(Capacitor, 'getPlatform').mockReturnValue('android');
+    try {
+      const ready = deferred<void>();
+      const response = Response.json({ status: 200, data: { screen: true } });
+      const decode = response.json.bind(response);
+      if (stage === 'body') vi.spyOn(response, 'json').mockImplementation(() => ready.promise.then(decode));
+      const request = vi.fn().mockReturnValue(stage === 'headers' ? ready.promise.then(() => response) : Promise.resolve(response));
+      vi.stubGlobal('fetch', request);
+      vi.stubGlobal('screen', { width: 360, height: 760 });
+      page.includeDiagnostics = true;
+      const pending = page.refreshDiagnostics();
+      await vi.advanceTimersByTimeAsync(400);
+      expect(page.screenPreview?.width).toBe(360);
+      expect(page.diagnosticsPreview).toBe('');
+      await vi.advanceTimersByTimeAsync(1600);
+      await pending;
+      expect(page.screenLimitation).toBe('timeout');
+      expect(page.diagnosticsSnapshot?.viewport).toBeDefined();
+      expect(page.diagnosticsSnapshot?.viewport.screen).toBeUndefined();
+      expect(request.mock.calls[0][1].signal.aborted).toBe(true);
+      const preview = page.diagnosticsPreview;
+      ready.resolve();
+      await vi.advanceTimersByTimeAsync(50);
+      expect(page.diagnosticsPreview).toBe(preview);
+      expect(page.diagnosticsSnapshot?.viewport.screen).toBeUndefined();
+      expect(request).toHaveBeenCalledOnce();
+      expect(feedbackService.newFeedback).not.toHaveBeenCalled();
+    } finally { platform.mockRestore(); vi.useRealTimers(); }
+  });
+
+  it('shows local screen measurements without attaching anything after metadata collection fails', async () => {
+    diagnosticsMock.collect.mockRejectedValueOnce(Error('unavailable'));
+    vi.stubGlobal('screen', { width: 360, height: 760 });
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(Response.json({ status: 200, data: { screen: true } })));
+    page.includeDiagnostics = true;
+    await page.refreshDiagnostics();
+    fixture.detectChanges();
+    expect(fixture.nativeElement.querySelector('.screen-coverage')?.textContent).toContain('本次反馈不附带屏幕参数');
+    expect(page.screenPreview?.width).toBe(360);
+    expect(page.diagnosticsPreview).toBe('');
+    expect(page.diagnosticsSnapshot).toBeNull();
+    feedbackService.newFeedback.mockResolvedValue({status:'complete',feedbackId:3,diagnosticsStatus:'NOT_INCLUDED'});
+    await page.submit();
+    expect(feedbackService.newFeedback.mock.calls[0][1]).toEqual({diagnosticsSnapshot:null});
+  });
+
+  it('clears tentative readings after a rotation and leaves the manual refresh blank until settled', async () => {
+    const reply = deferred<Response>();
+    vi.stubGlobal('screen', { width: 360, height: 760 });
+    vi.stubGlobal('fetch', vi.fn().mockReturnValue(reply.promise));
+    page.includeDiagnostics = true;
+    const pending = page.refreshDiagnostics();
+    await vi.waitFor(() => expect(page.screenPreview?.width).toBe(360));
+    vi.stubGlobal('screen', { width: 760, height: 360 });
+    reply.resolve(Response.json({ status: 200, data: { screen: true } }));
+    await pending;
+    expect(page.screenPreview).toBeUndefined();
+    const fresh = deferred<Response>();
+    vi.stubGlobal('fetch', vi.fn().mockReturnValue(fresh.promise));
+    const manual = page.refreshDiagnostics('manual');
+    await new Promise(resolve => setTimeout(resolve, 20));
+    expect(page.screenPreview).toBeUndefined();
+    fresh.resolve(Response.json({ status: 200, data: { screen: true } }));
+    await manual;
+    expect(page.screenPreview?.width).toBe(760);
   });
 
   it.each(['supported', 'timeout', 'opt out'])('checks the cold gateway once within the first preview budget: %s', async outcome => {

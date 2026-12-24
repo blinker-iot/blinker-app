@@ -391,32 +391,41 @@ export class FeedbackPage implements OnInit, OnDestroy {
       this.saveDraft();
     }
     let timer: ReturnType<typeof setTimeout> | undefined;
+    const current = () => generation === this.captureGeneration && !this.destroyed &&
+      this.isCurrentSession() && this.includeDiagnostics;
     const operation = (async () => {
       try {
         // The native metadata timer is independent of UI stability. Retire it in
         // the same outer zone, then publish the preview on the Angular side.
         const [snapshot, support] = await this.zone.runOutsideAngular(() => Promise.all([
           Promise.race([
-            Promise.resolve().then(() => this.diagnostics.collect()),
+            Promise.resolve().then(() => this.diagnostics.collect()).catch(() => null),
             new Promise<null>(resolve => { timer = setTimeout(() => resolve(null), SNAPSHOT_BUDGET_MS); }),
           ]).finally(() => clearTimeout(timer)),
-          readFeedbackSupport(mode),
+          readFeedbackSupport(mode, screen => {
+            if (!current()) return;
+            this.zone.run(() => {
+              this.localScreen = { screen, include: false };
+              this.changes.markForCheck();
+            });
+          }),
         ]));
-        if (generation !== this.captureGeneration || this.destroyed || !this.isCurrentSession() || !this.includeDiagnostics) return;
+        if (!current()) return;
+        this.localScreen = support.display && { ...support.display, include: false };
         if (!snapshot) { this.diagnosticsNotice = '日志暂不可用，仍可提交文字反馈。'; return; }
         const validated = validateFeedbackDiagnosticSnapshot(snapshot);
         const owned = previewWithDisplay(validated, support.display, support.aiGeneration);
-        this.localScreen = support.display?.include ? undefined : support.display;
         const freeze = (value: unknown): void => { if (value && typeof value === 'object') { Object.values(value).forEach(freeze); Object.freeze(value); } };
         const preview = this.diagnostics.render(owned);
         freeze(owned);
         if (!latestGeneration(owned)) this.localGeneration = latestGeneration(validated);
         this.diagnosticsSnapshot = owned;
+        if (owned.viewport.screen) this.localScreen = undefined;
         this.diagnosticsPreview = preview;
         this.diagnosticsNotice = '本次反馈将附带下方的脱敏日志。新错误不会自动加入。';
         this.saveDraft();
       } catch {
-        if (generation === this.captureGeneration && !this.destroyed && this.isCurrentSession() && this.includeDiagnostics) {
+        if (current()) {
           this.diagnosticsNotice = '日志暂不可用，仍可提交文字反馈。';
         }
       } finally {

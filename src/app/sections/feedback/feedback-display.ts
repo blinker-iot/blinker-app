@@ -95,18 +95,24 @@ async function localScreen(): Promise<FeedbackScreen | undefined> {
   finally { clearTimeout(nativeTimer); }
 }
 
-export async function readFeedbackSupport(mode: ReadingMode = 'initial'): Promise<{ display?: DisplayReading; aiGeneration: boolean }> {
-  // Dispatch before the synchronous safe-area layout read and native bridge call.
-  const [support, screen] = await Promise.all([gatewaySupport(mode), localScreen()]);
+function stillCurrent(screen: FeedbackScreen | undefined): screen is FeedbackScreen {
+  try {
+    return !!screen && screen.width === window.screen.width && screen.height === window.screen.height;
+  } catch { return false; }
+}
+
+export async function readFeedbackSupport(mode: ReadingMode = 'initial',
+  onLocal?: (screen: FeedbackScreen) => void): Promise<{ display?: DisplayReading; aiGeneration: boolean }> {
+  // Start both reads once. Showing local metrics never grants permission to attach them.
+  const pending = gatewaySupport(mode);
+  const screen = await localScreen();
+  if (mode === 'initial' && onLocal && stillCurrent(screen)) onLocal({ ...screen });
+  const support = await pending;
   const { aiGeneration } = support;
   // A slow gateway can outlast a rotation even if the native call already finished.
-  try {
-    if (screen && screen.width === window.screen.width && screen.height === window.screen.height) {
-      return { aiGeneration, display: { screen, include: support.screen === 'supported',
-        limitation: support.screen === 'supported' ? undefined : support.screen } };
-    }
-  } catch { /* The platform stopped exposing screen metrics during the check. */ }
-  return { aiGeneration };
+  if (!stillCurrent(screen)) return { aiGeneration };
+  return { aiGeneration, display: { screen, include: support.screen === 'supported',
+    limitation: support.screen === 'supported' ? undefined : support.screen } };
 }
 
 export async function readFeedbackDisplay(mode: ReadingMode = 'initial'): Promise<DisplayReading | undefined> {
