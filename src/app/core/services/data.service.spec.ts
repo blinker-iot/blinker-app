@@ -126,6 +126,59 @@ describe('DataService', () => {
       expect(localStorage.getItem(pendingKey)).toBe(before);
       expect(newDeviceOffer(cold, id, showCard(cold))?.current()).toBe(true);
     });
+
+    it.each(['logout', 'replacement', 'legacy replacement'] as const)(
+      'retires the original scope when an unsettled replacement is superseded by %s', async action => {
+        const { cold, pendingKey } = await coldOwner();
+        const write = vi.mocked(SecureStorage.set).getMockImplementation()!;
+        let release!: () => void;
+        vi.mocked(SecureStorage.set).mockImplementationOnce((key, value) => new Promise<void>((resolve, reject) => {
+          release = () => { void Promise.resolve(write(key, value)).then(resolve, reject); };
+        }));
+        const pending = cold.setAuthData(other);
+        const replacement = { ...auth, uuid: 'user-c', accessToken: 'c', refreshToken: 'rc' };
+        const nextId = 'successor-during-old-write';
+        let next: BlinkerDevice | undefined;
+        try {
+          await vi.waitFor(() => expect(release).toBeDefined());
+          expect(localStorage.getItem(pendingKey)).not.toBeNull();
+          if (action === 'logout') await cold.removeAuthData();
+          else if (action === 'legacy replacement') cold.auth = replacement;
+          else await cold.setAuthData(replacement);
+          expect(localStorage.getItem(pendingKey)).toBeNull();
+          if (action !== 'logout') {
+            rememberNewDevice(cold, nextId);
+            next = showCard(cold, nextId);
+          }
+        } finally {
+          release?.();
+          await expect(pending).resolves.toBe(false);
+        }
+        if (next) {
+          expect(cold.auth?.uuid).toBe(replacement.uuid);
+          expect(newDeviceOffer(cold, nextId, next)?.current()).toBe(true);
+        }
+        await cold.setAuthData(auth);
+        expect(newDeviceOffer(cold, id, showCard(cold))).toBeUndefined();
+      },
+    );
+
+    it('retires an unopened invitation when an already-resolved profile changes to another account', async () => {
+      const { cold, pendingKey } = await coldOwner();
+      cold.loadGatewayUser({ id: other.uuid } as any);
+      expect(cold.auth?.uuid).toBe(other.uuid);
+      expect(localStorage.getItem(pendingKey)).toBeNull();
+      await cold.setAuthData(auth);
+      expect(newDeviceOffer(cold, id, showCard(cold))).toBeUndefined();
+    });
+
+    it('keeps the invitation on a same-account profile refresh', async () => {
+      const { cold, pendingKey } = await coldOwner();
+      const before = localStorage.getItem(pendingKey);
+      cold.loadGatewayUser({ id: auth.uuid } as any);
+      expect(localStorage.getItem(pendingKey)).toBe(before);
+      expect(newDeviceOffer(cold, id, showCard(cold))?.current()).toBe(true);
+    });
   });
 
   it('displays a forced sign-out only once, without inferring expiry from the logout marker', async () => {

@@ -58,6 +58,7 @@ export class DataService {
   private readonly nativeWriteIds = new WeakMap<AuthData, string>();
   private outstandingNativeWrites = 0;
   private readonly pendingAuth = new WeakMap<AuthData, Promise<void>>();
+  private pendingGuideRetirement?: () => void;
   private _sessionEpoch = 0;
   private expiryNoticeEpoch: number | undefined;
   private failedRestore?: { epoch: number; scope?: AuthSessionScope; native: boolean };
@@ -78,6 +79,7 @@ export class DataService {
   tempImgFile: unknown;
 
   set auth(auth: AuthData | null) {
+    this.retirePendingDeviceGuides();
     captureDeviceGuideRetirement(this, this.authScope)();
     this._sessionEpoch += 1;
 
@@ -139,7 +141,12 @@ export class DataService {
 
     const previous = this._auth && this.committedAuth.has(this._auth) ? this._auth : null;
     const previousScope = previous ? this.authScope : null;
-    const retirePreviousGuide = captureDeviceGuideRetirement(this, this.authScope);
+    // A successor can replace an uncommitted login. Carry its outgoing public
+    // invitation snapshots forward rather than waiting for a stale commit.
+    const inheritedGuideRetirement = this.pendingGuideRetirement;
+    const retireCurrentGuide = captureDeviceGuideRetirement(this, this.authScope);
+    const retirePreviousGuide = () => { inheritedGuideRetirement?.(); retireCurrentGuide(); };
+    this.pendingGuideRetirement = retirePreviousGuide;
     const overlapsWrite = this.outstandingNativeWrites > 0;
 
     this._sessionEpoch += 1;
@@ -189,7 +196,9 @@ export class DataService {
         // Draft cleanup remains best-effort.
       }
 
-      this.commitCurrentAuth(next, epoch, loginWriteId, retirePreviousGuide);
+      this.commitCurrentAuth(next, epoch, loginWriteId, () => {
+        if (this.pendingGuideRetirement === retirePreviousGuide) this.retirePendingDeviceGuides();
+      });
       return true;
     } catch (error) {
       if (this._sessionEpoch === epoch && this.authMatches(next)) {
@@ -218,6 +227,11 @@ export class DataService {
       }
       throw error;
     } finally {
+      // A failed replacement may restore the original committed login. Keep
+      // its invitation, without discarding a newer attempt's inherited fence.
+      if (this.pendingGuideRetirement === retirePreviousGuide && this.isAuthCommitted) {
+        this.pendingGuideRetirement = undefined;
+      }
       settled();
     }
   }
@@ -449,6 +463,7 @@ export class DataService {
   }
 
   async removeAuthData(reason: 'logout' | 'expired' = 'logout'): Promise<void> {
+    this.retirePendingDeviceGuides();
     captureDeviceGuideRetirement(this, this.authScope)();
     const scope = deviceV2AccountCacheScope(this, API.BASE_URL);
 
@@ -812,6 +827,8 @@ export class DataService {
 
       if (this._auth.uuid && changed) {
         if (pending) return;
+        this.retirePendingDeviceGuides();
+        captureDeviceGuideRetirement(this, this.authScope)();
         this._sessionEpoch += 1;
 
         this.resetBlinkerMemory();
@@ -974,6 +991,12 @@ export class DataService {
     } finally {
       if (timer !== undefined) clearTimeout(timer);
     }
+  }
+
+  private retirePendingDeviceGuides(): void {
+    const retire = this.pendingGuideRetirement;
+    this.pendingGuideRetirement = undefined;
+    retire?.();
   }
 
   private commitCurrentAuth(pair: AuthData, epoch: number, writeId?: string, onCommit?: () => void): void {
