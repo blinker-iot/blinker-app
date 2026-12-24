@@ -12,6 +12,7 @@ import { createGuestDevicePreview } from '../data/guest-device-preview.data';
 import { AuthData, OrderData, ShareDate, UserData } from '../model/data.model';
 import { BlinkerDevice, DEFAULT_INVENTORY_IMAGE } from '../model/device.model';
 import { AuthSessionScope, bindAuthSessionScope, captureAuthSessionScope, getAuthSessionBinding, isAuthSessionScopeCurrent } from './auth-session-scope';
+import { captureDeviceGuideRetirement } from './first-device-guide';
 
 import {
   CurrentUser,
@@ -77,6 +78,7 @@ export class DataService {
   tempImgFile: unknown;
 
   set auth(auth: AuthData | null) {
+    captureDeviceGuideRetirement(this, this.authScope)();
     this._sessionEpoch += 1;
 
     this.resetBlinkerMemory();
@@ -137,6 +139,7 @@ export class DataService {
 
     const previous = this._auth && this.committedAuth.has(this._auth) ? this._auth : null;
     const previousScope = previous ? this.authScope : null;
+    const retirePreviousGuide = captureDeviceGuideRetirement(this, this.authScope);
     const overlapsWrite = this.outstandingNativeWrites > 0;
 
     this._sessionEpoch += 1;
@@ -186,7 +189,7 @@ export class DataService {
         // Draft cleanup remains best-effort.
       }
 
-      this.commitCurrentAuth(next, epoch, loginWriteId);
+      this.commitCurrentAuth(next, epoch, loginWriteId, retirePreviousGuide);
       return true;
     } catch (error) {
       if (this._sessionEpoch === epoch && this.authMatches(next)) {
@@ -446,6 +449,7 @@ export class DataService {
   }
 
   async removeAuthData(reason: 'logout' | 'expired' = 'logout'): Promise<void> {
+    captureDeviceGuideRetirement(this, this.authScope)();
     const scope = deviceV2AccountCacheScope(this, API.BASE_URL);
 
     if (scope) removeDeviceCatalog(scope);
@@ -972,10 +976,11 @@ export class DataService {
     }
   }
 
-  private commitCurrentAuth(pair: AuthData, epoch: number, writeId?: string): void {
+  private commitCurrentAuth(pair: AuthData, epoch: number, writeId?: string, onCommit?: () => void): void {
     // Resolving the user's id may have replaced the object while storage was pending.
     if (!this._auth || this._sessionEpoch !== epoch || !this.authMatches(pair)) return;
     const current = this._auth;
+    onCommit?.();
     this.committedAuth.add(current);
     if (writeId) this.nativeWriteIds.set(current, writeId);
     this.authCommitCompleted.next(epoch);

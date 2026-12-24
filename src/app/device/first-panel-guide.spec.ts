@@ -4,6 +4,7 @@ import { NgTemplateOutlet } from '@angular/common';
 import { TestBed } from '@angular/core/testing';
 import { IonModal } from '@ionic/angular/standalone';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { Subject } from 'rxjs';
 import type { BlinkerDevice } from '../core/model/device.model';
 import type { DeviceUiSnapshot } from '../core/device-v2/device-ui.port';
 import type { DataService } from '../core/services/data.service';
@@ -180,6 +181,130 @@ describe('first panel after a new device is added', () => {
     expect(opened.dismiss()).toBe(false);
     rememberNewDevice(data, id);
     expect(newDeviceOffer(data, id, device)?.dismiss()).toBe(true);
+  });
+
+  describe('confirmed first-panel invitation after reload', () => {
+    function reload(source: ReturnType<typeof fixtureData>['source']) {
+      const device = { ...source.device.dict[id], config: { ...source.device.dict[id].config } } as BlinkerDevice;
+      const next = { ...source, sessionEpoch: source.sessionEpoch + 10, isAuthCommitted: true,
+        auth: { ...source.auth }, authDataChanged: new Subject<void>(),
+        device: { list: [id], dict: { [id]: device } } };
+      return { data: next as unknown as DataService, source: next, device };
+    }
+
+    function remember() {
+      const f = fixtureData();
+      const writes = vi.spyOn(localStorage, 'setItem');
+      rememberNewDevice(f.data, id);
+      const stored = writes.mock.calls.find(([key]) => key.endsWith(':pending'));
+      writes.mockRestore();
+      return { ...f, stored };
+    }
+
+    it('restores only a confirmed local add, including after the owner catalogue already contains it', () => {
+      const f = remember();
+      const cold = reload(f.source);
+      expect(newDeviceOffer(cold.data, id, cold.device)?.current()).toBe(true);
+      expect(f.stored).toBeDefined();
+      expect(JSON.parse(f.stored![1])).toEqual({ version: 1, device: id,
+        createdAt: expect.any(Number), until: expect.any(Number) });
+      expect(f.stored![1]).not.toContain('fixture');
+      const unrelated = fixtureData();
+      unrelated.source.device.list.push(id);
+      expect(newDeviceOffer(unrelated.data, id, unrelated.device)).toBeUndefined();
+    });
+
+    it('waits for committed authentication and preserves another account\'s pending invitation', () => {
+      const f = remember(), cold = reload(f.source);
+      cold.source.isAuthCommitted = false;
+      expect(newDeviceOffer(cold.data, id, cold.device)).toBeUndefined();
+      cold.source.isAuthCommitted = true;
+      const other = reload(f.source);
+      other.source.auth.uuid = 'another-owner';
+      expect(newDeviceOffer(other.data, id, other.device)).toBeUndefined();
+      expect(newDeviceOffer(cold.data, id, cold.device)?.current()).toBe(true);
+    });
+
+    it('does not restore an unconfirmed add merely because its card appears in the catalogue', () => {
+      const f = fixtureData();
+      const confirm = prepareDeviceGuide(f.data, id);
+      expect(confirm).toBeTypeOf('function');
+      const cold = reload(f.source);
+      expect(newDeviceOffer(cold.data, id, cold.device)).toBeUndefined();
+    });
+
+    it('keeps an old callback from erasing a newer local add invitation', () => {
+      const f = remember(), opened = newDeviceOffer(f.data, id, f.device)!;
+      const nextId = 'second-device';
+      const device = { ...f.device, deviceName: nextId } as BlinkerDevice;
+      const next = { ...f.source, device: { list: [], dict: { [nextId]: device } } } as unknown as DataService;
+      rememberNewDevice(next, nextId);
+      expect(opened.current()).toBe(false);
+      expect(opened.dismiss()).toBe(false);
+      expect(JSON.parse(localStorage.getItem(f.stored![0])!).device).toBe(nextId);
+      expect(newDeviceOffer(next, nextId, device)?.current()).toBe(true);
+    });
+
+    it.each(['expiry', 'clock rollback'] as const)('does not renew the original window on reload or %s', reason => {
+      const start = Date.now(), time = vi.spyOn(Date, 'now').mockReturnValue(start);
+      const f = remember(), cold = reload(f.source);
+      time.mockReturnValue(start + 29 * 60_000);
+      expect(newDeviceOffer(cold.data, id, cold.device)?.current()).toBe(true);
+      time.mockReturnValue(reason === 'expiry' ? start + 30 * 60_000 : start - 1);
+      const next = reload(f.source);
+      expect(newDeviceOffer(next.data, id, next.device)).toBeUndefined();
+      expect(localStorage.getItem(f.stored![0])).toBeNull();
+    });
+
+    it.each(['logout', 'new login', 'revoked'] as const)('retires durable and live callbacks after %s', reason => {
+      const f = remember(), cold = reload(f.source);
+      const opened = newDeviceOffer(cold.data, id, cold.device)!;
+      if (reason === 'revoked') cold.device.config.isShared = true;
+      else {
+        if (reason === 'logout') Object.assign(cold.source, { auth: null });
+        cold.source.sessionEpoch++;
+        cold.source.authDataChanged.next();
+      }
+      expect(opened.current()).toBe(false);
+      expect(opened.dismiss()).toBe(false);
+      expect(localStorage.getItem(f.stored![0])).toBeNull();
+      const later = reload(f.source);
+      expect(newDeviceOffer(later.data, id, later.device)).toBeUndefined();
+    });
+
+    it('leaves manual replay independent, then consumes the durable automatic offer only once', () => {
+      const f = remember(), cold = reload(f.source);
+      const opened = newDeviceOffer(cold.data, id, cold.device)!;
+      expect(replayDeviceGuide(cold.data, id, cold.device)?.dismiss()).toBe(true);
+      expect(localStorage.getItem(f.stored![0])).toBe(f.stored![1]);
+      expect(opened.dismiss()).toBe(true);
+      expect(localStorage.getItem(f.stored![0])).toBeNull();
+      const later = reload(f.source);
+      expect(newDeviceOffer(later.data, id, later.device)).toBeUndefined();
+      expect(replayDeviceGuide(later.data, id, later.device)?.dismiss()).toBe(true);
+    });
+
+    it('rejects malformed or extended stored records without creating an invitation', () => {
+      const f = remember();
+      const value = JSON.parse(f.stored![1]);
+      for (const encoded of ['{', JSON.stringify({ ...value, device: '' }),
+        JSON.stringify({ ...value, until: value.until + 1 }), JSON.stringify({ ...value, extra: true })]) {
+        localStorage.setItem(f.stored![0], encoded);
+        const cold = reload(f.source);
+        expect(newDeviceOffer(cold.data, id, cold.device)).toBeUndefined();
+        expect(localStorage.getItem(f.stored![0])).toBeNull();
+      }
+    });
+
+    it('keeps the current invitation usable when persistence is unavailable', () => {
+      const f = fixtureData();
+      vi.spyOn(localStorage, 'setItem').mockImplementation(() => { throw Error('storage unavailable'); });
+      expect(() => rememberNewDevice(f.data, id)).not.toThrow();
+      const opened = newDeviceOffer(f.data, id, f.device)!;
+      expect(opened.current()).toBe(true);
+      expect(opened.dismiss()).toBe(true);
+      expect(newDeviceOffer(f.data, id, f.device)).toBeUndefined();
+    });
   });
 
   it('uses automatic mappings while excluding hidden endpoints, stored values, stale schemas and revoked devices', () => {

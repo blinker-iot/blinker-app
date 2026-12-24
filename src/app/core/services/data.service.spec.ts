@@ -4,6 +4,8 @@ import { Subject } from 'rxjs';
 import { API } from '../../configs/api.config';
 import { loadDeviceCatalog, saveDeviceCatalog } from '../device-v2/device-catalog-cache';
 import { environment } from '../../../environments/environment';
+import { newDeviceOffer, rememberNewDevice } from './first-device-guide';
+import type { BlinkerDevice } from '../model/device.model';
 import {
   AUTH_INVALIDATED_STORAGE_KEY,
   DEV_WEB_AUTH_STORAGE_KEY,
@@ -42,6 +44,89 @@ describe('DataService', () => {
   const auth = { accessToken: 'a', refreshToken: 'r', tokenType: 'bearer', uuid: 'user-a' };
   const item = { device: { logicalDeviceId: 'ble_one', name: 'Sensor', deviceType: 'ble', cloudEnabled: true },
     state: 'active', shared: true, access: { shareId: 'share-1', role: 'viewer' as const } };
+
+  describe('pending first-panel invitation across authentication changes', () => {
+    const id = 'new-owner-card';
+    const other = { ...auth, uuid: 'user-b', accessToken: 'b', refreshToken: 'rb' };
+
+    function showCard(data: DataService, deviceId = id): BlinkerDevice {
+      const device = { deviceName: deviceId, config: { mode: 'bbp2', isShared: false } } as BlinkerDevice;
+      data.device = { list: [deviceId], dict: { [deviceId]: device } };
+      return device;
+    }
+
+    async function coldOwner() {
+      vi.spyOn(Capacitor, 'isNativePlatform').mockReturnValue(true);
+      let saved: unknown = null;
+      vi.mocked(SecureStorage.get).mockImplementation(async () => saved as any);
+      vi.mocked(SecureStorage.set).mockImplementation(async (_key, value) => { saved = value; });
+      vi.mocked(SecureStorage.remove).mockImplementation(async () => { saved = null; return true; });
+      await service.setAuthData(auth);
+      const writes = vi.spyOn(localStorage, 'setItem');
+      rememberNewDevice(service, id);
+      const pendingKey = writes.mock.calls.find(([key]) => key.endsWith(':pending'))![0];
+      writes.mockRestore();
+      const cold = new DataService();
+      await cold.init();
+      // No guide lookup, card visit or invitation watcher in this WebView yet.
+      expect(cold.auth?.uuid).toBe(auth.uuid);
+      expect(localStorage.getItem(pendingKey)).not.toBeNull();
+      return { cold, pendingKey };
+    }
+
+    it.each(['logout', 'login replacement', 'legacy replacement'] as const)(
+      'does not revive an unopened cold invitation after %s and logging back in', async change => {
+        const { cold, pendingKey } = await coldOwner();
+        if (change === 'logout') await cold.removeAuthData();
+        else if (change === 'login replacement') await cold.setAuthData(other);
+        else cold.auth = other;
+        expect(localStorage.getItem(pendingKey)).toBeNull();
+        await cold.setAuthData(auth);
+        expect(newDeviceOffer(cold, id, showCard(cold))).toBeUndefined();
+      },
+    );
+
+    it.each([false, true])('preserves the old invitation when a replacement write fails (opened=%s)', async opened => {
+      const { cold, pendingKey } = await coldOwner();
+      const old = opened ? newDeviceOffer(cold, id, showCard(cold)) : undefined;
+      let fail!: (error: Error) => void;
+      vi.mocked(SecureStorage.set).mockImplementationOnce(() => new Promise((_resolve, reject) => { fail = reject; }));
+      const rejected = expect(cold.setAuthData(other)).rejects.toThrow('replacement write rejected');
+      await vi.waitFor(() => expect(fail).toBeDefined());
+      expect(cold.isAuthCommitted).toBe(false);
+      expect(old?.current() ?? false).toBe(false);
+      expect(localStorage.getItem(pendingKey)).not.toBeNull();
+      fail(Error('replacement write rejected'));
+      await rejected;
+      expect(cold.auth?.uuid).toBe(auth.uuid);
+      expect(newDeviceOffer(cold, id, showCard(cold))?.current()).toBe(true);
+      expect(old?.current() ?? false).toBe(false);
+    });
+
+    it('retires the previous invitation before committed-session listeners create a successor', async () => {
+      const { cold, pendingKey } = await coldOwner();
+      const nextId = 'new-successor-card';
+      let retiredBeforeCommit = false;
+      const subscription = cold.authCommitCompleted.subscribe(() => {
+        retiredBeforeCommit = localStorage.getItem(pendingKey) === null;
+        rememberNewDevice(cold, nextId);
+      });
+      try { await cold.setAuthData({ ...auth, accessToken: 'new-a', refreshToken: 'new-ra' }); }
+      finally { subscription.unsubscribe(); }
+      expect(retiredBeforeCommit).toBe(true);
+      expect(JSON.parse(localStorage.getItem(pendingKey)!).device).toBe(nextId);
+      expect(newDeviceOffer(cold, nextId, showCard(cold, nextId))?.current()).toBe(true);
+    });
+
+    it('keeps an unopened invitation across a normal in-session token renewal', async () => {
+      const { cold, pendingKey } = await coldOwner();
+      const before = localStorage.getItem(pendingKey);
+      await expect(cold.replaceAuthData(auth, { ...auth, accessToken: 'renewed-a', refreshToken: 'renewed-ra' }))
+        .resolves.toBe(true);
+      expect(localStorage.getItem(pendingKey)).toBe(before);
+      expect(newDeviceOffer(cold, id, showCard(cold))?.current()).toBe(true);
+    });
+  });
 
   it('displays a forced sign-out only once, without inferring expiry from the logout marker', async () => {
     service.auth = auth;
