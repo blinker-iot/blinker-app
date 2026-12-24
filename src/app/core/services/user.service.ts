@@ -82,6 +82,10 @@ export class UserService {
         if (age >= 0 && age < 30_000) return false;
       }
     }
+    // Leaving home invalidated the startup timer's visit. Let this return
+    // consume its one longer recovery before a normal read replaces the gap.
+    const gap = this.inventoryGap;
+    if (gap?.source === 'startup' && gap.retryable) return this.recoverInventoryGap(gap.cause, current);
     return this.loadInventory('interactive', current);
   }
 
