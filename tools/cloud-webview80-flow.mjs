@@ -288,6 +288,9 @@ async function intercept(request, who) {
     if (startupReads.length === 1) {
       return request.respond({ status: 503, headers, body: JSON.stringify({status: 503, code: 'ERR_OFFLINE_FIXTURE'}) });
     }
+    // Force a response outside the initial foreground deadline. Only the
+    // quiet startup recovery should be capable of applying this directory.
+    if (startupReads.length === 2) await sleep(10_100);
   }
   if (offlineGateway) {
     if (method !== 'GET') return deny();
@@ -824,7 +827,9 @@ try {
     startupReads = undefined;
     assert.equal(attempts.length, 2);
     assert.ok(attempts[1] - attempts[0] >= 2800);
-    result.startupRecovery = { attempts: attempts.length, elapsedMs: attempts[1] - attempts[0] };
+    const recoveredAfterMs = Date.now() - attempts[1];
+    assert.ok(recoveredAfterMs >= 10_000);
+    result.startupRecovery = { attempts: attempts.length, elapsedMs: attempts[1] - attempts[0], recoveredAfterMs };
   }
   result.step = 'device';
   await tap(withSharedCard ? card + '[data-id="' + id + '"]' : card);

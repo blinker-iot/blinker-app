@@ -102,7 +102,7 @@ export class UserService {
       !this.dataService.auth?.uuid || !this.dataService.auth.accessToken ||
       !current()) return false;
     if (gap.source !== 'startup' && (this.dataService.deviceLoadError.value || this.dataService.userLoadError.value)) return false;
-    return this.loadInventory('interactive', current, true);
+    return this.loadInventory(gap.source === 'startup' ? 'startup' : 'interactive', current, true);
   }
 
   private async loadInventory(mode: 'interactive' | 'startup', current?: () => boolean,
@@ -132,8 +132,11 @@ export class UserService {
 
     // Restored cards are usable while startup runs in the background. A cold
     // WebView can spend more than 8s on its first preflight and 401 alone.
-    // Do not extend an empty home or a user's pull-to-refresh gesture.
-    const attemptMs = mode === 'startup' && this.dataService.device?.list?.length ? 15_000 : 8_000;
+    // Keep the first empty-home attempt and manual reload at eight seconds.
+    // The single quiet recovery leaves the reload button available, so it can
+    // use the same grace as a startup with restored cards.
+    const backgroundStartup = mode === 'startup' && (session.recovering || this.dataService.device?.list?.length);
+    const attemptMs = backgroundStartup ? 15_000 : 8_000;
     const read = <T>(url: string, decode?: (response: HttpResponse<T>) => T) =>
       this.readInventory<T>(url, session, request, attemptMs, decode);
     const [userResult, deviceResult, receivedResult, regionResult] = await Promise.allSettled([

@@ -115,12 +115,33 @@ describe('UserService API contracts', () => {
     const retry = service.recoverInventoryGap(cause, () => true);
     const requests = inventoryRequests();
     await expect(service.recoverInventoryGap(cause, () => true)).resolves.toBe(false);
+    // A ten-second response missed both identical eight-second deadlines on a cold WebView.
+    await vi.advanceTimersByTimeAsync(10_100);
+    expect(Object.values(requests).every(request => !request.cancelled)).toBe(true);
     flushInventory(requests, true);
     await expect(retry).resolves.toBe(true);
     expect(dataService.device.list).toEqual(['ble_one']);
     expect(dataService.userLoadError.value).toBeNull();
     expect(service.inventoryGap).toBeUndefined();
     expect(TestBed.inject(NoticeService).hideLoading).toHaveBeenCalledOnce();
+  });
+
+  it('ends the cold recovery at fifteen seconds and leaves the next attempt to the user', async () => {
+    vi.useFakeTimers();
+    const cause = await failOwned();
+    const retry = service.recoverInventoryGap(cause, () => true);
+    const requests = inventoryRequests();
+    await vi.advanceTimersByTimeAsync(14_999);
+    expect(requests.owned.cancelled).toBe(false);
+    await vi.advanceTimersByTimeAsync(1);
+    await expect(retry).resolves.toBe(false);
+    expect(Object.values(requests).every(request => request.cancelled)).toBe(true);
+    expect(service.inventoryGap?.retryable).not.toBe(true);
+    const manual = service.getAllInfo();
+    const manualRequests = inventoryRequests();
+    await vi.advanceTimersByTimeAsync(8_000);
+    await expect(manual).resolves.toBe(false);
+    expect(manualRequests.owned.cancelled).toBe(true);
   });
 
   it('offers one startup recovery for an owned outage even if the retry also fails', async () => {
