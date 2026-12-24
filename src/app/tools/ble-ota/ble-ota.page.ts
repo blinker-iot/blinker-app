@@ -58,6 +58,7 @@ type BleOtaState =
   | 'error'
   | 'cancelled';
 type BleOtaUpdateType = 'flash' | 'filesystem';
+type BleOtaScanPhase = 'idle' | 'requesting' | 'scanning' | 'stopping' | 'completed' | 'stopped' | 'failed';
 
 interface OtaDevice extends BleDevice {
   localName?: string;
@@ -119,6 +120,8 @@ export class BleOtaPage implements OnDestroy {
   currentSector = 0;
   sectorCount = 0;
   isScanning = false;
+  scanPhase: BleOtaScanPhase = 'idle';
+  private scanError = '';
   connectingId = '';
 
   readonly isWeb = Capacitor.getPlatform() === 'web';
@@ -130,7 +133,10 @@ export class BleOtaPage implements OnDestroy {
   private notificationsActive = false;
   private cancelRequested = false;
   private scanAbort?: AbortController;
-  private scanWork?: Promise<void>;
+  private scanSettled?: Promise<void>;
+  private scanView = 0;
+  private scanViewActive = true;
+  private destroyed = false;
   private pendingCommand?: PendingAck<CommandAck> & { commandId: number };
   private pendingSector?: PendingAck<SectorAck> & { sectorIndex: number };
 
@@ -147,12 +153,39 @@ export class BleOtaPage implements OnDestroy {
   }
 
   get canUpload(): boolean {
-    return !!this.firmwareFile && !!this.selectedDevice && !this.isBusy;
+    return !!this.firmwareFile && !!this.selectedDevice && !this.isBusy
+      && !this.destroyed && this.scanViewActive && this.scanPhase !== 'failed'
+      && this.scanPhase !== 'stopping' && this.scanPhase !== 'requesting';
   }
 
   get scanButtonLabel(): string {
+    if (this.scanPhase === 'requesting') return this.isWeb ? '取消选择' : '取消扫描请求';
+    if (this.scanPhase === 'stopping') return '正在停止扫描…';
     if (this.isScanning) return '停止扫描';
     return this.isWeb ? '选择 OTA 设备' : '扫描 OTA 设备';
+  }
+
+  get scanSummary(): string {
+    switch (this.scanPhase) {
+      case 'requesting': return '正在准备扫描…';
+      case 'scanning': return '正在发现设备…';
+      case 'stopping': return '正在停止扫描…';
+      case 'completed': return this.devices.length ? `扫描完成，发现 ${this.devices.length} 台 OTA 设备` : '扫描已完成，未发现 OTA 设备';
+      case 'stopped': return '扫描已停止';
+      case 'failed': return '扫描失败';
+      default: return '等待扫描';
+    }
+  }
+
+  get scanDetail(): string {
+    switch (this.scanPhase) {
+      case 'requesting': return '正在确认蓝牙可用状态';
+      case 'stopping': return '正在等待扫描关闭确认';
+      case 'completed': return this.devices.length ? '请选择设备后开始升级' : '请确认设备已进入 BLE OTA 模式后重新扫描';
+      case 'stopped': return this.devices.length ? '已保留本次发现的设备' : '本次扫描已取消，可以重新扫描';
+      case 'failed': return this.scanError;
+      default: return '设备需运行兼容的 BLE OTA 固件';
+    }
   }
 
   get speedText(): string {
@@ -189,64 +222,83 @@ export class BleOtaPage implements OnDestroy {
   }
 
   async toggleScan(): Promise<void> {
-    if (this.isScanning) await this.stopScan();
+    if (this.scanAbort) await this.stopScan();
     else await this.startScan();
   }
 
   async startScan(): Promise<void> {
-    if (this.isBusy || this.scanAbort) return;
+    if (this.isBusy || this.scanAbort || this.destroyed || !this.scanViewActive) return;
     const abort = new AbortController(); this.scanAbort = abort;
+    const view = this.scanView;
+    const visible = () => !this.destroyed && this.scanViewActive && view === this.scanView;
+    const current = () => this.scanAbort === abort && visible() && !abort.signal.aborted;
+    let settled!: () => void;
+    this.scanSettled = new Promise<void>(resolve => { settled = resolve; });
+    this.scanPhase = 'requesting';
+    this.scanError = '';
+    this.cdr.markForCheck();
 
     try {
-      await this.ensureInitialized();
-      if (abort.signal.aborted) return;
+      await this.ensureInitialized(current);
+      if (!current()) return;
       this.devices = [];
+      if (this.selectedDevice && this.state === 'idle') {
+        this.resetStatus(this.firmwareFile ? '固件已就绪，请选择 OTA 设备' : '请选择固件和 OTA 设备');
+      }
+      this.selectedDevice = undefined;
 
       if (this.isWeb) {
         const device = await BleClient.requestDevice({
           services: [BLE_OTA_SERVICE_UUID],
         });
+        if (!current()) return;
         const otaDevice: OtaDevice = { ...device, lastSeen: Date.now() };
         this.devices = [otaDevice];
         this.selectedDevice = otaDevice;
         this.resetStatus(`已选择 ${this.deviceName(otaDevice)}`);
+        this.scanPhase = 'completed';
         return;
       }
 
       this.isScanning = true;
-      this.statusMessage = '正在扫描 BLE OTA 设备…';
-      this.scanWork = bleScanner.run([BLE_OTA_SERVICE_UUID], 12000, abort.signal, result => this.zone.run(() => this.upsertDevice(result)));
-      try { await this.scanWork; }
-      catch (error) { if (!abort.signal.aborted) throw error; }
+      this.scanPhase = 'scanning';
+      this.cdr.markForCheck();
+      await bleScanner.run([BLE_OTA_SERVICE_UUID], 12000, abort.signal, result => this.zone.run(() => {
+        if (current()) this.upsertDevice(result);
+      }));
+      if (current()) this.scanPhase = 'completed';
     } catch (error) {
+      if (this.scanAbort !== abort) return;
       this.isScanning = false;
+      const code = error instanceof Error ? error.message : '';
+      // Cancellation is acknowledged only after the coordinator closes its scan.
+      // A close failure remains a failure even when cancellation was requested.
+      if (abort.signal.aborted && code === 'BLE_SCAN_CANCELLED') return;
+      if (!visible() && code !== 'BLE_SCAN_CLOSE_FAILED') return;
       const failure = scanFailure(error);
       const message = failure?.message ?? this.errorMessage(error);
-      this.state = 'error';
-      this.statusMessage = '扫描失败';
-      this.statusDetail = failure?.detail ?? message;
-      await this.showToast(message);
+      this.scanPhase = 'failed';
+      this.scanError = failure?.detail ?? message;
+      if (visible()) await this.showToast(message);
     } finally {
-      if (this.scanAbort === abort) { this.scanAbort = undefined; this.scanWork = undefined; this.isScanning = false; }
+      if (this.scanAbort === abort) {
+        if (abort.signal.aborted && this.scanPhase !== 'failed') this.scanPhase = 'stopped';
+        this.scanAbort = undefined;
+        this.scanSettled = undefined;
+        this.isScanning = false;
+        if (!this.destroyed) this.cdr.markForCheck();
+      }
+      settled();
     }
   }
 
   async stopScan(): Promise<void> {
-    this.scanAbort?.abort();
-    if (!this.isScanning) return;
-
-    this.isScanning = false;
-    try {
-      await this.scanWork?.catch(() => undefined);
-      this.statusMessage = this.devices.length
-        ? `发现 ${this.devices.length} 台 OTA 设备`
-        : '未发现 OTA 设备';
-      this.statusDetail = this.devices.length
-        ? '请选择设备后开始升级'
-        : '请确认设备已进入 BLE OTA 模式';
-    } catch {
-      // The native scanner may already have stopped when the timeout fires.
-    }
+    const abort = this.scanAbort;
+    if (!abort) return;
+    if (this.scanPhase !== 'failed') this.scanPhase = 'stopping';
+    abort.abort();
+    if (!this.destroyed) this.cdr.markForCheck();
+    await this.scanSettled;
   }
 
   selectDevice(device: OtaDevice): void {
@@ -258,6 +310,11 @@ export class BleOtaPage implements OnDestroy {
   async upload(): Promise<void> {
     if (!this.canUpload || !this.firmwareFile || !this.selectedDevice) return;
 
+    // Never continue a pending tap on another view, target or file.
+    const view = this.scanView, deviceId = this.selectedDevice.deviceId, file = this.firmwareFile;
+    await this.stopScan();
+    if (!this.canUpload || view !== this.scanView || this.scanAbort
+        || this.selectedDevice?.deviceId !== deviceId || file !== this.firmwareFile) return;
     this.cancelRequested = false;
     this.bytesSent = 0;
     this.speed = 0;
@@ -265,7 +322,6 @@ export class BleOtaPage implements OnDestroy {
     const startedAt = Date.now();
 
     try {
-      await this.stopScan();
       this.setState(
         'connecting',
         0,
@@ -347,21 +403,32 @@ export class BleOtaPage implements OnDestroy {
   }
 
   ngOnDestroy(): void {
+    this.destroyed = true;
+    this.scanViewActive = false;
+    this.scanView++;
     this.cancelRequested = true;
     this.rejectPendingAcks(new Error('页面已关闭'));
     void this.stopScan();
     void this.disconnect();
   }
 
-  ionViewWillLeave(): void { void this.stopScan(); }
+  ionViewDidEnter(): void { this.scanViewActive = true; }
 
-  private async ensureInitialized(): Promise<void> {
+  ionViewWillLeave(): void {
+    this.scanViewActive = false;
+    this.scanView++;
+    void this.stopScan();
+  }
+
+  private async ensureInitialized(current: () => boolean = () => true): Promise<void> {
     if (!this.initialized) {
       await BleClient.initialize({ androidNeverForLocation: true });
       this.initialized = true;
     }
 
+    if (!current()) return;
     const enabled = await BleClient.isEnabled();
+    if (!current()) return;
     if (!enabled && this.isAndroid) await BleClient.requestEnable();
     else if (!enabled) throw new Error('请先打开蓝牙');
   }

@@ -46,9 +46,13 @@
         @if (selectedDevice) { <span class="meta-chip selected">已选择</span> }
       </div>
 
-      <button type="button" class="secondary-button" [disabled]="isBusy" (click)="toggleScan()">
+      <button type="button" class="secondary-button" [disabled]="isBusy || scanPhase === 'stopping'" (click)="toggleScan()">
         <i aria-hidden="true" [class]="isScanning ? 'fa-light fa-stop' : 'fa-light fa-radar'"></i>{{ scanButtonLabel }}
       </button>
+
+      @if (devices.length && scanPhase !== 'idle') {
+        <p class="scan-status" role="status"><strong>{{ scanSummary }}</strong><br />{{ scanDetail }}</p>
+      }
 
       <div class="result-list device-results">
         @for (device of devices; track device.deviceId) {
@@ -59,10 +63,10 @@
             <i aria-hidden="true" [class]="selectedDevice?.deviceId === device.deviceId ? 'fa-solid fa-circle-check' : 'fa-light fa-chevron-right'"></i>
           </button>
         } @empty {
-          <div class="result-empty">
+          <div class="result-empty" role="status">
             <i aria-hidden="true" [class]="isScanning ? 'fa-light fa-radar fa-spin' : 'fa-light fa-bluetooth'"></i>
-            <strong>{{ isScanning ? '正在发现设备…' : '等待扫描' }}</strong>
-            <span>设备需运行兼容的 BLE OTA 固件</span>
+            <strong>{{ scanSummary }}</strong>
+            <span>{{ scanDetail }}</span>
           </div>
         }
       </div>
