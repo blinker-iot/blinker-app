@@ -110,12 +110,12 @@ describe('independent AI and display support in feedback', () => {
     expect(vi.getTimerCount()).toBe(0);
   });
 
-  it('retains AI support if the display plugin times out first', async () => {
+  it.each(['initial', 'manual'] as const)('retains AI support if the display plugin times out first (%s)', async mode => {
     vi.useFakeTimers();
     getSize.mockReturnValue(new Promise(() => {}));
     request.mockResolvedValue(Response.json({ status: 200, data: { screen: true, aiGeneration: true } }));
-    const reading = readFeedbackSupport('manual');
-    await vi.advanceTimersByTimeAsync(321);
+    const reading = readFeedbackSupport(mode);
+    await vi.advanceTimersByTimeAsync(320);
     expect(await reading).toMatchObject({ aiGeneration: true, display: { include: true, screen: { pixelWidth: null } } });
     expect(vi.getTimerCount()).toBe(0);
   });
@@ -125,7 +125,7 @@ describe('independent AI and display support in feedback', () => {
     request.mockResolvedValue({ status: 200, headers: new Headers({ 'content-type': 'application/json' }),
       json: () => new Promise(() => {}) });
     const reading = readFeedbackSupport(mode);
-    await vi.advanceTimersByTimeAsync(mode === 'initial' ? 321 : 2001);
+    await vi.advanceTimersByTimeAsync(mode === 'initial' ? 500 : 2000);
     expect(await reading).toMatchObject({ aiGeneration: false, display: { include: false, limitation: 'timeout' } });
     expect(request).toHaveBeenCalledTimes(1);
     expect(request.mock.calls[0][1].signal.aborted).toBe(true);
@@ -134,6 +134,17 @@ describe('independent AI and display support in feedback', () => {
 });
 
 describe('optional screen metrics in the private feedback preview', () => {
+  it('starts the anonymous lookup before the synchronous inset read and native bridge dispatch', async () => {
+    const insets = vi.spyOn(window, 'getComputedStyle');
+    try {
+      const reading = await readFeedbackDisplay();
+      expect(reading?.include).toBe(true);
+      expect(request).toHaveBeenCalledBefore(insets);
+      expect(request).toHaveBeenCalledBefore(getSize);
+      expect(request).toHaveBeenCalledTimes(1);
+    } finally { insets.mockRestore(); }
+  });
+
   it('checks the public capability anonymously, includes only dimensions and removes its probe', async () => {
     const count = document.body.childElementCount;
     const reading = await readFeedbackDisplay();
@@ -192,7 +203,7 @@ describe('optional screen metrics in the private feedback preview', () => {
     vi.useFakeTimers();
     request.mockImplementation(() => new Promise(resolve => setTimeout(() => resolve(Response.json(supported)), 900)));
     const first = readFeedbackDisplay();
-    await vi.advanceTimersByTimeAsync(321);
+    await vi.advanceTimersByTimeAsync(500);
     expect(await first).toMatchObject({ include: false, limitation: 'timeout' });
     const manual = readFeedbackDisplay('manual');
     await vi.advanceTimersByTimeAsync(910);
@@ -220,7 +231,7 @@ describe('optional screen metrics in the private feedback preview', () => {
     request.mockReturnValue(new Promise(() => {}));
     getSize.mockReturnValue(new Promise(() => {}));
     const read = readFeedbackDisplay();
-    await vi.advanceTimersByTimeAsync(350);
+    await vi.advanceTimersByTimeAsync(500);
     expect(await read).toMatchObject({ include: false, screen: { pixelWidth: null, pixelHeight: null } });
     expect(request.mock.calls[0][1].signal.aborted).toBe(true);
   });

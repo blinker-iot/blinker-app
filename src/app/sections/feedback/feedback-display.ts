@@ -13,6 +13,10 @@ export interface DisplayReading { screen: FeedbackScreen; include: boolean; limi
 interface GatewaySupport { screen: 'supported' | ScreenLimitation; aiGeneration: boolean }
 type ReadingMode = 'initial' | 'manual';
 
+// The capability GET (including its body) and the snapshot run in parallel.
+// Use the existing first-preview budget for both, not the shorter native bridge timeout.
+export const INITIAL_PREVIEW_BUDGET_MS = 500;
+
 // Only the feedback page makes this anonymous check. A legacy server rejects
 // any extra fields. Resolve the format before preview and never retry a POST.
 async function gatewaySupport(mode: ReadingMode): Promise<GatewaySupport> {
@@ -23,7 +27,7 @@ async function gatewaySupport(mode: ReadingMode): Promise<GatewaySupport> {
       timer = setTimeout(() => {
         resolve({ screen: 'timeout', aiGeneration: false });
         controller.abort();
-      }, mode === 'manual' ? 2000 : 320);
+      }, mode === 'manual' ? 2000 : INITIAL_PREVIEW_BUDGET_MS);
     });
     return await Promise.race([fetchSupport(controller.signal), deadline]);
   } catch { return { screen: 'unavailable', aiGeneration: false }; }
@@ -88,7 +92,8 @@ async function localScreen(): Promise<FeedbackScreen | undefined> {
 }
 
 export async function readFeedbackSupport(mode: ReadingMode = 'initial'): Promise<{ display?: DisplayReading; aiGeneration: boolean }> {
-  const [screen, support] = await Promise.all([localScreen(), gatewaySupport(mode)]);
+  // Dispatch before the synchronous safe-area layout read and native bridge call.
+  const [support, screen] = await Promise.all([gatewaySupport(mode), localScreen()]);
   const { aiGeneration } = support;
   // A slow gateway can outlast a rotation even if the native call already finished.
   try {

@@ -944,6 +944,60 @@ describe('FeedbackPage', () => {
     page.onFormChange();expect(localStorage.getItem('blinker_feedback_draft')).not.toContain('MUST_NOT_PREVIEW');
   });
 
+  it.each(['supported', 'timeout', 'opt out'])('checks the cold gateway once within the first preview budget: %s', async outcome => {
+    fixture.destroy();
+    localStorage.clear();
+    vi.useFakeTimers();
+    try {
+      const reply = deferred<Response>();
+      const request = vi.fn().mockReturnValue(reply.promise);
+      vi.stubGlobal('fetch', request);
+      vi.stubGlobal('screen', { width: 360, height: 760 });
+      fixture = TestBed.createComponent(FeedbackPage);
+      page = fixture.componentInstance;
+      fixture.detectChanges();
+      expect(request).toHaveBeenCalledOnce();
+      expect(page.diagnosticsLoading).toBe(true);
+      // An empty visit intentionally never persists its diagnostic snapshot.
+      page.title = '屏幕参数';
+      page.onFormChange();
+      const pending = page.refreshDiagnostics(); // Join the initial read.
+      await vi.advanceTimersByTimeAsync(400);
+      expect(page.diagnosticsLoading).toBe(true);
+      expect(page.diagnosticsSnapshot).toBeNull();
+      if (outcome === 'opt out') {
+        page.includeDiagnostics = false;
+        page.onDiagnosticsChange();
+      }
+      if (outcome === 'timeout') {
+        await vi.advanceTimersByTimeAsync(100);
+        expect(request.mock.calls[0][1].signal.aborted).toBe(true);
+        expect(page.diagnosticsLoading).toBe(false);
+        expect(page.screenLimitation).toBe('timeout');
+        expect(page.screenPreview).toMatchObject({ width: 360, height: 760 });
+      }
+      const previous = page.diagnosticsPreview;
+      reply.resolve(Response.json({ status: 200, data: { screen: true } }));
+      await vi.advanceTimersByTimeAsync(0);
+      await pending;
+      fixture.detectChanges();
+      const coverage = fixture.nativeElement.querySelector('.screen-coverage')?.textContent;
+      const draft = JSON.parse(localStorage.getItem('blinker_feedback_draft')!);
+      if (outcome === 'supported') {
+        expect(page.diagnosticsSnapshot?.viewport.screen).toMatchObject({ width: 360, height: 760 });
+        expect(coverage).toContain('日志包含上方屏幕参数');
+        expect(draft.diagnosticsSnapshot.viewport.screen).toEqual(page.screenPreview);
+      } else {
+        expect(page.diagnosticsPreview).toBe(previous);
+        expect(draft.diagnosticsSnapshot?.viewport.screen).toBeUndefined();
+        if (outcome === 'timeout') expect(coverage).toContain('检查超时');
+        else expect(page.screenPreview).toBeUndefined();
+      }
+      expect(request).toHaveBeenCalledOnce();
+      expect(feedbackService.newFeedback).not.toHaveBeenCalled();
+    } finally { vi.useRealTimers(); }
+  });
+
   it.each([true, false])('keeps the preview when native app metadata stalls (screen support: %s)', async supported => {
     vi.useFakeTimers();
     const native = vi.spyOn(Capacitor, 'isNativePlatform').mockReturnValue(true);
