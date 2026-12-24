@@ -37,6 +37,27 @@ export class AutomationPage {
     const source = this.selectedSource, condition = this.conditionValue;
     return source && condition ? automationRangeError(source, condition, this.sources) : '';
   }
+  // A disabled draft may overlap an enabled rule. Advise before saving, but
+  // let the gateway decide on activation using its current list of rules.
+  get thresholdHint(): string {
+    const source = this.selectedSource, target = this.selectedTarget, condition = this.conditionValue;
+    if (!source || !target || condition?.kind !== 'numeric-threshold') return '';
+    const value = this.targetValue;
+    if (value === undefined) return '';
+    for (const rule of this.automation.state().rules) {
+      const other = rule.condition;
+      if (!rule.enabled || rule.retiredAtMs !== null || rule.ruleId === this.editing?.ruleId
+        || other === 'rising-boolean' || other.kind !== 'numeric-threshold' || other.direction === condition.direction
+        || source.deviceId !== rule.source.deviceId || source.key !== rule.source.key
+        || source.fingerprint !== rule.source.fingerprint || target.deviceId !== rule.target.deviceId
+        || target.key !== rule.target.key || target.fingerprint !== rule.target.fingerprint || value === rule.target.value) continue;
+      const rising = condition.direction === 'above';
+      if (rising ? condition.threshold <= other.threshold : condition.threshold >= other.threshold) {
+        return `与已启用的「${this.ruleTitle(rule)}」动作相反。要同时启用，${rising ? '上升阈值需大于' : '下降阈值需小于'} ${other.threshold}。`;
+      }
+    }
+    return '';
+  }
   ruleRangeError(rule: AutomationRule): string {
     return rule.retiredAtMs === null ? automationRangeError(rule.source, rule.condition, this.sources) : '';
   }
