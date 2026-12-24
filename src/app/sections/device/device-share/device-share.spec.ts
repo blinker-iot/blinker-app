@@ -402,6 +402,34 @@ describe('DeviceSharePage sharing contract', () => {
       } finally { f.page.ngOnDestroy(); }
     });
 
+  it.each(['viewing', 'editing'])('checks a newly accepted grant on the first available tick without a push (%s)', async mode => {
+    vi.useFakeTimers();
+    const f = fixture(), service = new DeviceV2SharingService({} as any, { active: f.active } as any);
+    f.sharing.watchOwnerChanges.mockImplementation(read => service.watchOwnerChanges(read));
+    const now = Date.now(), fresh = { ...member, createdAt: now, updatedAt: now };
+    f.data.share.byDevice = { 'device-one': { ...ownerList(), shares: [fresh] } };
+    f.page.permissionsOpen = mode === 'editing';
+    f.page.ionViewDidEnter();
+    try {
+      if (mode === 'editing') {
+        await vi.advanceTimersByTimeAsync(5000);
+        expect(f.sharing.listDevice).not.toHaveBeenCalled();
+        expect(f.page.permissionsOpen).toBe(true);
+        f.page.permissionsOpen = false;
+      }
+      await vi.advanceTimersByTimeAsync(4999);
+      expect(f.sharing.listDevice).not.toHaveBeenCalled();
+      expect(f.page.activeShares).toEqual([fresh]);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(f.sharing.listDevice).toHaveBeenCalledExactlyOnceWith('device-one');
+      expect(f.page.activeShares).toEqual([]);
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(f.sharing.listDevice).toHaveBeenCalledOnce();
+      expect(f.notices.showToast).not.toHaveBeenCalled();
+      expect(f.sharing.revokeShare).not.toHaveBeenCalled();
+    } finally { f.page.ngOnDestroy(); vi.useRealTimers(); }
+  });
+
   it('rechecks a sole active grant after a missed leave and stops as soon as the last member goes', async () => {
     vi.useFakeTimers();
     const f = fixture(), service = new DeviceV2SharingService({} as any, { active: f.active } as any);

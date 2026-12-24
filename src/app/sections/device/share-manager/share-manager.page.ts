@@ -25,7 +25,7 @@ import { DeviceV2OwnerShares, DeviceV2PendingInvitation } from 'src/app/core/mod
 import { AppVisibilityService } from 'src/app/core/services/app-visibility.service';
 import { DataService } from 'src/app/core/services/data.service';
 import { API } from '../../../configs/api.config';
-import { DeviceV2SharingService, hasNewShareMember, leaveShareFailureReason, OwnerPollRetries, ownerGrantRemovals, reconcileOwnerShares } from 'src/app/core/services/device-v2-sharing.service';
+import { DeviceV2SharingService, hasNewShareMember, leaveShareFailureReason, OwnerPollRetries, ownerGrantRemovals, recentlyChangedGrant, reconcileOwnerShares } from 'src/app/core/services/device-v2-sharing.service';
 import { DeviceV2ShareInvitationService, openDirectedInvitation } from 'src/app/core/services/device-v2-share-invitation.service';
 import { PublicConsoleBookmarksService } from 'src/app/core/services/public-console-bookmarks.service';
 import { NoticeService } from 'src/app/core/services/notice.service';
@@ -66,6 +66,7 @@ export class ShareManagerPage implements OnInit, OnDestroy {
   private memberCursor = 0;
   private activeOwnerTicks = 0;
   private activeOwnerCursor = 0;
+  private recentOwnerCursor = 0;
   private readonly pollRetries = new OwnerPollRetries();
   private visibleOwners = new WeakSet<DeviceV2OwnerShares>();
   private ownerWake?: { current: () => boolean; remaining: Set<string>; loadGeneration: number };
@@ -291,6 +292,7 @@ export class ShareManagerPage implements OnInit, OnDestroy {
     this.memberCursor = 0;
     this.activeOwnerTicks = 0;
     this.activeOwnerCursor = 0;
+    this.recentOwnerCursor = 0;
     this.receivedTicks = 0;
     this.visibleOwners = new WeakSet();
     this.pollRetries.clear();
@@ -311,9 +313,9 @@ export class ShareManagerPage implements OnInit, OnDestroy {
         await this.refreshReceived(active, retry.remaining);
       } else if (this.receivedRead || !this.canCheckGrants() || !this.hasReceivedGrants()) {
         this.receivedTicks = 0;
-      } else if (++this.receivedTicks >= 2) {
-        // A missed revocation has no local deadline. Recheck displayed grants
-        // every two foreground ticks, preserving the invitation list and cursor.
+      } else if (++this.receivedTicks >= 2 || this.receivedDevices.some(row => recentlyChangedGrant(row.share, Date.now()))) {
+        // Only the grant directory needs checking. Keep the invitation list
+        // and cursor, and return to every other tick after a recent change.
         await this.refreshReceived(active, 'grants-only');
       }
       return;
@@ -389,10 +391,17 @@ export class ShareManagerPage implements OnInit, OnDestroy {
     const checkActive = activeOnly.length > 0 && ++this.activeOwnerTicks >= 4;
     if (!activeOnly.length || checkActive) this.activeOwnerTicks = 0;
     if (resumeId && !ids.includes(resumeId)) return;
-    const id = resumeId ?? wake?.remaining.values().next().value ??
+    let id = resumeId ?? wake?.remaining.values().next().value ??
       (checkActive ? activeOnly[this.activeOwnerCursor++ % activeOnly.length] :
         candidates.length ? candidates[this.memberCursor++ % candidates.length] : undefined);
-    if (!id) return;
+    // Only use an otherwise idle slot. Never displace an invitation, a retry,
+    // a push sweep or the normal rotation through older active grants.
+    if (!id) {
+      const recent = activeOnly.filter(key => this.shareData.byDevice[key]?.shares.some(
+        grant => recentlyChangedGrant(grant, now)));
+      if (!recent.length) return;
+      id = recent[this.recentOwnerCursor++ % recent.length];
+    }
     const before = this.shareData.byDevice[id];
     const observed = this.visibleOwners;
     const applicable = () => ready() && this.visibleOwners === observed && this.ownerWake === wake && this.shareData.byDevice[id] === before

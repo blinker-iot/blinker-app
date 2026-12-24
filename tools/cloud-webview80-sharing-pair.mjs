@@ -6,6 +6,19 @@ import { startGateway } from './cloud-webview80-gateway.mjs';
 
 const card = '.device-card-item[role="link"][data-id="device_22222222-2222-4222-8222-222222222222"]';
 
+// One foreground tick after acceptance, plus time for the UI and loopback requests.
+const recentGrantRefreshMs = 8_000;
+
+async function checkRefresh(result, field, started, wait) {
+  try {
+    await wait();
+  } finally {
+    result[field] = Math.ceil(performance.now() - started);
+  }
+  assert.ok(result[field] <= recentGrantRefreshMs,
+    `${result.step} took ${result[field]}ms (limit ${recentGrantRefreshMs}ms)`);
+}
+
 export async function startSharePair({ leave = false } = {}) {
   const { initial, send, close } = await startGateway('pair');
   const counts = { accept: 0, revoke: 0, ownerLists: 0, guestLists: 0, guestInvitations: 0,
@@ -61,7 +74,7 @@ async function leaveWhileOwnerWatches({ owner, guest, pair, result, tap, waitVis
   await waitFor(guest, 'ion-alert .alert-head', 'Cloud Lab');
   assert.equal(pair.counts.leave, 0);
   assert.ok(await owner.$eval(row, el => el.innerText.includes('1 位成员')));
-  const then = Date.now();
+  const then = performance.now();
   await tap('ion-alert .alert-button:not(.alert-button-role-cancel)', guest);
   await waitFor(guest, manager + ' .received-devices .empty-state', '暂无接收的设备');
   assert.equal(await guest.evaluate(s => !document.querySelector(s) &&
@@ -72,8 +85,8 @@ async function leaveWhileOwnerWatches({ owner, guest, pair, result, tap, waitVis
   const sameOverview = s => location.pathname === '/share-manager' &&
     document.querySelector('app-share-manager:not(.ion-page-hidden)') === window.initialManager &&
     document.querySelector(s + ' .device-copy small')?.innerText.trim() === '未添加成员';
-  await owner.waitForFunction(sameOverview, { timeout: 45_000 }, row);
-  result.refreshAfterLeaveMs = Date.now() - then;
+  await checkRefresh(result, 'refreshAfterLeaveMs', then,
+    () => owner.waitForFunction(sameOverview, { timeout: 45_000 }, row));
   assert.equal(pair.counts.ownerReadsAfterLeave, 1, 'One automatic owner GET must establish the removal');
   // Four ordinary foreground ticks would check an active member again.
   result.step = 'no further owner poll after the last member left';
@@ -186,13 +199,12 @@ export async function runSharingPair({ owner, guest, pair, result, tap, waitVisi
   await tap(row, owner);
   await waitVisible('device-share .member-copy', owner);
   const invitationsBefore = pair.counts.guestInvitations;
-  const revoked = Date.now();
+  const revoked = performance.now();
   await tap('device-share [aria-label="移除成员"]', owner);
-  await guest.waitForFunction(s => !document.querySelector(s) &&
+  await checkRefresh(result, 'refreshGuestMs', revoked, () => guest.waitForFunction(s => !document.querySelector(s) &&
     !!document.querySelector('.received-devices') &&
     location.pathname === '/share-manager' &&
-    window.initialManager === document.querySelector('app-share-manager'), { timeout: 15000 }, received);
-  result.refreshGuestMs = Date.now() - revoked;
+    window.initialManager === document.querySelector('app-share-manager'), { timeout: 15000 }, received));
   assert.ok(pair.counts.guestLists >= receivedBefore + 2, 'Confirm removal against the directory twice');
   assert.equal(pair.counts.guestInvitations, invitationsBefore, 'Do not reload the invitation inbox on idle ticks');
   assert.equal(pair.counts.revoke, 1);

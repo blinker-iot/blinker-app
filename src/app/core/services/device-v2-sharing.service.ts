@@ -64,6 +64,15 @@ export function hasNewShareMember(before: DeviceV2OwnerShares | undefined, after
     !before.shares.some(old => old.state === 'active' && old.shareId === member.shareId));
 }
 
+// Reuse the existing 5 s foreground timer for the first 20 s after a grant
+// changes. The gateway keeps createdAt when re-granting, so use updatedAt.
+// This is only a scheduling hint. Never infer access from the client clock.
+export function recentlyChangedGrant(grant: DeviceV2ShareGrant | undefined, now: number): boolean {
+  if (grant?.state !== 'active' || !Number.isSafeInteger(grant.updatedAt)) return false;
+  const age = now - grant.updatedAt;
+  return age >= 0 && age <= 20_000;
+}
+
 // A failed poll can span the local invitation deadline. The recipient may
 // already have accepted, so keep two more chances on the watcher's existing
 // backoff. Expiry by itself never starts reads and cannot establish a grant.

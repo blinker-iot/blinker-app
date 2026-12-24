@@ -23,7 +23,7 @@ import { shareInvitationLink } from 'src/app/core/device-v2/sharing/invitation-l
 import { invitationPastDeadline, nextInvitationExpiryDelay } from 'src/app/core/device-v2/sharing/invitation-expiry';
 import { DataService } from 'src/app/core/services/data.service';
 import { AppVisibilityService } from 'src/app/core/services/app-visibility.service';
-import { DeviceV2SharingService, hasNewShareMember, OwnerPollRetries, ownerGrantRemovals, reconcileOwnerShares } from 'src/app/core/services/device-v2-sharing.service';
+import { DeviceV2SharingService, hasNewShareMember, OwnerPollRetries, ownerGrantRemovals, recentlyChangedGrant, reconcileOwnerShares } from 'src/app/core/services/device-v2-sharing.service';
 import { DeviceV2BleService } from 'src/app/core/services/device-v2-ble.service';
 import { NoticeService } from 'src/app/core/services/notice.service';
 import { environment } from 'src/environments/environment';
@@ -312,12 +312,15 @@ export class DeviceSharePage implements OnInit, OnDestroy {
     const waiting = !!this.pendingShares.length || !!this.invitationLink;
     if (!pending?.() && !waiting && !this.pollRetries.due(this.id)) {
       // A member may leave or be removed on another phone without a push.
-      // Reuse every fourth foreground tick, stopping after the last grant.
-      if (!this.activeShares.length) {
+      // Use the next foreground tick for recent changes. Older memberships
+      // need only every fourth tick. Stop after the last member leaves.
+      const members = this.activeShares;
+      if (!members.length) {
         this.activeMemberTicks = 0;
         return;
       }
-      if (++this.activeMemberTicks < 4) return;
+      const now = Date.now();
+      if (++this.activeMemberTicks < 4 && !members.some(grant => recentlyChangedGrant(grant, now))) return;
     }
     this.activeMemberTicks = 0;
     let access: DeviceV2OwnerShares;

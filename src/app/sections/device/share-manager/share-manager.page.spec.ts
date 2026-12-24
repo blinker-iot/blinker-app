@@ -261,6 +261,55 @@ describe('ShareManagerPage input and inventory', () => {
     } finally { f.page.ngOnDestroy(); }
   });
 
+  it('rechecks a just-changed member on the first tick without delaying a pending invitation', async () => {
+    vi.useFakeTimers();
+    const f = fixture(), service = new DeviceV2SharingService({} as any, { active: f.active } as any);
+    f.sharing.watchOwnerChanges.mockImplementation(read => service.watchOwnerChanges(read));
+    const grant = { state: 'active', version: 4, shareId: 'changed', createdAt: 1, updatedAt: Date.now() };
+    f.data.device.list = ['old', 'new', 'pending'];
+    f.data.share.byDevice = {
+      old: { shares: [{ ...grant, updatedAt: 1 }], invitations: [] },
+      new: { shares: [grant], invitations: [] },
+      pending: { shares: [], invitations: [{ state: 'pending' }] },
+    };
+    f.sharing.listDevice.mockImplementation(async id => ({ logicalDeviceId: id, shares: [], invitations: [] }));
+    f.page.ionViewDidEnter();
+    try {
+      await vi.advanceTimersByTimeAsync(5000);
+      expect(f.sharing.listDevice).toHaveBeenCalledExactlyOnceWith('pending');
+      await vi.advanceTimersByTimeAsync(5000);
+      expect(f.sharing.listDevice.mock.calls.flat()).toEqual(['pending', 'new']);
+      expect(f.page.activeShareCount('new')).toBe(0);
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(f.sharing.listDevice.mock.calls.flat()).toEqual(['pending', 'new', 'old']);
+      expect(f.notices.showToast).not.toHaveBeenCalled();
+    } finally { f.page.ngOnDestroy(); vi.useRealTimers(); }
+  });
+
+  it('limits the faster checks to recent active grants even with future or malformed times', async () => {
+    vi.useFakeTimers();
+    const f = fixture(), service = new DeviceV2SharingService({} as any, { active: f.active } as any);
+    f.sharing.watchOwnerChanges.mockImplementation(read => service.watchOwnerChanges(read));
+    const row = { logicalDeviceId: 'owned', invitations: [], shares: [
+      { state: 'active', version: 1, shareId: 'new', updatedAt: Date.now() },
+      { state: 'active', version: 1, shareId: 'future', updatedAt: Date.now() + 86_400_000 },
+      { state: 'active', version: 1, shareId: 'missing' },
+    ] };
+    f.data.device.list = ['owned'];
+    f.data.share.byDevice = { owned: row };
+    f.sharing.listDevice.mockResolvedValue(row);
+    f.page.ionViewDidEnter();
+    try {
+      await vi.advanceTimersByTimeAsync(20_000);
+      expect(f.sharing.listDevice).toHaveBeenCalledTimes(4);
+      await vi.advanceTimersByTimeAsync(19_999);
+      expect(f.sharing.listDevice).toHaveBeenCalledTimes(4);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(f.sharing.listDevice).toHaveBeenCalledTimes(5);
+      expect(f.notices.showToast).not.toHaveBeenCalled();
+    } finally { f.page.ngOnDestroy(); vi.useRealTimers(); }
+  });
+
   it('checks only visible active owner grants on missed revocation and stops after the last member', async () => {
     vi.useFakeTimers();
     const f = fixture(), service = new DeviceV2SharingService({} as any, { active: f.active } as any);
@@ -1199,6 +1248,26 @@ describe('ShareManagerPage input and inventory', () => {
     expect(f.page.loadError).toBe('');
     expect(f.page.invitationError).toBe('');
     f.page.ngOnDestroy();
+  });
+
+  it('rechecks newly received access on the first tick without reloading invitations', async () => {
+    vi.useFakeTimers();
+    const f = fixture(), service = new DeviceV2SharingService({} as any, { active: f.active } as any);
+    f.sharing.watchOwnerChanges.mockImplementation(read => service.watchOwnerChanges(read));
+    const grant = { logicalDeviceId: 'lamp', share: { shareId: 'new', state: 'active', updatedAt: Date.now() } };
+    f.sharing.listReceived.mockResolvedValueOnce([grant]);
+    try {
+      f.page.tab = 'received';
+      f.page.ngOnInit(); f.page.ionViewWillEnter(); f.page.ionViewDidEnter();
+      await vi.advanceTimersByTimeAsync(4999);
+      expect(f.page.receivedDevices).toEqual([grant]);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(f.page.receivedDevices).toEqual([]);
+      await vi.advanceTimersByTimeAsync(30_000);
+      expect(f.sharing.listReceived).toHaveBeenCalledTimes(2);
+      expect(f.sharing.listPendingInvitations).toHaveBeenCalledOnce();
+      expect(f.sharing.listDevice).not.toHaveBeenCalled();
+    } finally { f.page.ngOnDestroy(); vi.useRealTimers(); }
   });
 
   it('detects a missed revocation on the second tick, keeps inbox pagination and stops on empty', async () => {
