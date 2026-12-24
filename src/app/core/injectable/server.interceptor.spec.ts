@@ -159,13 +159,45 @@ describe('ServerInterceptor', () => {
     for (const secret of ['PRIVATE_', 'old-access', 'old-refresh', API.BASE_URL]) expect(text).not.toContain(secret);
   });
 
+  it.each(['response', 'error'] as const)('ends HTTP %s timing before a slow downstream observer', async outcome => {
+    const before = (await collectFeedbackDiagnosticSnapshot()).events.at(-1)?.sequence ?? 0;
+    let clock = 0;
+    vi.spyOn(performance, 'now').mockImplementation(() => clock);
+    const observed = vi.fn(() => {
+      // Advance only the clock: no real blocking, network or timer delay.
+      clock = outcome === 'response' ? 5060 : 10026;
+    });
+    const url = 'i18n/en/en.json';
+    http.get(url).subscribe({ next: observed, error: observed });
+    const request = httpTesting.expectOne(url);
+    clock = 363;
+    if (outcome === 'response') request.flush({ title: 'Synthetic translation' });
+    else request.flush({}, { status: 503, statusText: 'Unavailable' });
+    expect(observed).toHaveBeenCalledOnce();
+    expect(clock).toBe(outcome === 'response' ? 5060 : 10026);
+    const snapshot = await collectFeedbackDiagnosticSnapshot();
+    const events = snapshot.events.filter(row => row.sequence > before && row.kind === 'http');
+    expect(events).toHaveLength(1); // finalize must not add a cancellation after either terminal event.
+    expect(events[0]).toMatchObject({
+      endpoint: 'external', method: 'GET', durationMs: 363,
+      status: outcome === 'response' ? 200 : 503,
+      code: outcome === 'response' ? 'HTTP_RESPONSE' : 'HTTP_ERROR',
+    });
+  });
+
   it('records cancellation separately from a completed response', async () => {
+    const before = (await collectFeedbackDiagnosticSnapshot()).events.at(-1)?.sequence ?? 0;
+    let clock = 0;
+    vi.spyOn(performance, 'now').mockImplementation(() => clock);
     const url = API.BASE_URL + '/api/v2/devices/private-id/tasks';
     const subscription = http.get(url).subscribe();
     const request = httpTesting.expectOne(url);
+    clock = 363;
     subscription.unsubscribe();
     expect(request.cancelled).toBe(true);
-    expect((await collectFeedbackDiagnosticSnapshot()).events.at(-1)).toMatchObject({ code: 'HTTP_CANCELLED', status: null });
+    const events = (await collectFeedbackDiagnosticSnapshot()).events.filter(row => row.sequence > before && row.kind === 'http');
+    expect(events).toHaveLength(1);
+    expect(events[0]).toMatchObject({ code: 'HTTP_CANCELLED', status: null, durationMs: 363 });
   });
 
   it('records a single final event for an authorized request recovered through token rotation', async () => {

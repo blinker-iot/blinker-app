@@ -152,24 +152,31 @@ export class ServerInterceptor implements HttpInterceptor {
     const source = this.interceptOwned(request, next);
     return defer(() => {
       const started = performance.now();
-      let status: number | null = null;
-      let outcome: 'response' | 'error' | 'cancelled' = 'cancelled';
+      let recorded = false;
+      const record = (outcome: 'response' | 'error' | 'cancelled', status: number | null = null) => {
+        if (recorded) return;
+        recorded = true;
+        const durationMs = performance.now() - started;
+        if (history !== feedbackHistoryVersion()) return;
+        try {
+          if (outcome === 'error' && status !== null && isGatewayUrl(request.url)) recordFeedbackFailure(status);
+          recordFeedbackHttpEvent({ url: request.url, method: request.method, status, durationMs, outcome });
+        } catch { /* Diagnostics must not change the request's result. */ }
+      };
       return source.pipe(
         tap({
-          next: result => { if (result instanceof HttpResponse) { status = result.status; outcome = 'response'; } },
+          // Record before forwarding: a subscriber may synchronously render a
+          // large response, and that work is not HTTP response latency.
+          next: result => { if (result instanceof HttpResponse) record('response', result.status); },
           error: error => {
-            outcome = 'error';
+            let status: number | null = null;
             try {
               status = error instanceof GatewayHttpError ? error.httpStatus : typeof error?.status === 'number' ? error.status : null;
             } catch { status = null; }
+            record('error', status);
           },
         }),
-        finalize(() => {
-          if (history !== feedbackHistoryVersion()) return;
-          if (outcome === 'error' && status !== null && isGatewayUrl(request.url)) recordFeedbackFailure(status);
-          recordFeedbackHttpEvent({ url: request.url, method: request.method, status,
-            durationMs: performance.now() - started, outcome });
-        }),
+        finalize(() => record('cancelled')),
       );
     });
   }
