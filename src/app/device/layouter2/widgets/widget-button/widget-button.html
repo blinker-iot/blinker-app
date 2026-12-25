@@ -28,6 +28,7 @@
         class="toggle-inner"
         [ngClass]="{'on':state=='on','off':state!='on'}"
       ></div>
+      <ng-content select=".toggle-glass-lens" />
     </div>
     @if (lstyle!=3) {
     <div class="content" overflow>{{t0}}</div>

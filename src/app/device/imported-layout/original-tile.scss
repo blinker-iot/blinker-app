@@ -125,41 +125,94 @@ fieldset:focus-within {
     .toggle-inner.off { right: calc(100% - 22px); }
   }
 }
-// A floating circular lens on the confirmed side. Only a State update
-// moves the switch across. No timer, speculative command or fake ACK.
-:host(.awaiting) fieldset, :host fieldset:enabled:active {
-  ::ng-deep widget-button.visual .toggle-inner {
-    background:
-      radial-gradient(ellipse 52% 26% at 42% 16%, rgba(255,255,255,.98), transparent 85%),
-      radial-gradient(circle at 48% 39%, rgba(255,255,255,.14) 35%, rgba(255,255,255,.72) 68%, rgba(255,255,255,.22) 74%);
-    -webkit-backdrop-filter: saturate(155%) blur(1px);
-    backdrop-filter: saturate(155%) blur(1px);
-    box-shadow: inset 0 1px 1px #fff, inset 0 -1px 2px rgba(20,63,91,.38),
-      inset 1px 0 2px #fff, 0 2px 5px rgba(13,39,57,.23);
-    transform: scale(1.22);
-    pointer-events: none;
+// The old layouter has two layers. The dot marks the real endpoint and the
+// travelling optical layer grows in depth around the same vertical centre.
+// Fit the legacy 42:26 height ratio to a circular 21px dot on a 45px rail.
+:host fieldset ::ng-deep widget-button.visual[data-flight] {
+  --travel: 20px;
+  --overshoot: -.4px;
+  --from-right: 1px;
+  --landing-left: -5.5px;
+  &.to-on {
+    --travel: -20px;
+    --overshoot: .4px;
+    --from-right: 21px;
+    --landing-left: 14.5px;
   }
+  .toggle-box { flex: none; overflow: visible; }
+  .toggle-inner { transition: none; }
+  .toggle-glass-lens {
+    display: block;
+    position: absolute;
+    z-index: 1;
+    pointer-events: none;
+    top: -5.5px;
+    left: var(--landing-left);
+    width: 34px;
+    height: 34px;
+    border-radius: 50%;
+    transform-origin: center;
+    will-change: transform, opacity;
+    box-shadow: inset 0 2px 1.5px rgba(255,255,255,.92),
+      inset 1.5px 0 1.5px rgba(63,178,255,.34),
+      inset -1.5px 0 1.5px rgba(255,166,55,.27),
+      inset 0 -2px 2px rgba(34,67,87,.18),
+      0 7px 14px rgba(24,52,70,.1);
+    -webkit-backdrop-filter: blur(1px) saturate(120%);
+    backdrop-filter: blur(1px) saturate(120%);
+    @supports (backdrop-filter: url(#bl-original-switch-refraction)) {
+      backdrop-filter: url(#bl-original-switch-refraction);
+    }
+  }
+  &[data-flight='outbound'] {
+    .toggle-inner {
+      right: var(--from-right);
+      animation: dot-lift 750ms cubic-bezier(.45, 0, .2, 1) both;
+    }
+    .toggle-glass-lens { animation: glass-cross 750ms cubic-bezier(.45, 0, .2, 1) both; }
+  }
+  &[data-flight='landing'], &[data-flight='return'] {
+    .toggle-inner { animation: dot-land 633ms cubic-bezier(.65, 0, .35, 1) both; }
+    .toggle-glass-lens { animation: glass-land 633ms cubic-bezier(.65, 0, .35, 1) both; }
+  }
+  &[data-flight='return'] .toggle-glass-lens { animation-name: glass-return; }
 }
-:host(.awaiting) fieldset ::ng-deep widget-button.visual .toggle-inner::after {
-  content: '';
-  position: absolute;
-  top: 2px;
-  bottom: 2px;
-  left: 2px;
-  right: 2px;
-  border-radius: 50%;
-  border: 1.5px solid transparent;
-  border-top-color: white;
-  border-right-color: #3888c6;
-  animation: lens-orbit .85s linear infinite;
+@keyframes dot-lift {
+  0% { opacity: .92; }
+  18% { opacity: .62; }
+  52% { opacity: .18; }
+  84%, 100% { opacity: 0; }
 }
-@keyframes lens-orbit { to { transform: rotate(1turn); } }
+@keyframes dot-land {
+  0% { opacity: 0; }
+  46% { opacity: .22; }
+  78% { opacity: .64; }
+  100% { opacity: 1; }
+}
+@keyframes glass-cross {
+  0% { opacity: .08; transform: translate3d(var(--travel), 0, 0) scale(.618); }
+  18% { opacity: .38; transform: translate3d(calc(var(--travel) * .9333), 0, 0) scale(.83); }
+  52% { opacity: .82; transform: translate3d(calc(var(--travel) * .5), 0, 0) scale(.96); }
+  84%, 100% { opacity: 1; transform: translate3d(0, 0, 0) scale(1); }
+  92% { transform: translate3d(var(--overshoot), 0, 0) scale(1.018); }
+}
+@keyframes glass-land {
+  0% { opacity: 1; transform: scale(1); }
+  46% { opacity: .78; }
+  78% { opacity: .36; }
+  100% { opacity: 0; transform: scale(.618); }
+}
+@keyframes glass-return {
+  0% { opacity: 1; transform: translate3d(0, 0, 0) scale(1); }
+  100% { opacity: 0; transform: translate3d(var(--travel), 0, 0) scale(.618); }
+}
 @media (prefers-reduced-motion: reduce) {
-  :host fieldset ::ng-deep widget-button.visual .toggle-box,
-  :host fieldset ::ng-deep widget-button.visual .toggle-inner {
-    transition: none;
-    transform: none !important;
-    &::after { animation: none !important; }
+  :host fieldset ::ng-deep widget-button.visual {
+    .toggle-box, .toggle-inner { transition: none !important; }
+    &[data-flight] .toggle-inner { animation: none !important; }
+    &[data-flight='outbound'] .toggle-inner.on { right: 1px; }
+    &[data-flight='outbound'] .toggle-inner.off { right: 21px; }
+    &[data-flight] .toggle-glass-lens { animation: none !important; display: none; }
   }
 }
 :host fieldset:enabled:active ::ng-deep widget-button.visual .action {

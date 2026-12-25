@@ -18,6 +18,7 @@ import {
 
 import { CommonModule } from '@angular/common';
 import { Platform, NavController } from '@ionic/angular/standalone';
+import { OriginalSwitchOpticsComponent } from './device/imported-layout/original-switch-optics';
 import { IonApp, IonRouterOutlet } from '@ionic/angular/standalone';
 import { UserService } from 'src/app/core/services/user.service';
 import { ViewService } from './core/services/view.service';
@@ -46,6 +47,7 @@ import { MessageService } from './sections/message/message.service';
   imports: [
     CommonModule,
     IonApp,
+    OriginalSwitchOpticsComponent,
     IonRouterOutlet,
     BTipComponent,
     BToastComponent,

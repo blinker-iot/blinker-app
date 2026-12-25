@@ -1,4 +1,5 @@
-import { ChangeDetectionStrategy, Component, DoCheck, EventEmitter, Input, Output } from '@angular/core';
+import { ChangeDetectionStrategy, Component, DoCheck, OnDestroy, EventEmitter, Input, Output } from '@angular/core';
+import { OriginalSwitchMotion } from './original-switch-motion';
 import { OriginalHistoryComponent, type ChartLookup, type ChartSeries } from './original-history';
 import { NativeService } from '../../core/services/native.service';
 import { LayouterService } from '../layouter.service';
@@ -100,7 +101,9 @@ function chartSeries(w: OriginalWidget) {
   templateUrl: './original-tile.html',
   styleUrls: ['./original-tile.scss'],
 })
-export class OriginalTileComponent implements DoCheck {
+export class OriginalTileComponent implements DoCheck, OnDestroy {
+  readonly motion = new OriginalSwitchMotion();
+  @Input() awaiting = false;
   @Input({ required: true }) widget!: OriginalWidget;
   @Input() value: unknown;
   @Input() endpoint?: DeviceUiEndpoint;
@@ -150,7 +153,7 @@ export class OriginalTileComponent implements DoCheck {
     const w = this.widget;
     // The layout editor changes individual properties on the same widget.
     // Observe just the consumed scalars, never serialize a whole imported record.
-    const inputs = [this.value, this.interactive, this.controlScope, w?.type, w?.key, w?.lstyle, w?.cols, w?.['t0'],
+    const inputs = [this.value, this.interactive, this.awaiting, this.controlScope, w?.type, w?.key, w?.lstyle, w?.cols, w?.['t0'],
       w?.['t1'], w?.['tex'], w?.['text'], w?.['mode'], w?.['swi'], w?.['switch'],
       w?.['min'], w?.['max'], w?.['step'], w?.['clr'], w?.['col'], w?.['color'],
       w?.['val'], w?.['value'], w?.['ico'], w?.['icon'], w?.['align'], w?.['size'], w?.['uni'], w?.['unit'],
@@ -217,8 +220,9 @@ export class OriginalTileComponent implements DoCheck {
     // bounds should update the existing preview instead of replacing it.
     // A focused native input may fire change while Angular removes it. Its
     // handler compares the captured binding to this one before touching state.
-    const id = this.enabled ? JSON.stringify([this.type, key, field?.id, field?.key, field?.manifestKind, field?.manifestType,
+    const identity = this.enabled || this.awaiting ? JSON.stringify([this.type, key, field?.id, field?.key, field?.manifestKind, field?.manifestType,
       mode, this.min, this.max, this.step, this.numericInput, this.controlScope]) : '';
+    const id = this.enabled ? identity : '';
     if (this.binding.id !== id) this.binding = { id };
     const clr = this.textColor ?? defaultColor(w);
     this.color = rgb(this.value) ?? rgb(w?.['val']) ?? clr;
@@ -257,6 +261,8 @@ export class OriginalTileComponent implements DoCheck {
       swi: this.on ? 'on' : 'off', mode,
     };
     this.readingValue = this.display.val;
+    const movingSwitch = this.type === 'btn' && this.toggle && (this.display.lstyle === 1 || this.display.lstyle === 3);
+    this.motion.sync(movingSwitch && identity ? identity + ':' + this.display.lstyle : '', this.on, this.awaiting);
     if (this.binding.draft !== undefined) this.display.val = this.binding.draft;
     this.readingLength = this.type === 'num' ? String(widgetNumberReading(this.readingValue)).length : 0;
     this.gaugeArc = this.type === 'num' ? gaugeArcs[this.display.lstyle] ?? '' : '';
@@ -278,8 +284,12 @@ export class OriginalTileComponent implements DoCheck {
     return this.display.val === '—' ? 0 : Math.min(100, Math.max(0, this.rangePercent));
   }
 
+  ngOnDestroy(): void { this.motion.reset(); }
+
   press(): void {
-    if (this.enabled && this.type === 'btn') this.tileCommand.emit(this.toggle ? !this.on : null);
+    if (!this.enabled || this.awaiting || this.type !== 'btn') return;
+    this.motion.commit();
+    this.tileCommand.emit(this.toggle ? !this.on : null);
   }
 
   editNumber(): void {

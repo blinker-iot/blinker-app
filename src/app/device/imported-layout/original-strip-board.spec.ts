@@ -21,6 +21,64 @@ describe('real original board with eight strip switches', () => {
     expect(globalSend).not.toHaveBeenCalled(); expect(vibrate).not.toHaveBeenCalled();
   });
 
+  it.each([1, 3])('keeps the same circular lens through dispatch and lands on the reported state (style %i)', style => {
+    vi.useFakeTimers();
+    try {
+      const c = cell({ index: 0, widget: {
+        type: 'btn', key: 'b4', t0: '4', t1: '文本2', mode: 1, lstyle: style, x: 0, y: 0, cols: 2, rows: 2,
+      } });
+      const field = { id: 4, key: 'b4', role: 'property', valueType: 'boolean', readable: true,
+        writable: true, notifies: true, value: false } satisfies DeviceUiEndpoint;
+      const set = (name: string, value: unknown) => { fixture.componentRef.setInput(name, value); fixture.detectChanges(); };
+      const commands = vi.fn();
+      fixture.componentInstance.command.subscribe(commands);
+      set('cells', [c]); set('endpoints', [field]); set('enabled', () => true);
+      const root = fixture.nativeElement as HTMLElement;
+      const face = () => root.querySelector<HTMLButtonElement>('button.face')!;
+      const lens = () => root.querySelector('widget-button.visual .toggle-box .toggle-glass-lens');
+      const phase = () => root.querySelector('widget-button.visual')!.getAttribute('data-flight');
+      const advance = (ms: number) => { vi.advanceTimersByTime(ms); fixture.detectChanges(); };
+      const original = face();
+      original.dispatchEvent(new MouseEvent('pointerdown', {button: 0}));
+      fixture.detectChanges();
+      const glass = lens();
+      expect(glass).not.toBeNull();
+      expect(commands).not.toHaveBeenCalled();
+      expect(phase()).toBe('outbound');
+      advance(320);
+      original.dispatchEvent(new MouseEvent('pointerup'));
+      original.click();
+      expect(commands).toHaveBeenCalledExactlyOnceWith({ item: c, value: true });
+      set('pending', new Set(['b4']));
+      expect(lens()).toBe(glass);
+      expect(face()).not.toBe(original);
+      original.click(); face().click();
+      advance(1600);
+      expect(phase()).toBe('outbound');
+      expect(face().getAttribute('aria-pressed')).toBe('false');
+      expect(root.querySelector('[role=status]')?.classList.contains('lens')).toBe(true);
+      set('endpoints', [{...field, value: true}]);
+      expect(phase()).toBe('landing');
+      expect(lens()).toBe(glass);
+      set('pending', new Set());
+      expect(face().getAttribute('aria-pressed')).toBe('true');
+      advance(634);
+      expect(lens()).toBeNull();
+      expect(root.textContent).not.toMatch(/发送中|文本2/);
+      expect(commands).toHaveBeenCalledTimes(1);
+      face().click(); set('pending', new Set(['b4']));
+      expect(commands).toHaveBeenLastCalledWith({item: c, value: false});
+      expect(root.querySelector('widget-button')!.classList.contains('to-on')).toBe(false);
+      set('pending', new Set());
+      advance(841);
+      expect(phase()).toBe('return');
+      expect(face().getAttribute('aria-pressed')).toBe('true');
+      advance(634);
+      expect(lens()).toBeNull();
+      expect(commands).toHaveBeenCalledTimes(2);
+    } finally { vi.useRealTimers(); }
+  });
+
   it('renders live unmatched print values as escaped text and clears the monitor on a device change', () => {
     const debug = cell({ index: 0, widget: { type: 'deb', key: 'debug', x: 0, y: 0, cols: 8, rows: 3, lstyle: 0 } });
     fixture.componentRef.setInput('cells', [debug]);

@@ -59,6 +59,31 @@ describe('imported original Blinker tiles', () => {
     return { fixture, host: fixture.nativeElement as HTMLElement, command, widget, set };
   }
 
+  it('cancels touch previews, drops late updates on a route switch and never treats timers as State', () => {
+    vi.useFakeTimers();
+    try {
+      const t = render('btn', { mode: 1, lstyle: 1 }, false, true);
+      const lens = () => t.host.querySelector('.toggle-glass-lens');
+      const old = t.host.querySelector<HTMLButtonElement>('button.face')!;
+      old.dispatchEvent(new MouseEvent('pointerdown')); t.fixture.detectChanges();
+      expect(lens()).not.toBeNull();
+      old.dispatchEvent(new MouseEvent('pointercancel')); t.fixture.detectChanges();
+      expect(lens()).toBeNull();
+      expect(t.command).not.toHaveBeenCalled();
+      old.click();
+      t.set('awaiting', true); t.set('interactive', false);
+      expect(lens()).not.toBeNull();
+      t.set('controlScope', 'different device');
+      expect(lens()).toBeNull();
+      t.set('awaiting', false); t.set('interactive', true);
+      old.click();
+      vi.advanceTimersByTime(5000); t.fixture.detectChanges();
+      expect(t.command).toHaveBeenCalledExactlyOnceWith(true);
+      expect(t.host.querySelector('button.face')!.getAttribute('aria-pressed')).toBe('false');
+      expect(lens()).toBeNull();
+    } finally { vi.useRealTimers(); }
+  });
+
   it('shows a read-only Dashboard slider with live data but never treats a pasted reading as current', () => {
     const t = render('sli', { dir: 'x', t0: '测试', clr: '#389BEE', min: 0, max: 100, val: 77 }, undefined, true);
     const field = { id: 1, key: 'lamp', role: 'property', valueType: 'integer', readable: true, writable: true,

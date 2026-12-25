@@ -7,7 +7,7 @@
     <gridster-item [attr.aria-busy]="busy ? 'true' : null" [item]="drawing[$index]" [attr.data-key]="w.key"
       [class.spacer]="(!editing || !showKeys) && isSpacer(w)"
       [class.translucent]="w.bg === 1" [class.transparent]="background(w) === 2" [class.round]="w.bg === 3">
-      <app-original-tile [class.awaiting]="busy" [chartLookup]="chartLookup" [chartEditing]="editing" [widget]="w" [endpoint]="target" [value]="w.type === 'deb' ? monitor : target?.readable ? target?.value : undefined"
+      <app-original-tile [class.awaiting]="busy" [awaiting]="busy && !offline" [chartLookup]="chartLookup" [chartEditing]="editing" [widget]="w" [endpoint]="target" [value]="w.type === 'deb' ? monitor : target?.readable ? target?.value : undefined"
         [interactive]="!busy && !editing && !!enabled && enabled(w, target)" [controlScope]="controlScope"
         (tileCommand)="!busy && !editing && enabled && enabled(w, target) && command.emit({item, value: $event})" />
       @if (editing) {

@@ -5,6 +5,26 @@
     <div class="header"><span>Monitor</span><span>只读</span></div>
     <div class="display" tabindex="0">{{ monitor || '暂无调试数据' }}</div>
   </div>
+} @else if (type === 'btn') {
+  <!-- Retire stale click handlers when busy or rebound. Keep the same visual
+       mounted across command dispatch and the device's State response. -->
+  <fieldset [disabled]="!enabled" [attr.inert]="enabled ? null : ''" [attr.aria-label]="label || widget.key">
+    <widget-button class="visual" inert aria-hidden="true" [widget]="display" [device]="displayDevice" [isDemo]="true"
+      [attr.data-flight]="motion.phase()" [class.to-on]="motion.toOn">
+      @if (motion.phase()) {
+        <span class="toggle-glass-lens"></span>
+      }
+    </widget-button>
+    @for (target of [binding]; track target.id) {
+      <button class="face" type="button" [disabled]="!enabled" [attr.aria-label]="label"
+        [attr.aria-pressed]="toggle ? on : null"
+        (pointerdown)="target === binding && motion.preview($event)"
+        (pointerup)="target === binding && motion.release($event)"
+        (pointercancel)="target === binding && motion.release($event)"
+        (pointerleave)="target === binding && motion.release($event)"
+        (click)="target === binding && press()"></button>
+    }
+  </fieldset>
 } @else {
 @for (target of [binding]; track target.id) {
   <fieldset [disabled]="!enabled" [attr.inert]="enabled ? null : ''" [attr.aria-label]="label || widget.key"
@@ -37,11 +57,6 @@
         }
         <widget-number #number [widget]="display" [device]="displayDevice" [isDemo]="true" />
         @if (display.lstyle >= 4) { <strong class="gauge-value">{{ number.value }}</strong> }
-      }
-      @case ('btn') {
-        <widget-button class="visual" inert aria-hidden="true" [widget]="display" [device]="displayDevice" [isDemo]="true" />
-        <button class="face" type="button" [disabled]="!enabled" [attr.aria-label]="label"
-          [attr.aria-pressed]="toggle ? on : null" (click)="target === binding && press()"></button>
       }
       @case ('sli') {
         <div class="dashboard-slider" [class.vertical]="widget['dir'] === 'y'"
