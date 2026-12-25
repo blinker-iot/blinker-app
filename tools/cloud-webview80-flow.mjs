@@ -1304,11 +1304,15 @@ try {
     const detail = 'app-legacy-device-migration:not(.ion-page-hidden)';
     const info = detail + ' .device-info:not([hidden])';
     const title = first.snapshot.displayName;
-    const picked = 'ion-modal .sheet a.source';
+    const migrationScreens = checked(fs.mkdtempSync(path.join(cache, 'webview80-migration-screens-')));
+    result.migrationScreens = migrationScreens;
     const oldBoard = detail + ' .device-box > app-original-board';
     result.step = 'migration profile';
     await tap('ion-tab-button[tab=profile]');
     await tap('.profile-menu-group button .fa-file-import');
+    await page.waitForFunction(() => document.querySelector('.wizard input[name=phone]')
+      || document.querySelector('.import-another'));
+    if (await page.$('.import-another')) await tap('.import-another');
     await waitVisible('.wizard input[name=phone]');
     await waitText('.migration-title', '点灯2.0旧版设备迁入');
     await waitText('.wizard .destination', '迁入到');
@@ -1317,27 +1321,45 @@ try {
     await page.type('.wizard input[name=phone]', '10000000000');
     await page.type('.wizard input[name=password]', 'fixture-only');
     await tap('.wizard button[type=submit]');
-    result.step = 'choose one of two synced sources';
-    await waitText('.wizard h1', '已保存');
-    await tap('.wizard button.primary');
-    await waitText(picked, title);
-    assert.equal((await page.$$(picked)).length, 2);
-    await tap(picked + '[href$="' + first.sourceId + '"]');
-    await waitVisible('.theme-options');
-    await page.waitForFunction(() => !document.querySelector('ion-modal .sheet'));
-    assert.equal(await page.$eval('.theme-options input:checked', el => el.value), 'legacy');
+    result.step = 'choose one theme for every imported source';
+    await waitVisible('.wizard .theme-options');
+    assert.equal(await page.$('ion-modal .sheet a.source'), null);
     assert.equal(await page.$eval('.steps li:nth-child(4)', el => el.getAttribute('aria-current')), 'step');
-    await tap('.theme-options label:nth-of-type(2)');
-    assert.equal(await page.$eval('.theme-options input:checked', el => el.value), 'modern');
-    await tap('.theme-options label:first-of-type');
+    const checkTheme = async value => {
+      assert.equal(await page.$eval('.wizard .theme-options input:checked', el => el.value), value);
+      for (const kind of ['home', 'device']) {
+        await waitVisible('.theme-previews [data-preview="' + kind + '"]');
+      }
+      assert.equal((await page.$$('.theme-previews [data-preview]')).length, 2);
+      assert.equal(await page.$eval('.theme-previews', el => el.classList.contains('classic')), value === 'legacy');
+      assert.equal((await page.$$('.theme-previews .mock-card span')).length, value === 'legacy' ? 0 : 4);
+    };
+    await checkTheme('legacy');
+    await tap('.wizard .theme-options label:nth-of-type(2)');
+    await checkTheme('modern');
+    await page.screenshot({ path: path.join(migrationScreens, 'migration-modern.png') });
+    await tap('.wizard .theme-options label:first-of-type');
+    await checkTheme('legacy');
+    await page.screenshot({ path: path.join(migrationScreens, 'migration-step4.png') });
     await tap('.wizard button.primary');
+    await page.waitForFunction(() => location.pathname === '/home/device');
+    await waitText(source, title);
+    await waitText(source, second.snapshot.displayName);
+    assert.equal(stats.preview, 1);
+    assert.equal(stats.sync, 1);
+    assert.equal(stats.create, 0);
+    await page.screenshot({ path: path.join(migrationScreens, 'migration-home.png') });
+    await tap(source + '[href$="' + first.sourceId + '"]');
     result.step = 'original layout from wizard';
     const waitForOriginal = () => migrateBlank
       ? waitText(detail + ' .device-box', '这里还没有组件') : waitText(oldBoard, '旧版温度');
     await waitForOriginal();
     assert.equal(stats.create, 0);
+    await waitVisible(detail + ' .get-key');
+    await page.screenshot({ path: path.join(migrationScreens, 'migration-pending.png') });
     await tap(detail + ' button.more');
     await waitText(detail + ' .original-menu', '获取网络接入授权码');
+    assert.doesNotMatch(await page.$eval(detail + ' .original-menu', el => el.innerText), /切换旧版\s*2\.0/);
     await tap(detail + ' .original-menu button:last-child');
     await waitText(info, '设备资料');
     result.step = 'paste, cancel and preview a ZIPSON layout inside device info';
@@ -1621,9 +1643,7 @@ try {
     await waitForSavedCaption(oldBoard);
     await tap(detail + ' ion-back-button');
     result.step = 'return home after picking a theme';
-    await waitText('.wizard h1', '已保存');
-    await tap(detail + ' ion-back-button');
-    await tap('ion-tab-button[tab=device]');
+    await page.waitForFunction(() => location.pathname === '/home/device');
     await waitText(source, title);
     await waitText(source, second.snapshot.displayName);
     await waitText('.device-count', '共 3 个设备');
