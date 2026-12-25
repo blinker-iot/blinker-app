@@ -3,6 +3,7 @@ import { ComponentFixture, TestBed } from '@angular/core/testing';
 import { NavigationEnd, NavigationStart, Router } from '@angular/router';
 import { BehaviorSubject, Subject } from 'rxjs';
 import { DataService } from '../../../core/services/data.service';
+import { homeCardStyle, saveHomeCardStyle } from '../../../core/services/home-card-style';
 import { DeviceUiPort } from '../../../core/device-v2/device-ui.port';
 import { DeviceCardEditor } from '../../device-card-editor.service';
 import { DeviceCardControl } from '../../device-card-control.service';
@@ -291,6 +292,27 @@ describe('device list edit interactions (production list template and editor; So
     card.control.emit(intent); expect(send).not.toHaveBeenCalled();
     editor.cancel(); active.next(false); fixture.detectChanges();
     card.control.emit(intent); expect(send).not.toHaveBeenCalled(); expect(writes).not.toHaveBeenCalled();
+  });
+
+  it('rejects a late control after switching to 2.0 and restores the saved 3.0 layout and controls', () => {
+    const before = homeCardStyle();
+    const card = fixture.debugElement.query(By.directive(CardStub)).componentInstance as CardStub;
+    const intent: HomeCardControlIntent = { binding: { key: 'power', kind: 0, type: 0, mode: 'toggle' },
+      manifestFingerprint: 'manifest', stateRevision: 1, stateFresh: true };
+    try {
+      vi.spyOn(editor, 'layoutOverride').mockReturnValue('wide');
+      saveHomeCardStyle('classic');
+      card.control.emit(intent); // Previous frame, before the DOM and child inputs have updated.
+      fixture.detectChanges();
+      expect(send).not.toHaveBeenCalled();
+      expect(card.controlsEnabled).toBe(false);
+      expect(first().classList.contains('wide-device')).toBe(false);
+      saveHomeCardStyle('modern'); fixture.detectChanges();
+      expect(first().classList.contains('wide-device')).toBe(true);
+      expect(card.controlsEnabled).toBe(true);
+      card.control.emit(intent);
+      expect(send).toHaveBeenCalledExactlyOnceWith('a', intent);
+    } finally { saveHomeCardStyle(before); }
   });
 
   it('locks swipe and refresh only during the control gesture, releasing them on background', () => {

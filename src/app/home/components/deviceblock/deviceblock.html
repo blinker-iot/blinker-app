@@ -1,3 +1,4 @@
+@let classic = classicHome;
 @let readings = automaticMetrics;
 @let compact = linkedReading;
 @let power = linkedPower;
@@ -18,7 +19,8 @@
     @let customImage = linkedImageOverride;
     <app-legacy-device-face [name]="displayName" [image]="customImage ? '' : art.image"
       [class.with-power]="!!power" [class.power-on]="powered"
-      [status]="statusText" [active]="status === 'ready' || status === 'reachable'">
+      [status]="classic ? classicStatus : statusText" [bluetooth]="classic && blePrimary"
+      [active]="status === 'ready' || status === 'reachable'">
       @if (customImage) {
         <b-device-img customArt [filename]="customImage"></b-device-img>
       }
@@ -36,14 +38,16 @@
       @if (device.config.isShared) {
         <i class="shared-device-badge fa-light fa-share-nodes" role="img" aria-label="别人共享的设备"></i>
       }
-      @if (showBleNearby) {
-        <span class="device-nearby" role="img" aria-label="蓝牙在附近，非当前控制通道" title="蓝牙在附近，非当前控制通道">
-          <i class="fa-brands fa-bluetooth-b" aria-hidden="true"></i><span>附近</span>
+      @if (!classic) {
+        @if (showBleNearby) {
+          <span class="device-nearby" role="img" aria-label="蓝牙在附近，非当前控制通道" title="蓝牙在附近，非当前控制通道">
+            <i class="fa-brands fa-bluetooth-b" aria-hidden="true"></i><span>附近</span>
+          </span>
+        }
+        <span class="device-status" role="img" [attr.aria-label]="statusText" [attr.title]="statusText">
+          <i [class]="'device-state-icon ' + transportIcon" aria-hidden="true"></i>
         </span>
       }
-      <span class="device-status" role="img" [attr.aria-label]="statusText" [attr.title]="statusText">
-        <i [class]="'device-state-icon ' + transportIcon" aria-hidden="true"></i>
-      </span>
     </app-legacy-device-face>
   } @else {
   <header class="device-heading">
@@ -76,7 +80,7 @@
         <span class="device-empty-status" aria-hidden="true">{{ statusText }}</span>
       </footer>
     }
-  } @else if (!compact && readings.length) {
+  } @else if (!classic && !compact && readings.length) {
     <aside class="device-extension" [class.stale]="stale"
       [attr.aria-label]="stale ? '设备数据，缓存状态' : '设备数据'">
       @if (!cardFace) { <span class="reading-status">{{ statusText }}@if (stale) { · 缓存 }</span> }
@@ -90,7 +94,7 @@
         }
       </div>
     </aside>
-  } @else if (!compact && (!cardFace || editing || visibleMetrics.length || hasMore)) {
+  } @else if (!classic && !compact && (!cardFace || editing || visibleMetrics.length || hasMore)) {
   @let hint = dataHint;
   @if (cardFace && !power && hint?.cached) { <span class="linked-cache">缓存</span> }
   <footer class="device-metrics" [class.stale]="stale"

@@ -9,6 +9,7 @@ import { DeviceblockListComponent } from '../deviceblock-list/deviceblock-list';
 import type { LegacyImportRecord } from '../../../core/model/legacy-import.model';
 import { GatewayHttpError, type DeviceKeyLogicalDevice } from '../../../core/model/response.model';
 import { DataService } from '../../../core/services/data.service';
+import { homeCardStyle, saveHomeCardStyle } from '../../../core/services/home-card-style';
 import { ImageService } from '../../../core/services/image.service';
 import { LegacyImportService } from '../../../core/services/legacy-import.service';
 import { UserService } from '../../../core/services/user.service';
@@ -129,6 +130,54 @@ async function render(deviceCount = 2, grouped = false, first: Partial<DeviceKey
 
 describe('registered imports in the home device list', () => {
   afterEach(() => { TestBed.resetTestingModule(); vi.unstubAllGlobals(); vi.restoreAllMocks(); });
+
+  it('keeps ordinary, registered and pending source routes while hiding all readings on 2.0', async () => {
+    const f = await render();
+    const before = homeCardStyle();
+    const pending = { ...linked, sourceId: '2'.repeat(24), logicalDeviceId: undefined };
+    try {
+      f.records.next([linked, pending]);
+      saveHomeCardStyle('classic'); await f.settle();
+      expect(f.count()).toBe('共 3 个设备');
+      expect(f.root.querySelectorAll('app-legacy-device-face')).toHaveLength(3);
+      expect(f.root.querySelector('.device-metric,.device-extension,.device-metrics,.device-control')).toBeNull();
+      expect(f.card().querySelector('img.device-art')?.getAttribute('src')).toBe(illustration);
+      expect(f.card('device-b').querySelector('img.device-art')?.getAttribute('src')).toContain('diyarduino.png');
+      expect(f.root.querySelector('a.source')?.getAttribute('href')).toContain(pending.sourceId);
+      expect(f.root.querySelector('a.source .device-type')).toBeNull();
+      f.card().click(); f.card('device-b').click();
+      expect(f.navigate.mock.calls.map(([path]) => path)).toEqual([['/device', 'device-a'], ['/device', 'device-b']]);
+      expect(f.control).not.toHaveBeenCalled();
+      saveHomeCardStyle('modern'); await f.settle();
+      expect(f.card().querySelector('.linked-reading')?.textContent).toContain('23');
+      expect(f.card('device-b').querySelector('.device-extension')?.textContent).toContain('23');
+      expect(f.root.querySelector('a.source .device-type')).not.toBeNull();
+    } finally { saveHomeCardStyle(before); }
+  });
+
+  it('keeps grouped BLE navigation and room sorting without opening 3.0 card settings on 2.0', async () => {
+    const f = await render(2, true);
+    const before = homeCardStyle();
+    try {
+      saveHomeCardStyle('classic');
+      f.records.next([{ ...linked, logicalDeviceId: 'device-b' }]); await f.settle();
+      expect(f.count()).toBe('共 1 个设备');
+      expect(f.card().querySelector('img.device-art')?.getAttribute('src')).toBe(illustration);
+      expect(f.card().querySelector('.device-metric,.device-extension,.device-metrics')).toBeNull();
+      f.root.querySelector<HTMLButtonElement>('button.registered-ble')!.click();
+      expect(f.navigate).toHaveBeenCalledExactlyOnceWith(['/device', 'device-b']);
+      await f.swipe(f.card(), 240, 80);
+      expect(f.card().querySelector('.device-metric,.device-extension,.device-metrics')).toBeNull();
+      expect(f.root.querySelector('button.registered-ble')).toBeNull();
+      f.card().dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true }));
+      await f.settle();
+      expect(f.editor.editing()).toBe(true);
+      f.card().click(); await f.settle();
+      expect(f.editor.settingsId()).toBeFalsy();
+      expect(f.card().querySelector('.device-metric,[role="button"]')).toBeNull();
+      expect(f.control).not.toHaveBeenCalled();
+    } finally { saveHomeCardStyle(before); }
+  });
 
   it('places unconnected imported sources after the ordinary cards without reordering either list', async () => {
     const f = await render();

@@ -14,7 +14,13 @@
   gap: 12px;
   align-items: start;
 
-  > .deviceblock.wide-device {
+  &.classic {
+    padding: 0;
+    gap: 10px;
+  }
+
+  // The 3.0 width measurement is asynchronous. Switch grids in the same frame.
+  &:not(.classic) > .deviceblock.wide-device {
     grid-column: 1 / -1;
   }
 

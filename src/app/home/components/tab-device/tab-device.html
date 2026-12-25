@@ -65,7 +65,7 @@
     }
     @let emptyInventory = !deviceNum && !inventoryNotice;
     @if (deviceNum || includeImports) {
-    <div class="device-zone">
+    <div class="device-zone" [class.classic]="homeCardStyle() === 'classic'">
       <deviceblock-zone
         [roomid]="roomid"
         (roomidChange)="onRoomidChange($event)"

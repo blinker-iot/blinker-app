@@ -6,6 +6,7 @@ import { combineLatest, filter, map, startWith } from 'rxjs';
 import { LegacyDeviceCard, LegacyDeviceGrid } from '../../../core/components/legacy-device-card/legacy-device-card.component';
 import { legacyImportPath, type LegacyImportRecord } from '../../../core/model/legacy-import.model';
 import { DataService } from '../../../core/services/data.service';
+import { homeCardStyle } from '../../../core/services/home-card-style';
 import { LegacyImportService } from '../../../core/services/legacy-import.service';
 
 type HomeSource = LegacyImportRecord & { sourceOnly?: true };
@@ -26,9 +27,9 @@ type HomeSource = LegacyImportRecord & { sourceOnly?: true };
       </div>
     }
     @if (cards().length) {
-      <app-legacy-device-grid>
+      <app-legacy-device-grid [class.classic]="homeCardStyle() === 'classic'">
         @for (record of cards(); track path(record)) {
-          <a class="source" [legacyDeviceCard]="record" [routerLink]="path(record)"
+          <a class="source" [compact]="homeCardStyle() === 'classic'" [legacyDeviceCard]="record" [routerLink]="path(record)"
             [queryParams]="record.sourceOnly ? { view: 'source' } : null"></a>
         }
       </app-legacy-device-grid>
@@ -37,6 +38,7 @@ type HomeSource = LegacyImportRecord & { sourceOnly?: true };
   styles: [`
     :host { display: block; }
     app-legacy-device-grid { margin: 0 -7px 12px; padding-top: 10px; }
+    app-legacy-device-grid.classic { grid-template-columns: repeat(2, minmax(0, 1fr)); }
     .import-notice button { color: var(--ion-color-primary); }
     .import-notice { display: flex; align-items: center; justify-content: space-between; padding-inline: 10px;
       margin: 0 0 12px; min-height: 44px; color: var(--blinker-text-secondary); font-size: 14px; }
@@ -45,6 +47,7 @@ type HomeSource = LegacyImportRecord & { sourceOnly?: true };
   `],
 })
 export class LegacyImportCards implements OnInit {
+  readonly homeCardStyle = homeCardStyle;
   readonly state = signal<'loading' | 'ready' | 'retry' | 'denied'>('loading');
   readonly cards = toSignal(combineLatest([
     this.imports.records, this.data.deviceDataLoader.pipe(startWith(false)),

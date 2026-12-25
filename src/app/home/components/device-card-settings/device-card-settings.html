@@ -23,7 +23,7 @@
         <section aria-label="首页卡片单行预览" class="preview">
           <div class="preview-card" [class.wide]="draft.layout === 'wide'">
             @if (device(); as current) {
-              <deviceblock [device]="current" [wide]="draft.layout === 'wide'" [bindings]="draft.bindings"
+              <deviceblock [settingsPreview]="true" [device]="current" [wide]="draft.layout === 'wide'" [bindings]="draft.bindings"
                 [controlsEnabled]="false" (capacityChange)="previewColumns.set($event)"
                 (rangeCapacityChange)="previewRangeFits.set($event)"></deviceblock>
             }

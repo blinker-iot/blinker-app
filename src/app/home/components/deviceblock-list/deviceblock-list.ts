@@ -20,6 +20,7 @@ import {
 } from '@angular/router';
 import Sortable from 'sortablejs';
 import { DataService } from 'src/app/core/services/data.service';
+import { homeCardStyle } from 'src/app/core/services/home-card-style';
 import { DeviceRegistrationDirectoryService, type RegistrationAlternate } from 'src/app/core/services/device-registration-directory.service';
 import { registrationDirectoryEnabled } from 'src/app/configs/android-lab';
 import { DeviceUiPort } from 'src/app/core/device-v2/device-ui.port';
@@ -286,7 +287,10 @@ export class DeviceblockListComponent implements AfterViewInit, OnDestroy {
     this.setParentGesturesEnabled(true);
   }
 
+  get classicHome(): boolean { return homeCardStyle() === 'classic'; }
+
   cardWidthOverride(deviceId: string): boolean | undefined {
+    if (this.classicHome) return false;
     const layout = this.cardEditor.layoutOverride(deviceId);
 
     return layout === undefined ? undefined : layout === 'wide';
@@ -302,12 +306,12 @@ export class DeviceblockListComponent implements AfterViewInit, OnDestroy {
   }
 
   control(deviceId: string, intent: HomeCardControlIntent): void {
-    if (this.controlsEnabled && Date.now() >= this.suppressNavigationUntil) void this.cardControls.control(deviceId, intent);
+    if (!this.classicHome && this.controlsEnabled && Date.now() >= this.suppressNavigationUntil) void this.cardControls.control(deviceId, intent);
   }
 
   controlInteraction(active: boolean): void {
     this.cancelPress();
-    this.controlGesture = active && this.controlsEnabled;
+    this.controlGesture = active && !this.classicHome && this.controlsEnabled;
     this.syncInteraction();
   }
 
@@ -323,7 +327,9 @@ export class DeviceblockListComponent implements AfterViewInit, OnDestroy {
   }
 
   configureCard(deviceId: string, key?: string): void {
-    if (!this.isSorting && this.interactiveEditor && Date.now() >= this.suppressEditorClickUntil) this.cardEditor.openSettings(deviceId, key);
+    if (this.isSorting || !this.interactiveEditor || Date.now() < this.suppressEditorClickUntil) return;
+    if (this.classicHome) this.cardEditor.select(deviceId);
+    else this.cardEditor.openSettings(deviceId, key);
   }
 
   onPress(deviceId: string, event: PointerEvent): void {

@@ -24,6 +24,7 @@ import { LegacyImportCards } from './legacy-import-cards';
 import { LegacyCardIndex } from '../deviceblock-list/legacy-card-index';
 import { DeviceblockZone } from '../deviceblock-zone/deviceblock-zone';
 import { DataService } from '../../../core/services/data.service';
+import { homeCardStyle } from '../../../core/services/home-card-style';
 import { DeviceV2ShareInvitationService } from '../../../core/services/device-v2-share-invitation.service';
 import {
   consoleLinkUnavailable, openPastedInvitation, pastedShare, readPastedShare, type PastedShare,
@@ -63,6 +64,7 @@ import { environment } from 'src/environments/environment';
 })
 
 export class TabDeviceComponent implements OnInit {
+  readonly homeCardStyle = homeCardStyle;
   readonly messagesAvailable = environment.deployment.messages;
   private _roomid = -1;
   private addMenuLayoutFrame?: number;

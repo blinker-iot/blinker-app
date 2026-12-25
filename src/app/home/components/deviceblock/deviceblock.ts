@@ -46,11 +46,15 @@ const RANGE_KEYS = new Set(['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', '
 
 export class Deviceblock implements AfterViewInit {
   @Input() linkedArtwork?: LinkedArtwork;
+  @Input() settingsPreview = false;
+
+  // The device settings preview edits 3.0 bindings even when the home is in 2.0 mode.
+  get classicHome(): boolean { return !this.settingsPreview && homeCardStyle() === 'classic'; }
 
   // This is only a presentation choice. Never fabricate a migration record,
   // control binding, owner name, or route for an ordinary device.
   get cardFace() {
-    return this.linkedArtwork ?? (homeCardStyle() === 'classic' ? classicArtwork : undefined);
+    return this.linkedArtwork ?? (this.classicHome ? classicArtwork : undefined);
   }
   @ViewChild('cardElement') private cardElement?: ElementRef<HTMLElement>;
   private current?: BlinkerDevice;
@@ -177,7 +181,7 @@ export class Deviceblock implements AfterViewInit {
     if (!enabled) this.cancelRange();
     this._controlsEnabled = enabled;
   }
-  get controlsEnabled(): boolean { return this._controlsEnabled; }
+  get controlsEnabled(): boolean { return !this.classicHome && this._controlsEnabled; }
 
   @Input()
   set controlStates(states: Readonly<Record<string, HomeCardControlStatus>>) {
@@ -202,11 +206,12 @@ export class Deviceblock implements AfterViewInit {
   }
 
   get wide(): boolean {
+    if (this.classicHome) return false;
     return this.wideOverride ?? defaultDeviceCardLayout(this.current, this.bindings?.length ?? this.readings.length) === 'wide';
   }
 
   get automaticMetrics() {
-    if (this.editing || this.bindings !== undefined) return [];
+    if (this.classicHome || this.editing || this.bindings !== undefined) return [];
     return this.wide ? this.readings : this.readings.slice(0, 1);
   }
 
@@ -220,7 +225,7 @@ export class Deviceblock implements AfterViewInit {
   }
 
   get linkedReading() {
-    if (!this.cardFace || this.editing) return;
+    if (this.classicHome || !this.cardFace || this.editing) return;
     const automatic = this.automaticMetrics;
     if (automatic.length) return automatic.length === 1 ? automatic[0] : undefined;
     const { visible, hasMore } = this.row;
@@ -231,7 +236,7 @@ export class Deviceblock implements AfterViewInit {
   // A legacy image or a boolean in the manifest is never permission to add a switch.
   // Only restyle the single power control the owner already bound on this card.
   get linkedPower(): DeviceCardMetric | undefined {
-    if (!this.cardFace || this.editing || this.bindings?.length !== 1) return;
+    if (this.classicHome || !this.cardFace || this.editing || this.bindings?.length !== 1) return;
     const binding = this.bindings[0];
     if (binding?.mode !== 'toggle' || !['switch', 'power'].includes(binding.key)) return;
     const { visible, hasMore } = this.row;
@@ -284,6 +289,17 @@ export class Deviceblock implements AfterViewInit {
         || (this.connectivity.bleAccess === true && this.connectivity.bleNearby === true));
   }
 
+  get classicStatus(): string {
+    if (this.accessInvalidated) return this.statusText;
+    if (this.blePrimary) {
+      if (this.connectivity.bleAdapterEnabled === false) return '蓝牙不可用';
+      if (this.connectivity.bleState === 'ready') return '蓝牙已连接';
+      return this.connectivity.bleNearby ? '可连接' : '蓝牙设备';
+    }
+    if (this.status === 'ready' || this.status === 'reachable') return '在线';
+    return this.status === 'offline' ? '离线' : '状态未知';
+  }
+
   get statusText(): string {
     if (this.accessInvalidated) return '暂时无法访问';
     if (this.connectivity.activeTransport === 'lan') return this.canControl ? '局域网已同步' : '局域网已连接';
@@ -311,7 +327,7 @@ export class Deviceblock implements AfterViewInit {
     return '蓝牙未发现';
   }
 
-  get metrics() { return this.accessInvalidated ? [] : deviceCardMetrics(this.current, this.snapshot, this.bindings); }
+  get metrics() { return this.classicHome || this.accessInvalidated ? [] : deviceCardMetrics(this.current, this.snapshot, this.bindings); }
 
   get columns(): number { return deviceCardColumns(this.measuredWidth, this.wide, this.tileMinimum); }
   get rangeFits(): boolean { return deviceCardRangeFits(this.measuredWidth, this.columns); }
@@ -319,7 +335,7 @@ export class Deviceblock implements AfterViewInit {
   private get row() {
     const configured = this.bindings ?? this.current?.config.card?.metrics;
     return homeCardRow(this.metrics, this.columns, this.rangeFits,
-      !this.accessInvalidated && Array.isArray(configured) && configured.length > 4);
+      !this.classicHome && !this.accessInvalidated && Array.isArray(configured) && configured.length > 4);
   }
   get hasMore(): boolean { return this.row.hasMore; }
 
@@ -360,7 +376,7 @@ export class Deviceblock implements AfterViewInit {
   }
 
   configureMetric(event: Event, key?: string): void {
-    if (!this.editing || this.accessInvalidated) return;
+    if (this.classicHome || !this.editing || this.accessInvalidated) return;
     event.preventDefault();
     event.stopPropagation();
     this.configure.emit(key);
@@ -393,6 +409,7 @@ export class Deviceblock implements AfterViewInit {
 
   activateControl(metric: DeviceCardMetric, event: Event): void {
     this.stopControlEvent(event);
+    if (this.classicHome) return;
     if (this.editing) { this.configure.emit(metric.key); return; }
     if (!this.canInteract(metric)) return;
     this.control.emit({ binding: { ...metric.binding }, manifestFingerprint: this.snapshot?.manifestFingerprint ?? null,
@@ -569,7 +586,7 @@ export class Deviceblock implements AfterViewInit {
     return this.current?.cloudEnabled === false;
   }
 
-  private get blePrimary(): boolean {
+  get blePrimary(): boolean {
     return this.connectivity.activeTransport === 'ble';
   }
 
