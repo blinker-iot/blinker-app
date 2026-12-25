@@ -1,6 +1,6 @@
 // Offline smoke test for the unmodified cloud app in Chromium 80.
 // --switch-motion mounts the bundle's second, isolated original board with synthetic State inputs.
-// Usage: node tools/cloud-webview80-flow.mjs <managed build cache root> [relative browser directory] [--slow-start] [--original-history|--original-series|--widget-inputs|--paired-directory|--paired-ble-first|--first-device|--sharing-preview|--sharing-existing|--sharing-accepted|--sharing-paste|--sharing-paste-legacy|--sharing-paste-console|--sharing-pair|--sharing-pair-leave|--feedback-refresh|--feedback-recovery|--feedback-recovery-small|--catalog-offline|--sharing|--sharing-revoked|--alarm-repeat|--ai-preview|--ai-large|--ai-apply|--alarm-retry|--alarm|--alarm-shortcut|--alarm-scroll|--migration|--migration-gateway|--migration-blank|--migration-offline|--migration-blank-offline|--migration-background-offline]
+// Usage: node tools/cloud-webview80-flow.mjs <managed build cache root> [relative browser directory] [--slow-start] [--switch-motion|--original-history|--original-series|--widget-inputs|--paired-directory|--paired-ble-first|--first-device|--sharing-preview|--sharing-existing|--sharing-accepted|--sharing-paste|--sharing-paste-legacy|--sharing-paste-console|--sharing-pair|--sharing-pair-leave|--feedback-refresh|--feedback-recovery|--feedback-recovery-small|--catalog-offline|--sharing|--sharing-revoked|--alarm-repeat|--ai-preview|--ai-large|--ai-apply|--alarm-retry|--alarm|--alarm-shortcut|--alarm-scroll|--migration|--migration-gateway|--migration-blank|--migration-offline|--migration-blank-offline|--migration-background-offline]
 // Blank profiles only, no existing sessions or real devices. The --sharing-pair,
 // --sharing-pair-leave and --migration-gateway cases use a disposable loopback gateway.
 import assert from 'node:assert/strict';
@@ -269,6 +269,16 @@ async function intercept(request, who) {
       url.origin === gateway || url.origin === origin ? name : 'non-fixture']);
     return request.abort();
   };
+  // SVG feImage requests the bundled switch lens's local 42×42 canvas map.
+  // Match the pinned Chromium 80 pixels. No network URL is allowed here.
+  if (url.protocol === 'data:' && method === 'GET' && request.resourceType() === 'image' &&
+      /^data:image\/png;base64,[a-z0-9+/=]{2908}$/i.test(url.href)) {
+    const hash = digest(Buffer.from(url.href.split(',')[1], 'base64'));
+    if (hash === '2776113a376c45c9cb1f461c54bb2656a3191dba8b0c0978ea0f31c2da5e1580') {
+      result.lensMapSha256 = hash;
+      return request.continue();
+    }
+  }
   if (url.origin === origin && method === 'GET' && !name.startsWith('/api/')) {
     if (expireLinkedPicture && name === '/img/legacy-import/account.webp' && request.resourceType() === 'image') {
       result.expiredPictureReads = (result.expiredPictureReads ?? 0) + 1;
