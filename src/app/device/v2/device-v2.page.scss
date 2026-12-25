@@ -68,7 +68,6 @@ ion-back-button[originalBack] { display: block; --color: var(--legacy-header); }
 .original-action {
   @include legacy.settings-row;
   text-decoration: none;
-  background: transparent;
 }
 
 // The document owns its spacing and scrolling. The host only reserves chrome.

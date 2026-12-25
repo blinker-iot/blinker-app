@@ -20,7 +20,8 @@ import {
   TranslationService,
 } from '../../core/services/translation.service';
 import { LanguageCode } from '../../core/services/translation.loader';
-import { homeCardStyle, saveHomeCardStyle, type HomeCardStyle } from '../../core/services/home-card-style';
+import { homeCardStyle, type HomeCardStyle } from '../../core/services/home-card-style';
+import { ThemeLinkService } from '../../core/services/theme-link';
 import { AppTheme } from '../../core/theme/theme';
 import {
   getServiceRegion,
@@ -56,7 +57,11 @@ export class SettingsPage {
   homeSaveFailed = false;
 
   selectHomeStyle(style: HomeCardStyle): void {
-    this.homeSaveFailed = !saveHomeCardStyle(style);
+    this.homeSaveFailed = !this.themeLink.selectHome(style, this.currentTheme);
+  }
+
+  toggleThemeLink(): void {
+    this.homeSaveFailed = !this.themeLink.setEnabled(!this.themeLink.enabled());
   }
 
   languageSaveFailed = false;
@@ -103,6 +108,7 @@ export class SettingsPage {
     private authService: AuthService,
     route: ActivatedRoute,
     public readonly updates: UpdateService,
+    readonly themeLink: ThemeLinkService,
   ) {
     this.languageList = this.translationService.getLanguageList();
     this.defaultBackHref =
@@ -115,7 +121,11 @@ export class SettingsPage {
 
   selectTheme(theme: AppTheme): void {
     if (theme !== 'light' && theme !== 'dark') return;
-    this.viewService.setTheme(theme);
+    if (this.themeLink.enabled()) {
+      this.homeSaveFailed = !this.themeLink.selectHome(this.homeStyle(), theme);
+    } else {
+      this.viewService.setTheme(theme);
+    }
   }
 
   async selectLanguage(language: LanguageCode): Promise<void> {

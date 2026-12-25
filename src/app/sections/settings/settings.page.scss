@@ -46,6 +46,16 @@ input[type='radio'] { flex: 0 0 22px; width: 22px; height: 22px; margin: 0; acce
   &.selected { border-color: var(--ion-color-primary); }
   &:has(input:focus-visible) { outline: 2px solid var(--ion-color-primary); outline-offset: 2px; }
 }
+.theme-link {
+  width: 100%;
+  margin-bottom: 8px;
+  justify-content: space-between;
+  color: var(--blinker-text-primary);
+  background: transparent;
+  text-align: start;
+  i { font-size: 24px; color: var(--blinker-text-secondary); }
+  &[aria-checked="true"] i { color: var(--ion-color-primary); }
+}
 fieldset:disabled label { cursor: default; opacity: 0.6; }
 fieldset:disabled label:active { background: transparent; }
 .theme-options { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; margin-bottom: 12px; }

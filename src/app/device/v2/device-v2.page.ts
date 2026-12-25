@@ -1,6 +1,7 @@
 import { Inject } from '@angular/core';
 import { environment } from 'src/environments/environment';
 import { LegacyDeviceThemeService } from '../../core/services/legacy-device-theme.service';
+import { ThemeLinkService } from '../../core/services/theme-link';
 import type { NativeOriginalContext, OriginalLayoutContext } from '../imported-layout/original-draft';
 import { SessionLayoutPreviews } from './session-layout-previews';
 import { readDevicePanelMode } from '../device-panel-mode';
@@ -325,20 +326,33 @@ export class DeviceV2Page implements OnInit, OnChanges, OnDestroy {
       && (this.hasOriginal || this.canOpenBlankOriginal || this.canViewSavedCanvas);
   }
   get originalThemeSelected(): boolean { return this.originalThemeAvailable && !this.useModern; }
-  selectOriginalTheme(): boolean {
-    if (!this.originalThemeAvailable || this.panelEditSession || this.editingOriginal) return false;
-    this.creatingOriginal = !this.hasOriginal;
-    this.useModern = false;
-    const saved = this.legacyRecord ? this.legacyThemes?.save(this.legacyRecord, 'legacy') ?? false
-      : this.legacyThemes?.saveNative(this.logicalDeviceId, 'legacy') ?? false;
-    this.requestRender(); return saved;
+  get canLinkHomeTheme(): boolean {
+    if (!this.host.authenticated || this.historySession !== this.host.sessionVersion || this.snapshot.accessInvalidated
+      || this.device.config.isShared !== false || this.device.config.isPreview || this.device.config.disabled
+      || this.customMode || this.panelEditSession || this.editingOriginal || this.openingLayout) return false;
+    if (this.legacyRecord && (this.linkedSession !== this.host.sessionVersion || !this.mayEditLinkedDevice)) return false;
+    return this.device.config.canEditConsole !== false && !!this.themeLink?.enabled();
   }
-  selectModernTheme(): boolean {
-    if (!this.originalThemeAvailable || this.panelEditSession || this.editingOriginal) return false;
-    this.useModern = true;
-    const saved = this.legacyRecord ? this.legacyThemes?.save(this.legacyRecord, 'modern') ?? false
-      : this.legacyThemes?.saveNative(this.logicalDeviceId, 'modern') ?? false;
-    this.requestRender(); return saved;
+  selectOriginalTheme(): boolean {
+    return this.chooseTheme('legacy', true);
+  }
+  selectModernTheme(syncHome = true): boolean {
+    // The outer device picker supplies the exact modern palette itself.
+    return this.chooseTheme('modern', syncHome);
+  }
+  private chooseTheme(mode: 'legacy' | 'modern', syncHome: boolean): boolean {
+    if (!this.originalThemeAvailable || this.panelEditSession || this.editingOriginal
+      || this.historySession !== this.host.sessionVersion) return false;
+    const linked = this.canLinkHomeTheme;
+    const saved = linked
+      ? !syncHome || this.themeLink!.selectDevice(mode === 'legacy' ? 'legacy' : this.layoutTheme ?? 'natural')
+      : this.legacyRecord ? this.legacyThemes?.save(this.legacyRecord, mode) ?? false
+        : this.legacyThemes?.saveNative(this.logicalDeviceId, mode) ?? false;
+    if (linked && !saved) return false;
+    this.useModern = mode === 'modern';
+    this.creatingOriginal = !this.useModern && !this.hasOriginal;
+    this.requestRender();
+    return saved;
   }
   private get mayEditLinkedDevice(): boolean {
     const record = this.legacyRecord;
@@ -525,6 +539,7 @@ export class DeviceV2Page implements OnInit, OnChanges, OnDestroy {
     private readonly previews?: SessionLayoutPreviews,
     private readonly legacyImports?: LegacyImportService,
     private readonly legacyThemes?: LegacyDeviceThemeService,
+    private readonly themeLink?: ThemeLinkService,
   ) {}
 
   ngOnInit(): void {

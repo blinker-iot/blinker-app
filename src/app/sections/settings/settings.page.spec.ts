@@ -7,6 +7,8 @@ import { provideIonicAngular } from '@ionic/angular/standalone';
 import { provideTranslateService, TranslateService } from '@ngx-translate/core';
 import { AuthService } from '../../core/services/auth.service';
 import { ViewService } from '../../core/services/view.service';
+import { DataService } from '../../core/services/data.service';
+import { saveTheme } from '../../core/theme/theme';
 import { TranslationService } from '../../core/services/translation.service';
 import type { LanguageCode } from '../../core/services/translation.loader';
 import { setServiceRegion } from '../../configs/service-region.config';
@@ -36,14 +38,17 @@ describe('Settings grouped production UI and existing preference actions', () =>
     else localStorage.setItem('service-region', originalRegion);
   });
 
-  async function render(from = '') {
+  async function render(from = '', signedIn = false) {
     let language: LanguageCode = 'en';
     const translations = {
       getLanguageList: () => [{ code: 'en', name: 'English' }, { code: 'zh_cn', name: '简体中文' }],
       getSelectedLanguage: () => language,
       setLanguage: vi.fn(async (next: LanguageCode) => { language = next; }),
     };
-    const view = { theme: 'light', setTheme: vi.fn((theme: string) => { view.theme = theme; }) };
+    const view = { theme: 'light', setTheme: vi.fn((theme: 'dark' | 'light') => {
+      view.theme = theme;
+      if (signedIn) saveTheme(theme);
+    }) };
     const auth = { logout: vi.fn(async (_region: string) => undefined) };
     const updates = {
       state$: new BehaviorSubject<AppUpdateState>({ phase: 'idle', supported: true, busy: false, automatic: false,
@@ -56,6 +61,7 @@ describe('Settings grouped production UI and existing preference actions', () =>
       provideRouter([]), provideIonicAngular({ animated: false }), provideTranslateService(),
       { provide: ActivatedRoute, useValue: { snapshot: { queryParamMap: { get: () => from } } } },
       { provide: ViewService, useValue: view },
+      { provide: DataService, useValue: { auth: signedIn ? { uuid: 'settings-link-owner', accessToken: 'fixture' } : null } },
       { provide: TranslationService, useValue: translations },
       { provide: AuthService, useValue: auth },
       { provide: UpdateService, useValue: updates },
@@ -88,7 +94,7 @@ describe('Settings grouped production UI and existing preference actions', () =>
       ?? (f.element.querySelector('ion-back-button') as any)?.defaultHref).toBe(href);
   });
 
-  it('changes only the local home style, independently of light/dark and device theme', async () => {
+  it('keeps home selection local on the signed-out settings page', async () => {
     const f = await render(), before = homeCardStyle();
     try {
       const choices = Array.from(f.element.querySelectorAll<HTMLInputElement>('input[name="home-card-style"]'));
@@ -100,6 +106,44 @@ describe('Settings grouped production UI and existing preference actions', () =>
       expect(f.view.setTheme).not.toHaveBeenCalled();
       expect(f.auth.logout).not.toHaveBeenCalled();
     } finally { saveHomeCardStyle(before); }
+  });
+
+  it('links the home only on a selection and offers independent device and home choices', async () => {
+    const before = homeCardStyle();
+    const storage = new Map<string, string>();
+    vi.stubGlobal('localStorage', {
+      getItem: (key: string) => storage.get(key) ?? null,
+      setItem: (key: string, value: string) => storage.set(key, value),
+      removeItem: (key: string) => storage.delete(key),
+    });
+    try {
+      saveHomeCardStyle('modern');
+      const f = await render('', true);
+      const toggle = f.element.querySelector<HTMLButtonElement>('.theme-link[role=switch]')!;
+      const click = (selector: string) => {
+        f.element.querySelector<HTMLElement>(selector)!.click();
+        f.fixture.detectChanges();
+      };
+      expect(toggle.getAttribute('aria-checked')).toBe('true');
+      expect(f.page.themeLink.deviceDefault()).toBeUndefined();
+      expect(f.element.querySelector('#home-style-hint')?.textContent).toContain('所有自有设备');
+      click('input[name=home-card-style][value=modern]'); // Re-selecting the current home is explicit.
+      expect(f.page.themeLink.deviceDefault()).toBe('natural');
+      click('input[name=app-theme][value=dark]');
+      expect(f.page.themeLink.deviceDefault()).toBe('dark');
+      click('input[name=home-card-style][value=classic]');
+      expect(f.page.themeLink.deviceDefault()).toBe('legacy');
+      click('.theme-link');
+      expect(toggle.getAttribute('aria-checked')).toBe('false');
+      expect(f.page.themeLink.deviceDefault()).toBeUndefined();
+      click('input[name=home-card-style][value=modern]');
+      expect(homeCardStyle()).toBe('modern');
+      expect(f.page.themeLink.deviceDefault()).toBeUndefined();
+      expect(f.auth.logout).not.toHaveBeenCalled();
+    } finally {
+      saveHomeCardStyle(before);
+      vi.unstubAllGlobals();
+    }
   });
 
   it('opens low-frequency choices without changing any preference or service scope', async () => {

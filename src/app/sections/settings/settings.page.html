@@ -60,18 +60,34 @@
                 <span class="option-description">{{ (theme === 'dark' ? 'SETTINGS.DARK_DESC' : 'SETTINGS.LIGHT_DESC') | translate }}</span>
               </span>
               <input type="radio" name="app-theme" [value]="theme" [checked]="currentTheme === theme"
-                (change)="selectTheme(theme === 'dark' ? 'dark' : 'light')" />
+                (click)="selectTheme(theme === 'dark' ? 'dark' : 'light')" />
             </label>
             }
           </fieldset>
           <p class="help">{{ 'SETTINGS.SAVED_HINT' | translate }}</p>
           <h3 id="home-style-heading" class="option-title">设备主页</h3>
-          <p class="help" id="home-style-hint">仅改变本机首页的设备卡片。每台设备的面板主题可以单独设置。</p>
+          @if (themeLink.available()) {
+            <button type="button" class="language-option theme-link" role="switch"
+              [attr.aria-checked]="themeLink.enabled()" aria-describedby="home-style-hint" (click)="toggleThemeLink()">
+              <span>主页与设备主题联动</span>
+              <i aria-hidden="true" class="fa-solid" [class.fa-toggle-on]="themeLink.enabled()"
+                [class.fa-toggle-off]="!themeLink.enabled()"></i>
+            </button>
+          }
+          <p class="help" id="home-style-hint">
+            @if (themeLink.enabled()) {
+              选择主页或设备主题，会同步到当前账号在本机的所有自有设备。关闭联动可恢复每台设备原来的主题。
+            } @else if (themeLink.available()) {
+              主页与设备主题可独立搭配。单独更换设备主题不会改变主页。
+            } @else {
+              登录后可设置主页与设备主题联动。
+            }
+          </p>
           <fieldset class="language-options" aria-labelledby="home-style-heading" aria-describedby="home-style-hint">
             @for (style of ['modern', 'classic']; track style) {
               <label class="language-option" [class.selected]="homeStyle() === style">
                 <input type="radio" name="home-card-style" [value]="style" [checked]="homeStyle() === style"
-                  (change)="selectHomeStyle(style === 'classic' ? 'classic' : 'modern')" />
+                  (click)="selectHomeStyle(style === 'classic' ? 'classic' : 'modern')" />
                 <span>{{ style === 'classic' ? '点灯 2.0 旧版主页' : '新版主页' }}</span>
               </label>
             }

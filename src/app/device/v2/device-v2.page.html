@@ -69,11 +69,11 @@
       <section class="notice">
         @if (hasOriginal) {
           <ion-button size="small" fill="clear" [disabled]="editingOriginal || !originalThemeAvailable" (click)="useModern ? selectOriginalTheme() : selectModernTheme()">
-            {{ useModern ? '查看旧界面' : '切换新版界面' }}
+            {{ canLinkHomeTheme ? (useModern ? '全部切换旧版界面' : '全部切换新版界面') : (useModern ? '查看旧界面' : '切换新版界面') }}
           </ion-button>
         } @else if (canOpenBlankOriginal) {
           <ion-button size="small" fill="clear" (click)="selectOriginalTheme()">
-            打开旧界面编辑器
+            {{ canLinkHomeTheme ? '全部切换旧版界面' : '打开旧界面编辑器' }}
           </ion-button>
         } @else {
           <span>{{ hasLegacyLayout(legacyRecord) ? '旧界面暂时无法读取，先显示新版界面。' : '已关联旧设备资料' }}</span>
@@ -125,7 +125,7 @@
             <button type="button" (click)="reconnectOriginal()" [attr.aria-label]="stateLabel + '，重新连接设备'">({{ stateLabel }} · 重连)</button>
           } @else { ({{ stateLabel }}) }
         </div>
-        <button originalActions class="original-action" type="button" [disabled]="editingOriginal" (click)="selectModernTheme()">切换新版界面</button>
+        <button originalActions class="original-action" type="button" [disabled]="editingOriginal" (click)="selectModernTheme()">{{ canLinkHomeTheme ? '全部切换新版界面' : '切换新版界面' }}</button>
         <button originalActions class="original-action" type="button" [disabled]="editingOriginal" (click)="legacyBoard.closeSettings(); themePickerRequested.emit()">设备主题</button>
         <a originalActions class="original-action" [routerLink]="['/device-manager', device.id || device.deviceName]">{{ canRevealAuthKey ? '设备设置与授权码' : '设备设置' }}</a>
         <div originalInfo class="original-links">

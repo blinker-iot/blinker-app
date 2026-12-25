@@ -293,6 +293,70 @@ describe('DeviceV2Page UI port lifecycle', () => {
       expect(page.selectOriginalTheme()).toBe(false);
     } finally { page.ngOnDestroy(); }
   });
+  it('links explicit owner selections without overwriting single-device settings or writing on re-entry', () => {
+    const context = previewContext();
+    const { page, port } = harness(snapshot(), undefined, undefined, true, undefined, context);
+    const saveNative = vi.fn(() => true);
+    const enabled = vi.fn(() => true), selectDevice = vi.fn(() => true);
+    (page as any).legacyThemes = { readNative: () => 'modern', saveNative };
+    (page as any).themeLink = { enabled, selectDevice };
+    try {
+      page.viewActive = false;
+      page.viewActive = true;
+      expect(selectDevice).not.toHaveBeenCalled();
+      expect(page.canLinkHomeTheme).toBe(true);
+      expect(page.selectOriginalTheme()).toBe(true);
+      expect(selectDevice).toHaveBeenCalledExactlyOnceWith('legacy');
+      expect(page.showOriginal).toBe(true);
+      page.layout = { ...generateDefaultPageLayout(snapshot()), style: 'electronic' };
+      expect(page.selectModernTheme()).toBe(true);
+      expect(selectDevice).toHaveBeenLastCalledWith('electronic');
+      expect(page.selectModernTheme(false)).toBe(true);
+      expect(selectDevice).toHaveBeenCalledTimes(2);
+      expect(saveNative).not.toHaveBeenCalled();
+      enabled.mockReturnValue(false);
+      expect(page.selectOriginalTheme()).toBe(true);
+      expect(saveNative).toHaveBeenCalledExactlyOnceWith(logicalDeviceId, 'legacy');
+      expect(selectDevice).toHaveBeenCalledTimes(2);
+      expect(port.sendCommand).not.toHaveBeenCalled();
+    } finally { page.ngOnDestroy(); context.previews.ngOnDestroy(); }
+  });
+
+  it('does not let a preview, retired session or non-owner change linked themes', () => {
+    const context = previewContext();
+    const { page } = harness(snapshot(), undefined, undefined, true, undefined, context);
+    const selectDevice = vi.fn(() => true), save = vi.fn(() => true);
+    (page as any).themeLink = { enabled: () => true, selectDevice };
+    (page as any).legacyThemes = { save };
+    (page as any).linkedSession = context.host.sessionVersion;
+    const record = { logicalDeviceId, sourceId: 'a'.repeat(24), sourceCollection: 'devices' as const,
+      snapshot: { displayName: 'lamp', layout: { format: 'none' } } };
+    try {
+      page.legacyRecord = record;
+      page.hasOriginal = true;
+      expect(page.selectOriginalTheme()).toBe(true);
+      expect(selectDevice).toHaveBeenCalledExactlyOnceWith('legacy');
+      expect(save).not.toHaveBeenCalled();
+      selectDevice.mockClear();
+      page.legacyRecord = { ...record, previewOnly: true, snapshot: { ...record.snapshot, disabled: true } };
+      expect(page.canLinkHomeTheme).toBe(false);
+      expect(page.selectModernTheme()).toBe(true);
+      expect(save).toHaveBeenCalledOnce();
+      page.legacyRecord = record;
+      for (const flag of ['isShared', 'isPreview', 'disabled'] as const) {
+        page.device.config[flag] = true;
+        expect(page.canLinkHomeTheme).toBe(false);
+        expect(page.selectOriginalTheme()).toBe(false);
+        page.device.config[flag] = false;
+      }
+      context.host.sessionVersion++;
+      expect(page.canLinkHomeTheme).toBe(false);
+      expect(page.selectOriginalTheme()).toBe(false);
+      expect(save).toHaveBeenCalledOnce();
+      expect(selectDevice).not.toHaveBeenCalled();
+    } finally { page.ngOnDestroy(); context.previews.ngOnDestroy(); }
+  });
+
   it('switches the same registered source between independent original and modern layouts without discarding either', () => {
     const { page } = harness(snapshot(), undefined, undefined, true, undefined, previewContext());
     const record = { logicalDeviceId, sourceId: 'a'.repeat(24), sourceCollection: 'devices' as const,
