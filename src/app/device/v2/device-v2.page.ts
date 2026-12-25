@@ -455,7 +455,7 @@ export class DeviceV2Page implements OnInit, OnChanges, OnDestroy {
   private waitingTimer?: ReturnType<typeof setTimeout>;
   private slowConnection = false;
   private consoleRevision?: number;
-  private previewFallback?: 'last' | 'automatic';
+  private previewFallback?: 'opening' | 'last' | 'automatic';
   private consoleConflict = false;
   private consoleSession?: number;
   private consoleDevice?: BlinkerDevice;
@@ -785,7 +785,9 @@ export class DeviceV2Page implements OnInit, OnChanges, OnDestroy {
   get offlineHint(): string {
     if (this.snapshot.accessInvalidated) return '请返回设备列表，检查登录状态和设备访问权限。';
     if (this.error && !['设备同步失败', '已保存的设备能力读取失败', CONSOLE_SYNC_ERROR, READY_TIMEOUT_MESSAGE].includes(this.error)) return this.error;
-    if (this.showingSavedPanel && this.previewFallback === 'last') return '正在显示上次同步的布局，仅供查看。';
+    if (this.showingSavedPanel && (this.previewFallback === 'opening' || this.previewFallback === 'last')) {
+      return '正在显示上次同步的布局，仅供查看。';
+    }
     if (this.showingSavedPanel && this.previewFallback === 'automatic') return '未能同步布局，暂用默认布局，仅供查看。';
     if (this.showingSavedPanel) return this.readOnly
       ? '当前面板仅供查看，设备状态可能已变化。'
@@ -1045,6 +1047,16 @@ export class DeviceV2Page implements OnInit, OnChanges, OnDestroy {
     this.useModern = this.legacyThemes?.readNative(nextId) !== 'legacy';
     this.creatingOriginal = !this.useModern;
     if (!nextId) return;
+    if (this.previews && cloudConsole(this.device)) {
+      // A session can end before the pending console GET settles. Token renewal
+      // in the same session is not an account change.
+      this.deviceSubscriptions.add(this.host.sessionChanges?.subscribe(() => {
+        if ((this.previewFallback === 'opening' || this.previewFallback === 'last')
+          && (!this.host.authenticated || this.historySession !== this.host.sessionVersion)) {
+          this.applySnapshot({ ...emptySnapshot(), accessInvalidated: true });
+        }
+      }));
+    }
     if (this.host.authenticated && !this.device.config.isShared && this.legacyImports) {
       const session = this.host.sessionVersion;
       this.linkedSession = session;
@@ -1205,6 +1217,10 @@ export class DeviceV2Page implements OnInit, OnChanges, OnDestroy {
       this.retireCommands();
       this.history?.reset();
     }
+    if (this.previewFallback === 'opening' && (!snapshot.manifestAccepted || !snapshot.manifestFingerprint)) {
+      this.previewFallback = undefined;
+      this.layout = undefined;
+    }
     if (!snapshot.manifestAccepted && this.layout) {
       // Keep the last verified panel visible while the connection resynchronizes.
       // Its fields remain read-only until a fresh manifest and state arrive.
@@ -1228,8 +1244,17 @@ export class DeviceV2Page implements OnInit, OnChanges, OnDestroy {
     }
 
     try {
-      const preview = this.previewFallback === 'last' && !snapshot.stateFresh
-        ? this.previews?.display(this.device, this.host, snapshot) : undefined;
+      // Only an already verified, same-session owner layout may appear before
+      // the first GET. Persistent drawings still require a temporary failure.
+      let preview: PageLayout | undefined;
+      if (!snapshot.stateFresh && !this.panelLayoutReady && !this.storedLayout) {
+        if (this.previewFallback === 'last') {
+          preview = this.previews?.display(this.device, this.host, snapshot);
+        } else if (this.previewFallback !== 'automatic' && cloudConsole(this.device)) {
+          preview = this.previews?.read(this.device, this.host, snapshot)?.layout;
+          if (preview) this.previewFallback = 'opening';
+        }
+      }
       if (preview) {
         this.layout = preview;
       } else if (this.storedLayout?.layout.widgets.length) {
@@ -1238,6 +1263,7 @@ export class DeviceV2Page implements OnInit, OnChanges, OnDestroy {
           : migratePageLayout(this.storedLayout.layout, snapshot);
       } else {
         if (this.previewFallback === 'last') this.previewFallback = 'automatic';
+        else if (this.previewFallback === 'opening') this.previewFallback = undefined;
         this.layout = {
           ...generateAutomaticPageLayout(snapshot, this.storedLayout?.layout.style ?? 'natural',
             this.device.config.hiddenEndpointKeys),
@@ -1331,7 +1357,7 @@ export class DeviceV2Page implements OnInit, OnChanges, OnDestroy {
       ? this.previews?.display(this.device, this.host, this.snapshot) : undefined;
     if (saved) {
       this.layout = saved;
-    } else if (this.previewFallback === 'last') {
+    } else if (this.previewFallback === 'last' || this.previewFallback === 'opening') {
       this.layout = generateAutomaticPageLayout(this.snapshot, 'natural', this.device.config.hiddenEndpointKeys);
     }
     this.previewFallback = saved ? 'last' : 'automatic';

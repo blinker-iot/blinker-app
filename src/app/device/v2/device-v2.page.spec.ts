@@ -94,7 +94,7 @@ function previewContext(drawing?: ReturnType<typeof generateDefaultPageLayout>) 
   const owner = device();
   Object.assign(owner.config, { mode: 'bbp2', isShared: false });
   owner.cloudEnabled = true;
-  const host = { sessionVersion: 7, authenticated: true };
+  const host = { sessionVersion: 7, authenticated: true, sessionChanges: new Subject<void>() };
   const changes = new Subject<{ id: string; invalidated: boolean }>();
   const grant = { scope: {}, allowed: true };
   const previews = new SessionLayoutPreviews({
@@ -1407,6 +1407,98 @@ describe('DeviceV2Page UI port lifecycle', () => {
     } finally { page.ngOnDestroy(); vi.useRealTimers(); }
   });
 
+  function pendingOwnerPreview() {
+    const context = previewContext();
+    const cached = { ...snapshot(), fromCache: true, stateFresh: false };
+    const source = (revision: number, title: string) => {
+      const layout = generateDefaultPageLayout(cached);
+      layout.widgets[0].title = title;
+      return { logicalDeviceId, revision, layout, uiConfig: { panelMode: 'normal' },
+        capabilities: { canRead: true, canEditConsole: true, canCommand: true } };
+    };
+    const previous = source(3, '上次的灯');
+    installConsole(context.owner, previous as never);
+    context.previews.remember(context.owner, context.host as never, cached, previous.revision, previous.layout);
+    let resolve!: (record: unknown) => void, reject!: (error: unknown) => void;
+    const get = vi.fn().mockReturnValueOnce(new Promise((done, fail) => { resolve = done; reject = fail; }));
+    const target = harness(cached, undefined, undefined, true, { get }, context);
+    return { ...target, context, cached, source, get, resolve, reject };
+  }
+
+  it('paints only the verified session layout while the first console read is pending', async () => {
+    vi.useFakeTimers();
+    const { page, context, cached, state, source, get, port, resolve } = pendingOwnerPreview();
+    try {
+      expect(get).toHaveBeenCalledExactlyOnceWith(logicalDeviceId);
+      expect(page.layout?.widgets[0].title).toBe('上次的灯');
+      expect(page.offlineHint).toContain('仅供查看');
+      state.next({ ...cached });
+      context.host.sessionChanges.next(); // Token renewal, same owner and session.
+      await vi.advanceTimersByTimeAsync(0);
+      expect(page.layout?.widgets[0].title).toBe('上次的灯');
+      expect(page.panelCards.length).toBeGreaterThan(0);
+      expect(page.panelCards.every(card => !card.controlAvailable)).toBe(true);
+      expect(page.canControl || page.beginPanelEdit()).toBe(false);
+      await page.send(cached.endpoints[0], true);
+      expect(port.sendCommand).not.toHaveBeenCalled();
+      resolve(source(4, '新布局'));
+      await vi.advanceTimersByTimeAsync(0);
+      expect(page.layout?.widgets[0].title).toBe('新布局');
+      expect(installedConsoleRevision(context.owner)).toBe(4);
+      expect(page.canControl).toBe(false);
+      expect(get).toHaveBeenCalledOnce();
+    } finally { page.ngOnDestroy(); context.previews.ngOnDestroy(); vi.useRealTimers(); }
+  });
+
+  it.each(['logout', 'account', 'revocation', 'denial'] as const)(
+    'retires the opening preview on %s and ignores the old response', async reason => {
+      vi.useFakeTimers();
+      const { page, context, state, port, get, source, resolve } = pendingOwnerPreview();
+      try {
+        expect(page.layout?.widgets[0].title).toBe('上次的灯');
+        if (reason === 'denial') {
+          get.mockRejectedValueOnce({ httpStatus: 403 });
+          await vi.advanceTimersByTimeAsync(4000);
+        } else if (reason === 'revocation') {
+          state.next({ accessInvalidated: true, manifestAccepted: false, manifestFingerprint: null,
+            manifestRevision: null, stateRevision: null, stateFresh: false, endpoints: [] });
+        } else {
+          if (reason === 'logout') context.host.authenticated = false;
+          else context.host.sessionVersion++;
+          context.host.sessionChanges.next();
+        }
+        expect(page.snapshot.accessInvalidated).toBe(true);
+        expect(page.layout).toBeUndefined();
+        expect(page.panelCards).toEqual([]);
+        resolve(source(5, '迟到的旧布局'));
+        state.next(snapshot(true));
+        await vi.advanceTimersByTimeAsync(4000);
+        expect(page.layout).toBeUndefined();
+        expect(page.canControl || page.beginPanelEdit()).toBe(false);
+        expect(installedConsoleRevision(context.owner)).toBe(3);
+        expect(port.sendCommand).not.toHaveBeenCalled();
+        expect(get).toHaveBeenCalledTimes(reason === 'denial' ? 2 : 1);
+      } finally { page.ngOnDestroy(); context.previews.ngOnDestroy(); vi.useRealTimers(); }
+    },
+  );
+
+  it('drops an opening preview on a changed manifest and ignores the old in-flight layout', async () => {
+    vi.useFakeTimers();
+    const { page, state, cached, get, source, context, resolve } = pendingOwnerPreview();
+    try {
+      expect(page.layout?.widgets[0].title).toBe('上次的灯');
+      get.mockReturnValueOnce(new Promise(() => undefined));
+      state.next({ ...cached, manifestRevision: 3, manifestFingerprint: 'ab'.repeat(32) });
+      expect(get).toHaveBeenCalledTimes(2);
+      expect(page.layout?.widgets[0].title).not.toBe('上次的灯');
+      resolve(source(5, '迟到的旧布局'));
+      await vi.advanceTimersByTimeAsync(0);
+      expect(page.layout?.widgets[0].title).not.toBe('迟到的旧布局');
+      expect(installedConsoleRevision(context.owner)).toBe(3);
+      expect(page.canControl || page.beginPanelEdit()).toBe(false);
+    } finally { page.ngOnDestroy(); context.previews.ngOnDestroy(); vi.useRealTimers(); }
+  });
+
   it('uses a cold owner drawing only for display and lets the next server layout win regardless of revision', async () => {
     vi.useFakeTimers();
     const cached = { ...snapshot(), fromCache: true, stateFresh: false };
@@ -1422,6 +1514,7 @@ describe('DeviceV2Page UI port lifecycle', () => {
     const context = previewContext(drawing);
     const { page, port } = harness(cached, undefined, undefined, true, { get }, context);
     try {
+      expect(page.layout?.widgets[0].title).not.toBe('上次的灯'); // Persistent drawing still requires an outage.
       await vi.advanceTimersByTimeAsync(0);
       expect(page.layout?.widgets[0].title).toBe('上次的灯');
       expect(installedConsoleRevision(context.owner)).toBeUndefined();
@@ -1455,6 +1548,7 @@ describe('DeviceV2Page UI port lifecycle', () => {
     first.page.ngOnDestroy();
     const { page, port } = harness(cached, undefined, undefined, true, { get }, context);
     try {
+      expect(page.layout?.widgets[0].title).toBe('客厅灯');
       await vi.advanceTimersByTimeAsync(0);
       expect(page.layout?.widgets[0].title).toBe('客厅灯');
       expect(page.offlineHint).toContain('上次');
