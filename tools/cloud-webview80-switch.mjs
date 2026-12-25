@@ -160,6 +160,22 @@ export async function exerciseSwitch({ page, result, bundle, cache, checked, dig
       assert.match(hover.glass, /bl-original-switch-refraction|blur\(/);
       if (first) {
         await photo('hover');
+        // A computed SVG URL alone is not evidence that the WebView painted
+        // refraction. Compare the same stationary thumb with and without the map.
+        const glass = await page.$(selector + ' .glass-sample');
+        assert.ok(glass);
+        const refract = await glass.evaluate(node => getComputedStyle(node).filter);
+        assert.match(refract, /bl-original-switch-refraction/);
+        try {
+          await glass.evaluate(node => { node.style.filter = 'blur(.35px)'; });
+          await photo('without-map');
+          await glass.evaluate(node => { node.style.removeProperty('filter'); });
+          await photo('restored');
+        } finally { await glass.dispose(); }
+        const [original, noMap, restored] = evidence.screens.slice(-3).map(image => image.sha256);
+        assert.notEqual(original, noMap, 'optical displacement did not change rendered pixels');
+        assert.equal(restored, original, 'stationary lens changed independently of its filter');
+        evidence.refractionVerified = true;
         // A second physical tap on the busy tile must not enqueue a command.
         await page.tap(face);
         assert.deepEqual(await fixture.evaluate(f => f.commands), evidence.commands);

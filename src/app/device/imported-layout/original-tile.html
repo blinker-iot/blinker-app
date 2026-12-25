@@ -12,7 +12,9 @@
     <widget-button class="visual" inert aria-hidden="true" [widget]="display" [device]="displayDevice" [isDemo]="true"
       [class.unknown-state]="unknownSwitch" [attr.data-flight]="motion.phase()" [class.to-on]="motion.toOn">
       @if (motion.phase()) {
-        <span class="toggle-glass-lens"></span>
+        <span class="toggle-glass-lens">
+          <span class="glass-sample" [style.--rail-color]="on ? display.clr : '#e0e0e0'"></span>
+        </span>
       }
     </widget-button>
     @for (target of [binding]; track target.id) {
