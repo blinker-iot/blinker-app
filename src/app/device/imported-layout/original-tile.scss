@@ -156,6 +156,9 @@ fieldset:focus-within {
     width: 34px;
     height: 34px;
     border-radius: 50%;
+    // The inner SVG filter can paint past its own border-radius in Android 9.
+    // Clip at the parent, preserving the outer lens's depth shadow.
+    overflow: hidden;
     transform-origin: center;
     will-change: transform, opacity;
     box-shadow: 0 7px 14px rgba(24,52,70,.1);
@@ -186,6 +189,7 @@ fieldset:focus-within {
     height: 100%;
     border-radius: inherit;
     overflow: hidden;
+    clip-path: circle(50%);
     background: rgba(255,255,255,.8);
     filter: url(#bl-original-switch-refraction) blur(.35px);
     &::before {

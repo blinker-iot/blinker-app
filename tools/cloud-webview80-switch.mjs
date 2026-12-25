@@ -70,6 +70,7 @@ async function mount({ board, runtime }) {
       dot: Number(getComputedStyle(dot).opacity),
       caption: cell.querySelector('.content')?.innerText ?? '',
       lens: !!lens, style: style.animationName, glass: style.backdropFilter,
+      clipped: !!lens && style.overflow === 'hidden' && style.borderTopLeftRadius === '50%',
       spinner: getComputedStyle(dot, '::after').animationName !== 'none'
         || /发送中/.test(cell.innerText) || /orbit|spin/.test(style.animationName),
     };
@@ -103,7 +104,7 @@ function verifyFrames(frames, key, fromOn, accepted) {
   assert.ok(frames.every(f => !f.spinner && f.caption === (key === 'b8' ? '' : key.slice(1))),
     'a spinner or wrong label appeared');
   assert.ok(path.length && descent.length, 'missing lift or descent');
-  assert.ok([...path, ...descent].every(f => Math.abs(f.y) < 1 && Math.abs(f.width - f.height) < 0.25),
+  assert.ok([...path, ...descent].every(f => f.clipped && Math.abs(f.y) < 1 && Math.abs(f.width - f.height) < 0.25),
     'lens shifted vertically or lost its circular shape');
   assert.ok(path.some(f => sign * f.x < -5 && f.width < 29), 'missing lift near the original dot');
   assert.ok(path.some(f => Math.abs(f.x) < 6 && f.width > 26 && f.opacity > 0.35), 'missing visible horizontal travel');
