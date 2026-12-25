@@ -253,17 +253,17 @@
         </div>
       } @else if (choosingTheme) {
         <h1>选择主页和设备主题</h1>
-        <p class="sync-hint">已迁入 {{ themeCount }} 台设备。选一次，整批应用。</p>
-        <fieldset class="theme-options" [disabled]="openingTheme" aria-label="主页和设备主题">
+        <p class="sync-hint">已迁入 {{ themeCount }} 台设备，选一次即可整批应用。</p>
+        <div class="theme-options" role="radiogroup" aria-label="主页和设备主题">
           <label [class.chosen]="themeChoice === 'legacy'">
-            <input type="radio" name="theme" value="legacy" [(ngModel)]="themeChoice" />
+            <input type="radio" name="theme" [disabled]="openingTheme" value="legacy" [(ngModel)]="themeChoice" />
             <span>旧版 2.0</span>
           </label>
           <label [class.chosen]="themeChoice === 'modern'">
-            <input type="radio" name="theme" value="modern" [(ngModel)]="themeChoice" />
+            <input type="radio" name="theme" [disabled]="openingTheme" value="modern" [(ngModel)]="themeChoice" />
             <span>新版 3.0</span>
           </label>
-        </fieldset>
+        </div>
         @let classic = themeChoice === 'legacy';
         <div class="theme-previews" [class.classic]="classic" aria-live="polite">
           <figure data-preview="home">
@@ -295,7 +295,7 @@
             <figcaption>{{ classic ? '2.0 设备界面' : '3.0 设备界面' }}</figcaption>
           </figure>
         </div>
-        <p class="theme-note">{{ classic ? '保留原来的控件布局，主页只显示设备卡片。' : '主页显示设备数据，接入后按设备能力显示面板。' }}{{ linkedThemes ? '已开启联动，主页和本账号其他设备也会跟随切换。' : '仅应用到主页和这批设备。' }}可在「设置」中单独搭配。</p>
+        <p class="theme-note">{{ classic ? '保留原布局，首页卡片不显示读数。' : '首页显示读数，接入后按设备能力显示面板。' }}{{ linkedThemes ? '主页和本账号其他设备会同步切换。可在「设置」关闭联动。' : '已关闭联动，仅应用到主页和这批设备。' }}</p>
         @if (error) { <p role="alert" class="error">{{ error }}</p> }
         <button class="primary" type="button" [disabled]="openingTheme || !accountReady || loginPending" (click)="openWithTheme()">
           {{ openingTheme ? '正在应用…' : '应用到全部 ' + themeCount + ' 台并返回首页' }}

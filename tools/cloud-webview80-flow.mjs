@@ -1335,6 +1335,11 @@ try {
       assert.equal((await page.$$('.theme-previews .mock-card span')).length, value === 'legacy' ? 0 : 4);
     };
     await checkTheme('legacy');
+    const choiceRects = await page.$$eval('.wizard .theme-options label', labels =>
+      labels.map(el => [el.offsetTop, el.offsetWidth, el.querySelector('input').offsetWidth]));
+    assert.equal(choiceRects.length, 2);
+    assert.equal(choiceRects[0][0], choiceRects[1][0]);
+    assert.ok(choiceRects.every(([, width, radio]) => width >= 120 && radio <= 20));
     await tap('.wizard .theme-options label:nth-of-type(2)');
     await checkTheme('modern');
     await page.screenshot({ path: path.join(migrationScreens, 'migration-modern.png') });

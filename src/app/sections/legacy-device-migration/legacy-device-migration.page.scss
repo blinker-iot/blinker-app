@@ -175,8 +175,14 @@ p { line-height: 1.6; font-size: 14px; color: var(--blinker-text-secondary); }
     background: var(--blinker-surface);
     cursor: pointer;
   }
-  .chosen { border-color: var(--ion-color-primary); color: var(--ion-color-primary); font-weight: 600; }
-  input { margin: 0 7px 0 0; width: 17px; height: 17px; accent-color: var(--ion-color-primary); }
+  .chosen { box-shadow: inset 0 0 0 1px var(--ion-color-primary); border-color: var(--ion-color-primary); color: var(--ion-color-primary); font-weight: 600; }
+  input {
+    appearance: none; -webkit-appearance: none;
+    flex: 0 0 16px; box-sizing: border-box; margin: 0 8px 0 0;
+    width: 16px; height: 16px; border: 1px solid var(--blinker-text-tertiary); border-radius: 50%;
+    &:checked { border: 5px solid var(--ion-color-primary); }
+    &:focus-visible { outline: 2px solid var(--ion-color-primary); outline-offset: 2px; }
+  }
 }
 .wizard .theme-note { font-size: 14px; margin: 14px auto 22px; line-height: 1.55; }
 .theme-previews {
@@ -293,7 +299,7 @@ form { display: flex; flex-direction: column; flex: 1; }
   font-size: 20px;
   &:focus-within { border-color: var(--ion-color-primary); }
 }
-input { flex: 1; min-width: 0; height: 48px; font-size: 16px; color: var(--blinker-text-primary); }
+.fields input { flex: 1; min-width: 0; height: 48px; font-size: 16px; color: var(--blinker-text-primary); }
 input::placeholder { color: var(--blinker-text-secondary); }
 .icon { width: 46px; padding: 0; font-size: 20px; background: transparent; color: var(--blinker-text-secondary); }
 .link { background: transparent; color: var(--ion-color-primary); }
@@ -359,7 +365,6 @@ ion-modal {
   overflow-y: auto;
   overflow-wrap: anywhere;
   max-height: 78vh;
-  app-legacy-device-grid { margin: 6px -7px 12px; }
   header { position: sticky; top: 0; z-index: 1; display: flex; align-items: center; justify-content: space-between; background: var(--blinker-surface); }
   h2 { margin: 16px 0; }
 }
