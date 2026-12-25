@@ -301,6 +301,15 @@ export class LoginPage implements OnDestroy {
     }).catch(() => { if (this.beforeKeyboard === saved) this.cancelScrollRestore(); });
   }
 
+  keepManualScroll(): void {
+    const saved = this.beforeKeyboard;
+    if (!saved?.shrunk) return this.cancelScrollRestore();
+    // Retain the full viewport height until the keyboard actually closes.
+    // Switching fields can resize it again and must not re-arm auto scroll.
+    saved.scroll = undefined;
+    saved.top = undefined;
+  }
+
   cancelScrollRestore(): void {
     const frame = this.beforeKeyboard?.frame;
     if (frame != null) cancelAnimationFrame(frame);

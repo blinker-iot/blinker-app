@@ -22,7 +22,7 @@
 </ion-header>
 <ion-content [fullscreen]="true">
   <div class="login-container" (focusin)="rememberScroll($event)" (pointerdown)="rememberScroll($event)"
-    (touchmove)="cancelScrollRestore()" (wheel)="cancelScrollRestore()">
+    (touchmove)="keepManualScroll()" (wheel)="keepManualScroll()">
     <div class="logo-box">
       <img class="logo" [src]="LOGO" alt="blinker" />
       @if (title !== 'ACCOUNT.LOGIN') {

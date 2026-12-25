@@ -554,7 +554,7 @@ describe('Login code production template and lifecycle', () => {
     f.http.expectNone(API.AUTH.PHONE_CODE);
   });
 
-  it.each(['close', 'manual', 'rotate', 'leave', 'change method'])(
+  it.each(['close', 'manual', 'manual then switch', 'wheel then switch', 'rotate', 'leave', 'change method'])(
     'restores only keyboard-driven scrolling on a short OPPO login page (%s)', async action => {
       const f = await render('China');
       f.page.selectMethod('email'); await f.settle();
@@ -577,6 +577,15 @@ describe('Login code production template and lifecycle', () => {
         TestBed.inject(Platform).keyboardDidShow.next({ keyboardHeight: 274 });
         scroll.scrollTop = 92;
         if (action === 'manual') field.dispatchEvent(new Event('touchmove', { bubbles: true }));
+        if (action === 'manual then switch' || action === 'wheel then switch') {
+          scroll.scrollTop = 47;
+          field.dispatchEvent(new Event(action.startsWith('wheel') ? 'wheel' : 'touchmove', { bubbles: true }));
+          const code = f.element.querySelector<HTMLInputElement>('input[name=code]')!;
+          code.focus();
+          await f.settle();
+          resize(300); // A taller keyboard while the first session is still open.
+          scroll.scrollTop = 92;
+        }
         if (action === 'leave') f.page.ionViewWillLeave();
         if (action === 'change method') f.page.selectMethod('phone');
         TestBed.inject(Platform).keyboardDidHide.next();
