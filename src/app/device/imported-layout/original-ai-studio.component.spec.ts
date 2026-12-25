@@ -361,6 +361,35 @@ describe('original layout generation from visible capabilities', () => {
     expect(t.adopt).not.toHaveBeenCalled();
   });
 
+  it('uses matching local aliases only after anonymous generation and preserves explicit titles', async () => {
+    const t = await mount();
+    const alias = { key: sw.key, kind: Kind.Property, type: Type.Boolean, displayName: '插座一号' };
+    const temp = { key: num.key, kind: Kind.Property, type: Type.Float32, displayName: '工作台温度' };
+    const long = { key: txt.key, kind: Kind.Property, type: Type.Text, displayName: '测'.repeat(22) };
+    const labels = () => t.page.entries.map(entry => entry.widget['t0']);
+    const initial = labels();
+    t.set('capabilityNames', [{ ...alias, kind: Kind.Action }, { ...temp, type: Type.Boolean }, long]);
+    expect(labels()).toEqual(initial);
+    t.set('capabilityNames', [alias, temp, long]);
+    expect(labels()).toEqual(['插座一号', '工作台温度', initial[2]]);
+    expect(t.fixture.nativeElement.textContent).toContain('插座一号');
+    const pending = t.page.generate();
+    const request = t.http.expectOne(API.INTERFACE_GENERATE);
+    expect(JSON.stringify(request.request.body)).not.toMatch(/插座一号|工作台温度|测测测|private-relay|private-note/);
+    const widgets = proposed.data.widgets.map(w => w.id === 'original-1'
+      ? { ...w, title: request.request.body.widgets[0].title } : w);
+    request.flush(JSON.stringify({ type: 'complete', data: { summary: '', widgets } }));
+    await pending;
+    t.fixture.detectChanges();
+    expect(labels()).toEqual(['室温', '插座一号']);
+    const preview = t.page.entries;
+    t.set('capabilityNames', [{ ...alias, displayName: '插座二号' }]);
+    expect(t.page.entries).toBe(preview);
+    t.page.reset();
+    expect(labels()).toEqual(['插座二号', initial[1], initial[2]]);
+    t.http.expectNone(API.INTERFACE_GENERATE);
+  });
+
   it('uses the component route once and binds the final validated proposal against local fields', async () => {
     const t = await mount();
     t.set('offerApply', true);

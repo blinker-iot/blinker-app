@@ -128,7 +128,7 @@
       <p class="hint save-error" role="alert">云端布局已更新，当前草稿暂时无法保存。取消编辑将放弃修改并显示最新布局。</p>
     } @else if (saveError) { <p class="hint save-error" role="alert">{{ saveError }}</p> }
     @if (studio; as request) {
-      <app-original-ai-studio [endpoints]="request.endpoints" [active]="generationActive && canGenerate"
+      <app-original-ai-studio [endpoints]="request.endpoints" [capabilityNames]="capabilityNames" [active]="generationActive && canGenerate"
         [scopeKey]="request.scopeKey" [offerApply]="true" [replacementWarning]="request.replacementWarning"
         [skin]="skin" [parentImageReady]="imageReady" [offline]="devicePage && !connected"
         (accept)="applyGenerated(request, $event)" (closed)="closeStudio(request)" />

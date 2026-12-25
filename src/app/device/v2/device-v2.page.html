@@ -107,6 +107,7 @@
         [generationScope]="originalGenerationScope" [generationActive]="originalGenerationActive" [allowBlank]="!hasOriginal"
         [liveManifest]="snapshot.manifestAccepted && !snapshot.fromCache"
         [endpoints]="legacyRecord?.previewOnly ? [] : originalEndpoints"
+        [capabilityNames]="device.displayMetadata?.logicalDeviceId === originalContext!.logicalDeviceId ? device.displayMetadata?.capabilities : undefined"
         [editable]="!legacyRecord?.previewOnly && !legacyRecord?.snapshot?.disabled && canEdit && device.config.canEditConsole !== false"
         [layoutConflict]="!!pendingOriginal"
         [controlEnabled]="!savedCanvasReadOnly && !legacyRecord?.previewOnly && !legacyRecord?.snapshot?.disabled && canControl"

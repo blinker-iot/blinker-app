@@ -394,6 +394,33 @@ describe('QA5 AI component generation original template ownership', () => {
     for (const write of Object.values(t.writes)) expect(write).not.toHaveBeenCalled();
   });
 
+  it('keeps another device’s names out of the local old-style preview', async () => {
+    const t = await mount(false, undefined, 'ai', true);
+    const model = t.data.device.dict['device-a'];
+    const metadata = { logicalDeviceId: 'device-b', revision: 1, name: '设备',
+      capabilities: [{ key: 'power', kind: Kind.Property, type: Type.Boolean, displayName: '书房台灯' }] };
+    model.displayMetadata = metadata;
+    t.state.next({ ...snapshot, endpoints: snapshot.endpoints.map(f => ({
+      ...f, manifestKind: Kind.Property, manifestType: Type.Boolean,
+    })) });
+    t.page.chooseOriginal(true);
+    t.fixture.detectChanges();
+    const label = () => t.page.originalStudio!.entries[0].widget['t0'];
+    expect(label()).toBe('电源开关');
+    model.displayMetadata = { ...metadata, logicalDeviceId: 'device-a' };
+    t.state.next({ ...t.state.value, stateRevision: 2 });
+    t.fixture.detectChanges();
+    expect(t.page.originalStudio!.capabilityNames).toEqual(metadata.capabilities);
+    expect(label()).toBe('书房台灯');
+    const preview = t.page.originalStudio!.entries;
+    model.displayMetadata = { ...model.displayMetadata, capabilities: [...metadata.capabilities] };
+    t.state.next({ ...t.state.value, stateRevision: 3 });
+    t.fixture.detectChanges();
+    expect(t.page.originalStudio!.entries).toBe(preview);
+    expect(t.generate).not.toHaveBeenCalled();
+    expect(t.confirm).not.toHaveBeenCalled();
+  });
+
   it('restores only the saved appearance after cancel during the first slow layout check', async () => {
     const t = await mount(false, undefined, 'ai', true);
     const dom: HTMLElement = t.fixture.nativeElement;

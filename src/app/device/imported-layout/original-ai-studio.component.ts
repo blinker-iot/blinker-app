@@ -2,6 +2,7 @@ import { ChangeDetectionStrategy, ChangeDetectorRef, Component, EventEmitter, In
 import { FormsModule } from '@angular/forms';
 import { DEVICE_CONSOLE_HOST } from '../../core/device-v2/console-host';
 import type { DeviceUiEndpoint } from '../../core/device-v2/device-ui.port';
+import type { CapabilityDisplayMetadata } from '../../core/device-v2/display-metadata';
 import { getAuthSessionBinding, isAuthSessionScopeCurrent } from '../../core/services/auth-session-scope';
 import { DataService } from '../../core/services/data.service';
 import { GenerationCreditsComponent, generationCreditScope } from '../../sections/device/device-uic/generation-credits.component';
@@ -31,6 +32,7 @@ const interrupted = '已停止等待，保留当前预览。已发出的请求�
 })
 export class OriginalAiStudioComponent implements OnChanges, OnDestroy {
   @Input({ required: true }) endpoints: readonly DeviceUiEndpoint[] = [];
+  @Input() capabilityNames?: readonly CapabilityDisplayMetadata[];
   @Input({ required: true }) scopeKey = '';
   @Input() active = true;
   @Input() backgrounded = false;
@@ -62,6 +64,7 @@ export class OriginalAiStudioComponent implements OnChanges, OnDestroy {
   copyMessage = '';
   private source: InterfaceTile[] = [];
   private basic: DraftEntry[] = [];
+  private basicNames?: readonly CapabilityDisplayMetadata[];
   cells: Cell[] = [];
   readonly copyMaxRows = ORIGINAL_COPY_MAX_ROWS;
   layoutRows = 0;
@@ -142,13 +145,27 @@ export class OriginalAiStudioComponent implements OnChanges, OnDestroy {
       try {
         this.source = originalAiTiles(this.endpoints);
         if (this.source.length) {
-          this.basic = originalAiArrangement(this.endpoints, this.source);
+          this.basicNames = this.capabilityNames;
+          this.basic = originalAiArrangement(this.endpoints, this.source, this.basicNames);
           this.entries = resume?.proposal ?? this.basic;
           this.prompt = resume?.prompt ?? '';
           this.message = resume?.message ?? '';
         }
       } catch {
         this.message = '旧版布局一次最多生成 64 个组件，请先隐藏不需要的功能。';
+      }
+    }
+    // Display metadata can arrive after the manifest. Keep an existing
+    // generation intact; Reset should still use the current device names.
+    if (owner && this.basic.length && this.basicNames !== this.capabilityNames) {
+      const generated = this.generated;
+      this.basicNames = this.capabilityNames;
+      const updated = originalAiArrangement(this.endpoints, this.source, this.basicNames);
+      const renamed = updated.some(({ widget }, index) => widget['t0'] !== this.basic[index]?.widget['t0']);
+      if (renamed) this.basic = updated;
+      if (renamed && !generated) {
+        this.clearCopy();
+        this.entries = this.basic;
       }
     }
     if (owner) this.values = new Map(this.endpoints.filter(f => f.readable).map(f => [f.key, f.value]));
@@ -161,6 +178,7 @@ export class OriginalAiStudioComponent implements OnChanges, OnDestroy {
     this.clearCopy();
     this.owner = this.prompt = this.message = '';
     this.source = [];
+    this.basicNames = undefined;
     this.entries = this.basic = [];
     this.values.clear();
   }
@@ -202,7 +220,7 @@ export class OriginalAiStudioComponent implements OnChanges, OnDestroy {
     try {
       const result = await this.service.generate(prompt, this.source, 'natural', { signal: controller.signal });
       if (this.request !== controller || this.owner !== this.identity()) return;
-      this.entries = originalAiArrangement(this.endpoints, result.tiles);
+      this.entries = originalAiArrangement(this.endpoints, result.tiles, this.capabilityNames);
     } catch (error) {
       if (this.request === controller && this.owner === this.identity()) {
         const failure = error as { httpStatus?: number; status?: number; code?: string } | undefined;

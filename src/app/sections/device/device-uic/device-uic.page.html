@@ -61,6 +61,7 @@
       @if (showingOriginal || originalOpened) {
         <section [hidden]="!showingOriginal">
         <app-original-ai-studio #studio [endpoints]="originalEndpoints" [deviceName]="device.config.customName || device.deviceName || ''" [scopeKey]="originalScope"
+          [capabilityNames]="device.displayMetadata?.logicalDeviceId === (device.id || device.deviceName) ? device.displayMetadata?.capabilities : undefined"
           [active]="generationActive && canEdit && !device.config.disabled && !snapshot?.accessInvalidated"
               [backgrounded]="originalBackgrounded && canEdit && !device.config.disabled && !snapshot?.accessInvalidated"
               [offline]="originalOffline" [skin]="originalPreviewSkin"

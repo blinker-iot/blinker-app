@@ -1,5 +1,5 @@
 import type { DeviceUiEndpoint } from '../../core/device-v2/device-ui.port';
-import { capabilityDisplayName } from '../../core/device-v2/display-metadata';
+import { capabilityDisplayName, type CapabilityDisplayMetadata } from '../../core/device-v2/display-metadata';
 import { deviceUiRange } from '../../core/device-v2/endpoint-control';
 import { DeviceV2EndpointKind as Kind, DeviceV2ValueType as Type } from '../../core/protocol/device-v2/types';
 import type { InterfaceTile } from '../../sections/device/device-uic/interface-draft';
@@ -98,8 +98,21 @@ export function originalAiDraft(entries: readonly DraftEntry[], endpoints: reado
   });
 }
 
-function makeWidget({ endpoint: field, tile, slider }: Candidate, proposal: InterfaceTile): OriginalWidget {
+// Bind names only when rendering the local layout. Neither account aliases
+// nor real endpoint keys belong in originalAiTiles() or the model request.
+function localTitle({ endpoint, tile }: Candidate, proposal: InterfaceTile,
+  aliases?: readonly CapabilityDisplayMetadata[]): string {
   const title = proposal.title.trim();
+  if (title !== tile.title || !aliases?.length) return title;
+  const alias = aliases.find(a => a.key === endpoint.key && a.kind === endpoint.manifestKind
+    && a.type === endpoint.manifestType)?.displayName?.trim();
+  // Account labels may be longer than a portable 2.0 caption.
+  return alias && encoder.encode(alias).length <= 64 && !/[\u0000-\u001f\u007f-\u009f\ud800-\udfff]/u.test(alias) ? alias : title;
+}
+
+function makeWidget(candidate: Candidate, proposal: InterfaceTile, aliases?: readonly CapabilityDisplayMetadata[]): OriginalWidget {
+  const { endpoint: field, tile, slider } = candidate;
+  const title = localTitle(candidate, proposal, aliases);
   const widget: OriginalWidget = {
     type: 'tex', key: field.key, t0: title, x: 0, y: 0, cols: 4, rows: 2, lstyle: 0,
     clr: proposal.emphasized ? '#389BEE' : '#626D7E',
@@ -122,6 +135,7 @@ function makeWidget({ endpoint: field, tile, slider }: Candidate, proposal: Inte
 /** Selection and order come from AI. Bindings, write modes and ranges never do. */
 export function originalAiArrangement(
   endpoints: readonly DeviceUiEndpoint[], proposal: readonly InterfaceTile[],
+  aliases?: readonly CapabilityDisplayMetadata[],
 ): DraftEntry[] {
   const available = new Map(candidates(endpoints).map(c => [c.tile.id, c] as const));
   const invalid = () => Error('ORIGINAL_AI_PROPOSAL_INVALID');
@@ -134,7 +148,7 @@ export function originalAiArrangement(
       || /[\u0000-\u001f\u007f-\u009f]/u.test(tile.title) || typeof tile.emphasized !== 'boolean'
       || (tile.width !== 4 && tile.width !== 8)) throw invalid();
     available.delete(tile.id);
-    const widget = makeWidget(candidate, tile);
+    const widget = makeWidget(candidate, tile, aliases);
     if (x + widget.cols > 8) { x = 0; y += height; height = 0; }
     widget.x = x;
     widget.y = y;

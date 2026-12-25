@@ -7,6 +7,7 @@ import { OriginalBackgroundPickerComponent } from './original-background-picker.
 import { OriginalBackdropDirective } from './original-backdrop.directive';
 import { originalStyles } from './original-editor-styles';
 import type { DeviceUiEndpoint } from '../../core/device-v2/device-ui.port';
+import type { CapabilityDisplayMetadata } from '../../core/device-v2/display-metadata';
 import { canStartLegacyCanvas, hasLegacyLayout, type LegacyImportRecord } from '../../core/model/legacy-import.model';
 import { DataService } from '../../core/services/data.service';
 import { HorizontalDragScrollDirective } from '../layouter2/horizontal-drag-scroll.directive';
@@ -206,6 +207,7 @@ export class ImportedLayoutComponent implements OnChanges, OnDestroy {
   }
   infoOpen = false;
   @Input() endpoints: readonly DeviceUiEndpoint[] = [];
+  @Input() capabilityNames?: readonly CapabilityDisplayMetadata[];
   @Input() generationScope = '';
   @Input() generationActive = false;
   @Input() liveManifest = false;
