@@ -85,6 +85,7 @@ const testAlarmRetry = args.at(-1) === '--alarm-retry';
 const testAlarmShortcut = args.at(-1) === '--alarm-shortcut';
 const testAlarm = testAlarmShortcut || testAlarmScroll || testAlarmRetry || testAlarmRepeat || args.at(-1) === '--alarm';
 let rejectAlarmSwitch = testAlarmRetry;
+let inboxGate;
 if (testAlarm) args.pop();
 const testRevoked = args.at(-1) === '--sharing-revoked';
 const withSharedCard = testRevoked || testCatalog;
@@ -482,6 +483,7 @@ async function intercept(request, who) {
       return ok(selected);
     }
     if (name === '/api/v2/messages/unread-summary') {
+      if (inboxGate?.waitFor === 'summary') await inboxGate.ready;
       // On a filtered list the summary also includes other categories.
       if (testAlarmScroll) return ok(alarm.unread
         ? { total: 2, categories: { device_alarm: 1, device_sharing: 1 }, beforeCursor: 'test-alarm' }
@@ -494,6 +496,7 @@ async function intercept(request, who) {
       const filter = url.searchParams.get('category');
       if (testAlarmRetry && filter) {
         (result.categoryRetry ??= []).push(filter);
+        if (inboxGate?.waitFor === 'page') await inboxGate.ready;
         if (rejectAlarmSwitch && filter === alarm.category) {
           return request.respond({ status: 503, headers, body: JSON.stringify({ status: 503 }) });
         }
@@ -2044,11 +2047,38 @@ try {
     } else await tap('ion-button.notice-button');
     if (testAlarmRetry) {
       result.step = 'retry the failed category without losing the current filter';
-      await tap('.message-filters button:nth-child(2)');
+      await waitVisible('.message-list .message-open');
+      const pending = async (waitFor, target, expected) => {
+        let release;
+        inboxGate = { waitFor, ready: new Promise(resolve => { release = resolve; }) };
+        try {
+          await tap(`.message-filters button:nth-child(${target})`);
+          const marker = waitFor === 'summary' ? '[data-testid=category-progress]' : '[data-testid=message-loading]';
+          await waitVisible(marker);
+          const state = await page.evaluate(selector => {
+            const buttons = [...document.querySelectorAll('.message-filters button')];
+            return {
+              label: document.querySelector(selector).innerText.trim(),
+              selected: buttons.findIndex(e => e.getAttribute('aria-pressed') === 'true') + 1,
+              pending: buttons.findIndex(e => e.getAttribute('aria-busy') === 'true') + 1,
+              disabled: buttons.length === 3 && buttons.every(e => e.disabled),
+              list: document.querySelector('.message-list')?.getAttribute('aria-busy') ?? null,
+              end: !!document.querySelector('.inbox-hint'),
+            };
+          }, marker);
+          (result.categoryProgress ??= []).push(state);
+          assert.deepEqual(state, { label: expected, selected: target - 1, pending: target, disabled: true,
+            list: waitFor === 'summary' ? 'true' : null, end: false });
+        } finally {
+          inboxGate = undefined;
+          release();
+        }
+      };
+      await pending('summary', 2, '正在加载分享消息');
       await waitVisible('.message-filters button:nth-child(2)[aria-pressed=true]');
       await waitVisible('[data-testid="message-empty"]');
-    }
-    await tap('.message-filters button:nth-child(3)');
+      await pending('page', 3, '正在加载设备报警');
+    } else await tap('.message-filters button:nth-child(3)');
     if (testAlarmRetry) {
       await waitVisible('[data-testid="message-error"] button');
       assert.equal(await page.$eval('.message-filters button:nth-child(2)', el => el.getAttribute('aria-pressed')), 'true');

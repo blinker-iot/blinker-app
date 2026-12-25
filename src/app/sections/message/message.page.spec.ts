@@ -1337,6 +1337,7 @@ function createMessageService() {
     items: [] as MessageItem[],
     summary: { total: 0, categories: {}, beforeCursor: null },
     unreadTotal: 0,
+    hasUnreadSummary: true,
     unreadUnavailable: false,
     hasMore: false,
     hasLoaded: true,

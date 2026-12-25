@@ -211,6 +211,18 @@ ion-infinite-scroll .inbox-hint { min-height: 48px; }
     border-color: transparent;
     font-weight: 600;
   }
+  button[aria-busy='true'] {
+    opacity: 1;
+    border-color: var(--ion-color-primary);
+    color: var(--blinker-text-primary);
+  }
   button span { display: inline-block; margin-left: 4px; max-width: 100%; }
+}
+
+.category-progress {
+  color: var(--blinker-text-secondary);
+  text-align: center;
+  line-height: 1.5;
+  font-size: .875rem;
 }
 .message-icon[data-category='alarm'], .detail-icon[data-category='alarm'] { color: var(--ion-color-danger); }

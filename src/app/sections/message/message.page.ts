@@ -219,7 +219,17 @@ export class MessagePage implements OnInit, DoCheck, OnDestroy {
   }
 
   get initialLoading(): boolean {
-    return this.messageService.loading && this.messages.length === 0;
+    return this.messages.length === 0 && (this.messageService.loading ||
+      (this.messageService.restoringSession && !this.restoreFailed && !this.pageError));
+  }
+
+  get categoryProgress(): string {
+    switch (this.messageService.switchingCategory) {
+      case 'device_alarm': return '正在加载设备报警';
+      case 'device_sharing': return '正在加载分享消息';
+      case 'all': return '正在加载全部消息';
+      default: return '';
+    }
   }
 
   get pageError(): string {

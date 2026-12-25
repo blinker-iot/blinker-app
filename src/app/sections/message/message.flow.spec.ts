@@ -87,6 +87,56 @@ function inbox() {
 describe('MessagePage with MessageService', () => {
   const alarms = convertToParamMap({ category: 'device_alarm' });
 
+  it('shows pending destinations over the last good list, including a return to all while only the counter is late', async () => {
+    const f = alarmInbox();
+    const page = f.enter();
+    try {
+      await tick();
+      const respond = f.server.override;
+      for (const [destination, label] of [
+        ['device_alarm', '正在加载设备报警'], ['device_sharing', '正在加载分享消息'], [undefined, '正在加载全部消息'],
+      ] as const) {
+        const old = f.service.categoryFilter;
+        const rows = page.messages;
+        expect(rows.length).toBeGreaterThan(0);
+        const counter = new Subject<HttpEvent<unknown>>();
+        f.server.override = req => req.url === api.UNREAD_SUMMARY ? counter : respond(req);
+        const work = page.selectCategory(destination);
+        await tick();
+        expect(page.categoryProgress).toBe(label);
+        expect(page.initialLoading).toBe(false);
+        expect(page.retryBusy).toBe(true);
+        expect(page.messages).toBe(rows);
+        expect(f.service.categoryFilter).toBe(old);
+        counter.next(response({ total: 3, categories: { device_alarm: 2, device_sharing: 1 }, beforeCursor: 'before' }));
+        await work;
+        expect(f.service.categoryFilter).toBe(destination);
+        expect(page.categoryProgress).toBe('');
+        expect(f.service.hasUnreadSummary).toBe(true);
+      }
+    } finally { page.ngOnDestroy(); f.service.reset(); }
+  });
+
+  it('retires the pending label and previous unread count when the session changes', async () => {
+    const f = alarmInbox();
+    const page = f.enter();
+    try {
+      await tick();
+      const responseGate = new Subject<HttpEvent<unknown>>();
+      f.server.override = req => req.url === api.COLLECTION ? responseGate : undefined;
+      const work = page.selectCategory('device_alarm');
+      expect(page.categoryProgress).toBe('正在加载设备报警');
+      expect(f.service.hasUnreadSummary).toBe(true);
+      f.changeAccount();
+      expect(page.categoryProgress).toBe('');
+      expect(f.service.hasUnreadSummary).toBe(false);
+      responseGate.next(response({ items: [], nextCursor: null }));
+      await work;
+      expect(page.categoryProgress).toBe('');
+      expect(f.service.categoryFilter).toBeUndefined();
+    } finally { page.ngOnDestroy(); f.service.reset(); }
+  });
+
   function alarmInbox() {
     const f = inbox();
     const lists: Array<string | null> = [];
@@ -117,6 +167,8 @@ describe('MessagePage with MessageService', () => {
     const page = f.enter();
     await tick();
     expect(f.calls).toEqual([]);
+    expect(page.initialLoading).toBe(true);
+    expect(f.service.hasUnreadSummary).toBe(false);
     f.session.auth = {};
     f.session.sessionEpoch++;
     f.session.authRestoreCompleted.next(true);

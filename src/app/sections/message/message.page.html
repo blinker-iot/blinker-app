@@ -21,6 +21,7 @@
       <ion-button
         class="header-action"
         [attr.aria-label]="messageService.unreadUnavailable ? '未读数暂不可用' :
+          !messageService.hasUnreadSummary ? '尚未获取未读数' :
           unreadTotal > 0 ? '将所有分类的消息标为已读，共' + unreadTotal + '条未读' : '暂无未读消息'"
         [disabled]="markingAllRead || messageService.unreadUnavailable || unreadTotal === 0"
         (click)="markAllRead()"
@@ -77,7 +78,7 @@
     }
 
     @if (!detailItem && !openingLinkedDetail && (messages.length || messageService.hasLoaded)) {
-      @if (!messageService.unreadUnavailable && (messages.length || unreadTotal > 0)) {
+      @if (messageService.hasUnreadSummary && !messageService.unreadUnavailable && (messages.length || unreadTotal > 0)) {
       <div class="message-summary" aria-live="polite">
         @if (sharingUnreadCount > 0) {
           <span class="category-unread-badge">分享 {{ sharingUnreadCount }}</span>
@@ -86,10 +87,13 @@
       </div>
       }
       <nav class="message-filters" aria-label="消息分类">
-        <button type="button" [attr.aria-pressed]="!messageService.categoryFilter" [disabled]="retryBusy" (click)="selectCategory()">全部</button>
-        <button type="button" [attr.aria-pressed]="messageService.categoryFilter === 'device_sharing'" [disabled]="retryBusy" (click)="selectCategory('device_sharing')">分享</button>
-        <button type="button" [attr.aria-pressed]="messageService.categoryFilter === 'device_alarm'" [disabled]="retryBusy" (click)="selectCategory('device_alarm')">设备报警@if (!messageService.unreadUnavailable && alarmUnreadCount > 0) { <span> {{ alarmUnreadCount }}</span> }</button>
+        <button type="button" [attr.aria-pressed]="!messageService.categoryFilter" [attr.aria-busy]="messageService.switchingCategory === 'all'" [disabled]="retryBusy" (click)="selectCategory()">全部</button>
+        <button type="button" [attr.aria-pressed]="messageService.categoryFilter === 'device_sharing'" [attr.aria-busy]="messageService.switchingCategory === 'device_sharing'" [disabled]="retryBusy" (click)="selectCategory('device_sharing')">分享</button>
+        <button type="button" [attr.aria-pressed]="messageService.categoryFilter === 'device_alarm'" [attr.aria-busy]="messageService.switchingCategory === 'device_alarm'" [disabled]="retryBusy" (click)="selectCategory('device_alarm')">设备报警@if (!messageService.unreadUnavailable && alarmUnreadCount > 0) { <span> {{ alarmUnreadCount }}</span> }</button>
       </nav>
+      @if (categoryProgress && messages.length) {
+        <div class="category-progress" role="status" data-testid="category-progress">{{ categoryProgress }}</div>
+      }
     }
 
     @if (openingLinkedDetail || (detailItem && detailLoading && !confirmingRead)) {
@@ -143,7 +147,7 @@
     } @else if (initialLoading) {
     <div class="message-state" role="status" data-testid="message-loading">
       <ion-spinner name="crescent" aria-hidden="true"></ion-spinner>
-      <strong>正在加载消息</strong>
+      <strong>{{ categoryProgress || (messageService.restoringSession ? '正在恢复登录状态' : '正在加载消息') }}</strong>
     </div>
     } @else if ((listError || (actionError && !removalConfirmed)) && messages.length === 0) {
     <div class="message-state message-state--error" role="alert" data-testid="message-error">
@@ -171,7 +175,7 @@
       </div>
       }
 
-    <section #inbox class="message-list" aria-label="消息列表">
+    <section #inbox class="message-list" aria-label="消息列表" [attr.aria-busy]="messageService.loading">
       @for (message of messages; track message.id) {
       <article class="message-item" [class.is-unread]="message.unread">
         <button
@@ -223,7 +227,7 @@
       }
 
     </section>
-    @if (!messageService.hasMore && !messageService.errorMessage) {
+    @if (!messageService.hasMore && !messageService.errorMessage && !messageService.loading) {
     <div class="inbox-hint" role="status">以上是全部消息</div>
     }
     }

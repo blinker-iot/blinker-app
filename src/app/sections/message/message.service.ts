@@ -41,6 +41,7 @@ export class MessageService {
   private readonly currentItems = signal<MessageItem[]>([]);
   private readonly currentSummary = signal<UnreadSummary>(this.emptySummary());
   private readonly summaryUnavailable = signal(false);
+  private readonly summaryReceived = signal(false);
   private currentNextCursor: string | null = null;
   private currentFilters: MessageListFilters = { limit: 15 };
   private loaded = false;
@@ -121,6 +122,19 @@ export class MessageService {
   get categoryFilter(): string | undefined {
     this.syncSession();
     return this.currentFilters.category;
+  }
+
+  // Keep the committed filter on the rows until both responses settle.
+  // An omitted category is a real destination when returning to all messages.
+  get switchingCategory(): string | undefined {
+    this.syncSession();
+    const next = this.pendingFilters;
+    return next && next.category !== this.currentFilters.category ? next.category ?? 'all' : undefined;
+  }
+
+  get hasUnreadSummary(): boolean {
+    this.syncSession();
+    return this.summaryReceived();
   }
 
   get nextCursor(): string | null {
@@ -252,7 +266,10 @@ export class MessageService {
       this.acceptNextCursor(page.nextCursor);
       if (summaryRequestId === this.summaryRequestId) {
         this.summaryUnavailable.set(!summary);
-        if (summary) this.currentSummary.set(summary);
+        if (summary) {
+          this.currentSummary.set(summary);
+          this.summaryReceived.set(true);
+        }
       }
       this.currentFilters = normalizedFilters;
       this.loaded = true;
@@ -496,6 +513,7 @@ export class MessageService {
     this.observedSessionEpoch = this.dataService.sessionEpoch;
     this.currentItems.set([]);
     this.currentSummary.set(this.emptySummary());
+    this.summaryReceived.set(false);
     this.summaryUnavailable.set(false);
     this.currentNextCursor = null;
     this.currentFilters = { limit: 15 };
@@ -689,6 +707,7 @@ export class MessageService {
       // needs exactly its own beforeCursor, never the newer push snapshot.
       if (requestId === this.summaryRequestId) {
         this.currentSummary.set(summary);
+        this.summaryReceived.set(true);
         this.summaryUnavailable.set(false);
       }
       return summary;
