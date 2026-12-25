@@ -10,6 +10,14 @@ import { Layouter2Widget } from '../config';
 import { NgStyle } from '@angular/common';
 // import {Gauge} from 'svg-gauge-latest';
 
+// Match the V2 readout's two-place rounding. Keep integer strings intact:
+// they can carry the exact digits of a counter beyond Number.MAX_SAFE_INTEGER.
+export function widgetNumberReading<T>(value: T): T | number {
+  const n = typeof value === 'string' && value.includes('.') ? Number(value) : value;
+  if (typeof n !== 'number' || !Number.isFinite(n) || Math.abs(n) > Number.MAX_SAFE_INTEGER) return value;
+  return Number.isInteger(n) ? n : Number(n.toFixed(2));
+}
+
 @Component({
   selector: 'widget-number',
   templateUrl: 'widget-number.html',
@@ -44,12 +52,8 @@ export class WidgetNumberComponent implements Layouter2Widget {
   }
 
   get value() {
-    let val = this.getValue(['val', 'value']);
-    if (typeof val == 'undefined') return 0;
-    try {
-      if (val.toString().indexOf('.') > -1) return Math.floor(val * 100) / 100;
-    } catch (error) {}
-    return val;
+    const val = this.getValue(['val', 'value']);
+    return val === undefined ? 0 : widgetNumberReading(val);
   }
 
   get unit() {

@@ -127,6 +127,31 @@ describe('imported original Blinker tiles', () => {
     expect(t.command).not.toHaveBeenCalled();
   });
 
+  it.each([
+    [1.15, '1.15'], [0.29, '0.29'], [-1.1, '-1.1'], [Math.fround(23.4), '23.4'],
+    [32.375, '32.38'], [-32.375, '-32.38'], [999.999, '1000'],
+    [0, '0'], [-0.004, '0'], [1e-7, '0'],
+  ] as const)('rounds the displayed reading %s without changing its sample or unit', (value, expected) => {
+    const t = render('num', { lstyle: 1, t0: '温度', uni: '°C' }, value);
+    expect(t.host.querySelector('widget-number .value')?.textContent).toBe(expected);
+    expect(t.host.querySelector('widget-number .unit')?.textContent).toBe('°C');
+    expect(t.host.querySelector('fieldset')?.classList.contains('long-reading')).toBe(false);
+    expect(t.fixture.componentInstance.readingLength).toBe(expected.length);
+    expect(t.fixture.componentInstance.display.val).toBe(value);
+    expect(t.command).not.toHaveBeenCalled();
+  });
+
+  it('keeps a cleared unit and exact gauge position when rounding the caption', () => {
+    const t = render('num', { lstyle: 4, uni: '', min: 0, max: 100 }, 32.375);
+    t.set('endpoint', { id: 1, key: 'lamp', role: 'property', valueType: 'number', readable: true, unit: '°C' });
+    expect(t.host.querySelector('.gauge-value')?.textContent).toBe('32.38');
+    expect(t.host.querySelector('.gauge .amount')?.getAttribute('stroke-dasharray')).toBe('32.375 100');
+    expect(t.host.querySelector('widget-number .label2')?.textContent).toBe('');
+    t.set('value', undefined);
+    expect(t.host.querySelector('.gauge-value')?.textContent).toBe('—');
+    expect(t.command).not.toHaveBeenCalled();
+  });
+
   it('fits short labels in a two-column text tile and recalculates after a live reading', () => {
     const t = render('tex', { t0: '工作模式', cols: 2, rows: 1 });
     const box = t.host.querySelector<HTMLElement>('.textbox')!;
@@ -543,8 +568,11 @@ describe('imported original Blinker tiles', () => {
 
   it('uses exact digits for 64-bit counts in both data and text widgets', () => {
     const count = BigInt('18446744073709551615');
-    const t = render('num', { lstyle: 4, uni: '次' }, count);
+    const t = render('num', { lstyle: 4, uni: '次', val: '18446744073709551615' });
     expect(t.host.querySelector('.gauge-value')?.textContent).toBe('18446744073709551615');
+    t.set('value', count);
+    expect(t.host.querySelector('.gauge-value')?.textContent).toBe('18446744073709551615');
+    expect(t.host.querySelector('fieldset')?.classList.contains('long-reading')).toBe(true);
     expect(t.host.querySelector('.gauge .amount')?.getAttribute('stroke-dasharray')).toBe('100 100');
     t.set('value', BigInt('-9223372036854775808'));
     expect(t.host.querySelector('.gauge-value')?.textContent).toBe('-9223372036854775808');

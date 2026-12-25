@@ -4,7 +4,7 @@ import { NativeService } from '../../core/services/native.service';
 import { LayouterService } from '../layouter.service';
 import { WidgetButtonComponent } from '../layouter2/widgets/widget-button/widget-button';
 import { WidgetInputComponent } from '../layouter2/widgets/widget-input/widget-input';
-import { WidgetNumberComponent } from '../layouter2/widgets/widget-number/widget-number';
+import { WidgetNumberComponent, widgetNumberReading } from '../layouter2/widgets/widget-number/widget-number';
 import { WidgetRangeComponent } from '../layouter2/widgets/widget-range/widget-range';
 import { WidgetTextComponent } from '../layouter2/widgets/widget-text/widget-text';
 import { originalSkin, type OriginalWidget } from './imported-document';
@@ -232,10 +232,13 @@ export class OriginalTileComponent implements DoCheck {
     // The 2.6 Dashboard slider is display-only. A saved value is not a fresh
     // reading, even if the same numeric field is writable on a newer device.
     const slider = this.type === 'sli';
-    const v = numeric(slider ? this.value : this.value ?? w?.['val'] ?? w?.['value']);
-    // The codec returns 64-bit counters outside the safe JS integer range
-    // as bigint. Keep their exact digits in readouts, never in controls.
-    const readout = (this.type === 'num' || slider) && typeof this.value === 'bigint' ? String(this.value) : v;
+    const sample = slider ? this.value : this.value ?? w?.['val'] ?? w?.['value'];
+    const v = numeric(sample);
+    // Counters can arrive as bigint or as integer text in a saved layout.
+    // Keep their exact digits in readouts, never in controls.
+    const exactCounter = typeof sample === 'bigint' || (typeof sample === 'string' && v !== undefined &&
+      Math.abs(v) > Number.MAX_SAFE_INTEGER && /^[+-]?\d+$/.test(sample.trim()));
+    const readout = (this.type === 'num' || slider) && exactCounter ? String(sample).trim() : v;
     const style = numeric(w?.lstyle) ?? 0;
     const maxStyle = this.type === 'tex' ? 6 : this.type === 'btn' ? 4 : 5;
     const missingReading = this.type === 'tex' && style === 6 && field?.readable &&
@@ -255,7 +258,7 @@ export class OriginalTileComponent implements DoCheck {
     };
     this.readingValue = this.display.val;
     if (this.binding.draft !== undefined) this.display.val = this.binding.draft;
-    this.readingLength = this.type === 'num' ? String(this.readingValue).length : 0;
+    this.readingLength = this.type === 'num' ? String(widgetNumberReading(this.readingValue)).length : 0;
     this.gaugeArc = this.type === 'num' ? gaugeArcs[this.display.lstyle] ?? '' : '';
     if (this.type === 'tex') {
       this.captionCols = Math.min(8, Math.max(1, numeric(w.cols) ?? 1));
