@@ -5,7 +5,7 @@ import { ShareManagerPage } from './share-manager.page';
 import { DataService } from '../../../core/services/data.service';
 import { installConsole } from '../../../core/services/device-console.service';
 import { DeviceV2SharingService } from '../../../core/services/device-v2-sharing.service';
-import { BehaviorSubject, of, Subject } from 'rxjs';
+import { BehaviorSubject, of, Subject, TimeoutError } from 'rxjs';
 import { type DeviceV2ReceivedDevice, GatewayHttpError } from '../../../core/model/response.model';
 import { API } from '../../../configs/api.config';
 import { loadDeviceCatalog, removeDeviceCatalog } from '../../../core/device-v2/device-catalog-cache';
@@ -1728,6 +1728,69 @@ describe('ShareManagerPage input and inventory', () => {
         expect(f.data.device.list.includes('fan')).toBe(second === 'stale');
         expect(f.data.hasLeftShare('fan', 'F')).toBe(false);
       } finally { close(); }
+    });
+
+  it.each(['entry', 'push', 'fallback'] as const)(
+    'keeps the verified downgrade, the missing card and the error if confirmation times out on %s', async mode => {
+      const { f, scope, fan, viewer, get, response, start, close } = receivedCards('timeout-' + mode);
+      const confirm = new Subject<ReturnType<typeof response>>();
+      try {
+        start();
+        get.mockReturnValueOnce(of(response(viewer))).mockReturnValueOnce(confirm);
+        f.page.ionViewDidEnter();
+        const check = f.sharing.watchOwnerChanges.mock.calls[0][0];
+        if (mode === 'fallback') await check(false, () => true);
+        const read = mode === 'entry' ? f.page.loadShares() : check(mode === 'push', () => true);
+        await vi.waitFor(() => expect(confirm.observed).toBe(true));
+        confirm.error(new TimeoutError());
+        await read;
+        expect(get).toHaveBeenCalledTimes(2);
+        expect(f.page.loadError).toBe(mode === 'entry' ? overview.PARTIAL : overview.RECEIVED_FAILED);
+        expect(f.page.receivedDevices).toEqual([viewer, fan]);
+        expect(f.data.device.dict.lamp.data).toMatchObject({ shareId: 'G1', accessRole: 'viewer', canCommand: false });
+        expect(f.data.device.dict.lamp.config.canEditConsole).toBe(false);
+        expect(f.data.device.dict.fan.data).toMatchObject({ shareId: 'F', canCommand: true });
+        const catalog = loadDeviceCatalog(scope)!;
+        expect(catalog.find(row => row.device.logicalDeviceId === 'lamp')?.access?.role).toBe('viewer');
+        expect(catalog.find(row => row.device.logicalDeviceId === 'fan')?.access?.shareId).toBe('F');
+        expect(catalog.find(row => row.device.logicalDeviceId === 'owned')?.shared).toBe(false);
+        expect(f.data.hasLeftShare('fan', 'F')).toBe(false);
+        expect(f.sharing.leaveShare).not.toHaveBeenCalled();
+      } finally { confirm.complete(); close(); }
+    });
+
+  it.each(['account', 'older-version', 'older-grant', 'upgrade', 'partial', 'new-directory'] as const)(
+    'does not apply an unsafe received snapshot after a failed recheck (%s)', async scenario => {
+      const { f, scope, lamp, fan, viewer, get, response, start, close } = receivedCards('guard-' + scenario);
+      const confirm = new Subject<ReturnType<typeof response>>();
+      const initial = scenario === 'upgrade' ? viewer : lamp;
+      const observed = scenario === 'upgrade' ? { ...lamp, share: { ...lamp.share, version: 6, updatedAt: 600 } }
+        : scenario === 'older-version' ? { ...viewer, share: { ...viewer.share, version: 3, updatedAt: 300 } }
+        : scenario === 'older-grant' ? { ...viewer, share: { ...viewer.share, shareId: 'previous', createdAt: 50 } }
+        : viewer;
+      try {
+        start(initial);
+        const first = response(observed);
+        get.mockReturnValueOnce(of(scenario === 'partial' ? first.clone({ status: 206 }) : first))
+          .mockReturnValueOnce(confirm);
+        const read = f.page.loadShares();
+        if (scenario !== 'partial') {
+          await vi.waitFor(() => expect(confirm.observed).toBe(true));
+          if (scenario === 'account') f.data.sessionEpoch++;
+          if (scenario === 'new-directory') f.data.share.received = [fan, initial];
+          confirm.error(new TimeoutError());
+        }
+        await read;
+        expect(get).toHaveBeenCalledTimes(scenario === 'partial' ? 1 : 2);
+        expect(f.page.receivedDevices).toEqual(scenario === 'new-directory' ? [fan, initial] : [initial, fan]);
+        expect(f.data.device.dict.lamp.data).toMatchObject({
+          shareId: 'G1', accessRole: initial.share.role, canCommand: scenario !== 'upgrade',
+        });
+        expect(f.data.device.dict.lamp.config.canEditConsole).toBe(scenario !== 'upgrade');
+        expect(loadDeviceCatalog(scope)?.find(row => row.device.logicalDeviceId === 'lamp')?.access?.role)
+          .toBe(initial.share.role);
+        expect(f.data.device.list).toContain('fan');
+      } finally { confirm.complete(); close(); }
     });
 
   it('does not enable new control from a first read if the confirmation no longer lists that grant', async () => {

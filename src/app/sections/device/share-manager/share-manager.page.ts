@@ -472,8 +472,8 @@ export class ShareManagerPage implements OnInit, OnDestroy {
   }
 
   // The gateway can omit a grant that changed while presence was read. Confirm
-  // missing home cards once against a second full directory. Keep the original
-  // view on either failure and never turn an omission into a permanent leave.
+  // missing home cards once against a second full directory. Neither an
+  // omission nor a failed confirmation is evidence that the recipient left.
   private async prepareReceivedUpdate(current: () => boolean): Promise<() => void> {
     const inventory = this.dataService.device;
     const before = this.receivedDevices;
@@ -483,6 +483,7 @@ export class ShareManagerPage implements OnInit, OnDestroy {
       if (shareId) cards.set(id, shareId);
     }
     const valid = () => current() && inventory === this.dataService.device && before === this.receivedDevices;
+    const canApply = () => valid() && !this.receivedWake && this.visibility?.active.value !== false;
     const excludeVisible = (rows: ShareDate['received']) => {
       for (const row of rows) {
         const id = row.logicalDeviceId;
@@ -497,12 +498,28 @@ export class ShareManagerPage implements OnInit, OnDestroy {
     excludeVisible(rows);
     if (cards.size) {
       if (this.receivedWake || this.visibility?.active.value === false) return () => {};
-      rows = await this.sharing.listReceived();
+      try {
+        rows = await this.sharing.listReceived();
+      } catch (error) {
+        // Preserve membership, but don't keep command access just because
+        // another card needs confirmation. Supply only read-only observations
+        // to the same grant/version merge used by a successful pair of reads.
+        if (canApply()) {
+          const restrictions = this.currentReceived(first).filter(({ share }) =>
+            share?.state === 'active' && share.role === 'viewer' && !share.canEditConsole);
+          if (restrictions.length) {
+            this.retiringReceivedCards = true;
+            try { this.dataService.updateReceivedShareCards(before, restrictions); }
+            finally { this.retiringReceivedCards = false; }
+          }
+        }
+        throw error;
+      }
       excludeVisible(rows);
     }
     // A full page read can still be waiting on its owner requests at this point.
     return () => {
-      if (!valid() || this.receivedWake || this.visibility?.active.value === false) return;
+      if (!canApply()) return;
       this.retiringReceivedCards = true;
       try {
         this.dataService.updateReceivedShareCards(this.currentReceived(rows),
