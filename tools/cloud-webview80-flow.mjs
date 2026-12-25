@@ -2047,7 +2047,17 @@ try {
     } else await tap('ion-button.notice-button');
     if (testAlarmRetry) {
       result.step = 'retry the failed category without losing the current filter';
-      await waitVisible('.message-list .message-open');
+      // The rows can exist before Ionic has finished moving the incoming page.
+      // Do not hold the next counter request until the first page has settled.
+      await waitVisible('.message-content > .inbox-hint');
+      await page.waitForFunction(() => {
+        const page = document.querySelector('app-message:not(.ion-page-hidden):not(.ion-page-invisible)');
+        const row = page?.querySelector('.message-list[aria-busy=false] .message-open');
+        const button = page?.querySelector('.message-filters button:nth-child(2)');
+        if (!page?.querySelector('.message-filters button:first-child[aria-pressed=true]') || !row?.offsetHeight || !button?.offsetHeight || button.disabled) return false;
+        const { x, y, width, height } = button.getBoundingClientRect();
+        return Math.abs(page.getBoundingClientRect().x) < 1 && button.contains(document.elementFromPoint(x + width / 2, y + height / 2));
+      });
       const pending = async (waitFor, target, expected) => {
         let release;
         inboxGate = { waitFor, ready: new Promise(resolve => { release = resolve; }) };
@@ -2063,7 +2073,7 @@ try {
               pending: buttons.findIndex(e => e.getAttribute('aria-busy') === 'true') + 1,
               disabled: buttons.length === 3 && buttons.every(e => e.disabled),
               list: document.querySelector('.message-list')?.getAttribute('aria-busy') ?? null,
-              end: !!document.querySelector('.inbox-hint'),
+              end: !!document.querySelector('.message-content > .inbox-hint'),
             };
           }, marker);
           (result.categoryProgress ??= []).push(state);
