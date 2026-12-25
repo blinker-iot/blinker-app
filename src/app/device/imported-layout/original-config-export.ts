@@ -13,11 +13,12 @@ function field(value: unknown, key: string | number): unknown {
   return value && typeof value === 'object' ? Object.getOwnPropertyDescriptor(value, key)?.value : undefined;
 }
 
-// Some 2.0 captions use // as a divider. Only allow plain, non-empty words
-// on both sides, never a leading //, a host with a dot, a scheme or a path.
+// 2.0 captions can divide labels containing units and parentheses with //.
+// Keep title text distinct from hosts, schemes, paths and URL escapes.
 function isDividedCaption(name: string, value: string): boolean {
   return /^t[0-4]$/.test(name) && value.includes('//') && !/\s\/\/\S/.test(value) &&
-    value.split('//').every(part => /^[\p{L}\p{N}][\p{L}\p{N}_ -]*$/u.test(part.trim()));
+    !/%[0-9a-f]{2}/i.test(value) &&
+    value.split('//').every(part => /^[\p{L}\p{N}][\p{L}\p{N}\p{M}_ ()（）°℃℉%％-]*$/u.test(part.trim()));
 }
 
 // Only read scalar settings, including older spellings that the tile still displays.

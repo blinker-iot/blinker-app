@@ -98,6 +98,22 @@ describe('copy an existing 2.0 canvas', () => {
     expect(() => copy(cell('btn', { key: 'a//b' }))).toThrow('ORIGINAL_CONFIG_EXPORT_KEY');
   });
 
+  it('preserves 2.0 dividers beside units and parentheses while still excluding addresses', () => {
+    const encoded = copy(
+      cell('tex', { t0: '温度//湿度（室内）', t1: '温度(°C) // 湿度(%)' }),
+      cell('cha', { t0: '湿度％//温度℃', t1: '开关①//状态（泵）', t2: '打开//关闭//待机' }),
+      cell('tab', { t0: '温度//PRIVATE%2Edomain', t1: '图 //PRIVATE', t2: '图//PRIVATE。invalid',
+        t3: '数值//PRIVATE/test', t4: '图//PRIVATE:9000' }),
+      cell('btn', { t0: '温度//(室外) javascript:PRIVATE', t1: '温度//(室内) https://PRIVATE.invalid' }),
+    );
+    expect(encoded).not.toContain('PRIVATE');
+    const { dashboard } = parseOriginalLayoutPaste(encoded).document;
+    expect(dashboard[0]).toMatchObject({ t0: '温度//湿度（室内）', t1: '温度(°C) // 湿度(%)' });
+    expect(dashboard[1]).toMatchObject({ t0: '湿度％//温度℃', t1: '开关①//状态（泵）', t2: '打开//关闭//待机' });
+    expect(dashboard[2]).toMatchObject({ t0: '', t1: '', t2: '', t3: '', t4: '' });
+    expect(dashboard[3]).toMatchObject({ t0: '', t1: '' });
+  });
+
   it('omits private links, metadata, readings and commands without evaluating accessors or mutating the draft', () => {
     const url = 'https://private.invalid/pic?t=PRIVATE';
     const custom = { ...skin, owner: 'PRIVATE', background: { img: url, isFull: true, token: 'PRIVATE' } };
