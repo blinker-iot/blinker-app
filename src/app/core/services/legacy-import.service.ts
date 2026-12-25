@@ -3,6 +3,7 @@ import { Injectable } from '@angular/core';
 import { ParamMap } from '@angular/router';
 import { BehaviorSubject, Subject, catchError, defer, firstValueFrom, from, map, of, startWith, switchMap } from 'rxjs';
 import { API } from '../../configs/api.config';
+import { getServiceRegion } from '../../configs/service-region.config';
 import { legacyDeviceImage } from '../model/legacy-device-image';
 import { LegacyImportPreview, LegacyImportRecord, LegacyImportSync, LegacySource, legacySource, canUseLegacySource } from '../model/legacy-import.model';
 import { DataService } from './data.service';
@@ -41,6 +42,34 @@ export class LegacyImportService {
   private readonly invalidated = new Subject<LegacySource | null>();
   readonly displayInvalidated = this.invalidated.asObservable();
   private loadedEpoch?: number;
+  private interrupted?: {
+    scope: string; region: string; epoch: number; preview: LegacyImportPreview; receipt?: LegacyImportSync;
+    names?: Map<string, string>; timer: ReturnType<typeof setTimeout>;
+  };
+
+  clearInterrupted(): void {
+    if (this.interrupted) clearTimeout(this.interrupted.timer);
+    this.interrupted = undefined;
+  }
+
+  // Keep the server-issued continuation only in memory, never the password or phone.
+  rememberInterrupted(preview: LegacyImportPreview, receipt?: LegacyImportSync, names?: ReadonlyMap<string, string>): void {
+    this.clearInterrupted();
+    const scope = this.cacheKey;
+    const remaining = preview.expiresAt - Date.now();
+    if (!scope || !this.data.auth?.accessToken || !preview.authorization
+        || !Number.isSafeInteger(remaining) || remaining <= 0 || receipt?.nextOffset === null) return;
+    const timer = setTimeout(() => this.clearInterrupted(), Math.min(remaining, 30 * 60_000));
+    this.interrupted = { scope, region: getServiceRegion(), epoch: this.data.sessionEpoch, preview: { ...preview, items: [], issues: [] }, names: names && new Map(names), receipt, timer };
+  }
+
+  takeInterrupted(): { preview: LegacyImportPreview; receipt?: LegacyImportSync; names?: ReadonlyMap<string, string> } | undefined {
+    const current = this.interrupted;
+    this.clearInterrupted();
+    if (!current || !this.data.auth?.accessToken || current.epoch !== this.data.sessionEpoch
+        || current.scope !== this.cacheKey || current.region !== getServiceRegion() || current.preview.expiresAt <= Date.now()) return;
+    return { preview: current.preview, receipt: current.receipt, names: current.names };
+  }
   private inventoryRevision = 0;
   private readonly enrollments = new WeakMap<LegacyImportRecord, {
     source: LegacySource; epoch: number; cache?: string; method: 'key' | 'ble';
@@ -66,7 +95,9 @@ export class LegacyImportService {
       }
     });
     data.authDataChanged.subscribe(() => {
+      if (this.interrupted && (!data.auth?.accessToken || this.interrupted.region !== getServiceRegion())) this.clearInterrupted();
       if (!data.auth || data.sessionEpoch !== epoch || cache !== this.cacheKey) {
+        this.clearInterrupted();
         if (!data.auth || cache !== this.cacheKey) {
           keepListedPreviews(cache, []);
           forgetDirectoryCards(cache);
@@ -93,6 +124,12 @@ export class LegacyImportService {
     const result = await this.post<LegacyImportSync>('/sync', { authorization, offset });
     this.assertSession(epoch, cache);
     if (!Array.isArray(result?.results)) return result;
+    // A receipt with an ID but no projection still supersedes pre-import directory reads.
+    if (result.results.some(item => item && !item.code && !item.record && item.sourceId)) {
+      this.inventoryRevision++;
+      this.loadTask = undefined;
+      this.loadedEpoch = undefined;
+    }
     // A conflict-only batch has no successful records. A pending canvas for
     // that exact source must still disappear, including any late detail GET.
     const disputed = confirmedPendingCards(cache).filter(card => result.results.some(item =>

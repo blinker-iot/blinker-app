@@ -1,13 +1,7 @@
 @if (!detail || !selected) {
 <ion-header>
   <ion-toolbar>
-    @if (!detail && themeTarget) {
-      <ion-buttons slot="start">
-        <button class="icon" type="button" aria-label="返回选择设备" [disabled]="openingTheme" (click)="backToDevices()">
-          <i class="fa-light fa-chevron-left" aria-hidden="true"></i>
-        </button>
-      </ion-buttons>
-    } @else if (!busy || detail) {
+    @if ((!busy && !openingTheme) || detail) {
       <ion-buttons slot="start"><ion-back-button defaultHref="/home/profile" text=""></ion-back-button></ion-buttons>
     }
     <ion-title class="migration-title">点灯2.0旧版设备迁入</ion-title>
@@ -40,13 +34,27 @@
             <button type="button" aria-label="关闭授权码提示" (click)="error = ''">关闭</button>
           </div>
         }
+        <ng-template #connectActions>
+          @if (!record.previewOnly && !sourceOnly && !record.snapshot.disabled && !record.logicalDeviceId
+            && (canGetAuthorizationCode(record) || (allowBle && canUse(record, 'ble')))) {
+            <div class="connect-actions" role="group" aria-label="接入设备">
+              @if (canGetAuthorizationCode(record)) {
+                <button class="get-key" type="button" (click)="getAuthorizationCode()" [disabled]="busy || openingAuthorizationCode || openingConnection">
+                  <i class="fa-light fa-key" aria-hidden="true"></i>{{ openingAuthorizationCode ? '正在打开…' : '获取网络接入授权码' }}
+                </button>
+              }
+              @if (allowBle && canUse(record, 'ble')) {
+                <button class="pair-ble" type="button" (click)="connect('ble')" [disabled]="busy || openingAuthorizationCode || openingConnection">
+                  <i class="fa-brands fa-bluetooth-b" aria-hidden="true"></i>蓝牙接入
+                </button>
+              }
+              @if (canGetAuthorizationCode(record)) { <p>将授权码写入新版固件，设备联网后即可控制。</p> }
+            </div>
+          }
+        </ng-template>
         @if (modernPending) {
           <h2>设备接入设置</h2>
-          @if (!record.previewOnly) {
-            @if (!needsCheck(record)) { <p>设备资料已同步。请按新版固件支持的方式接入设备。</p> }
-            <app-menu-list appearance="settings" [detailed]="true" [items]="detailMenu"
-              (itemSelected)="selectDetailItem($event)"></app-menu-list>
-          }
+          <ng-container [ngTemplateOutlet]="connectActions"></ng-container>
           <ng-container [ngTemplateOutlet]="deviceDetails"></ng-container>
         } @else {
         <app-imported-layout #layout [record]="record" [devicePage]="true" [allowBlank]="!sourceOnly && canStartCanvas(record)"
@@ -61,9 +69,7 @@
             } @else if (sourceOnly) {
               <span>（仅供查看）</span>
             } @else if (canGetAuthorizationCode(record)) {
-              <button class="header-action get-key" type="button" (click)="getAuthorizationCode()" [disabled]="openingAuthorizationCode || openingConnection">
-                {{ openingAuthorizationCode ? '正在打开…' : '获取此设备授权码' }}
-              </button>
+              <span>（待接入）</span>
             } @else if (managedId) {
               <button class="header-action open-registered" type="button" [disabled]="openingAuthorizationCode || openingConnection"
                 (click)="connect('device', record)">打开已注册设备</button>
@@ -73,6 +79,7 @@
               <span>{{ record.snapshot.disabled ? '（已禁用）' : needsCheck(record) ? '（待核对）' : '（待接入）' }}</span>
             }
           </div>
+          <div originalConnect><ng-container [ngTemplateOutlet]="connectActions"></ng-container></div>
           <ng-container originalActions>
             @for (action of detailMenu; track action.id) {
               <button type="button" class="original-action" [disabled]="action.disabled"
@@ -117,7 +124,7 @@
             </details>
           }
         </section>
-        @if (!sourceOnly && !record.snapshot.disabled && !modernPending) {
+        @if (!sourceOnly && !record.snapshot.disabled && !modernPending && record.logicalDeviceId) {
         <section>
           <h2>接入设备</h2>
           <p>先为这台硬件安装对应的 V2 固件，再选择固件支持的接入方式。只改服务器地址无法升级旧协议。</p>
@@ -171,7 +178,21 @@
       </ol>
 
       @if (step === 1) {
+        @if (checkingDirectory) {
+          <div class="progress" role="status"><h1>正在读取已迁入设备</h1><ion-progress-bar type="indeterminate"></ion-progress-bar></div>
+        } @else if (existingCount) {
+          <img class="art saved" src="img/legacy-import/saved.webp" alt="" />
+          <h1>已迁入 <strong>{{ existingCount }}</strong> 台设备</h1>
+          <p class="sync-hint">设备已保存在 <bdi>{{ destination }}</bdi>。从首页打开任意待接入设备，即可获取授权码或通过蓝牙接入。</p>
+          <button class="primary" type="button" (click)="goHome()">查看已迁入设备</button>
+          <button class="link apply-existing" type="button" (click)="showSaved()" [disabled]="loginPending">为全部 {{ existingCount }} 台设置主题</button>
+          <button class="link import-another" type="button" (click)="useAnotherAccount()">重新同步或迁入其他旧账号</button>
+          @if (error) { <p role="alert" class="error">{{ error }}</p> }
+        } @else {
         <form (ngSubmit)="sync()">
+          @if (directoryFailed) {
+            <p class="notice" role="status">暂时未能读取已迁入设备。<button class="link" type="button" (click)="goHome()">返回首页查看</button></p>
+          }
           <img class="art account" src="img/legacy-import/account.webp" alt="" />
           <h1>验证点灯 2.0 旧账号</h1>
           <a class="destination" routerLink="/home/profile" aria-label="前往我的，核对接收设备的新版账号">
@@ -200,6 +221,7 @@
           @if (loginPending) { <p class="sync-hint" role="status">正在保存新版登录状态，请稍候。</p> }
           <button class="primary" type="submit" [disabled]="!accountReady || loginPending || !phone.trim() || !password">验证并同步</button>
         </form>
+        }
       } @else if (step === 2) {
         <div class="progress" role="status">
           <img class="art" [class.syncing]="busy" src="img/legacy-import/sync.webp" alt="" />
@@ -226,52 +248,66 @@
               <p class="sync-hint">接收账号 <bdi>{{ destination }}</bdi></p>
             }
             <button type="button" [disabled]="!accountReady || loginPending" (click)="sync()">继续同步</button>
-            <button type="button" class="link" (click)="reset()">重新验证</button>
+            <button type="button" class="link" (click)="useAnotherAccount()">重新验证</button>
           }
         </div>
-      } @else if (themeTarget) {
-        @if (themeDevice; as device) {
-          @let pending = canSwitchPendingTheme(device);
-          @let originalOnly = !pending && !managedDeviceId(device);
-          <h1>选择设备主题</h1>
-          <p class="theme-name">{{ device.snapshot.displayName || device.snapshot.deviceName || '旧设备' }}</p>
-          <fieldset class="theme-options" [disabled]="openingTheme" aria-label="设备主题">
-            <label [class.chosen]="themeChoice === 'legacy'">
-              <i class="fa-light fa-table-cells" aria-hidden="true"></i>
-              <span>旧版 2.0<small>沿用点灯 2.0 的界面和布局</small></span>
-              <input type="radio" name="theme" value="legacy" [(ngModel)]="themeChoice" />
-            </label>
-            <label [class.chosen]="themeChoice === 'modern'">
-              <i class="fa-light fa-grid-2" aria-hidden="true"></i>
-              <span>新版<small>{{ pending ? '先打开新版接入设置，保留原有布局' : '保存新版主题，保留原有布局' }}</small></span>
-              <input type="radio" name="theme" value="modern" [(ngModel)]="themeChoice" />
-            </label>
-          </fieldset>
-          <p class="theme-note" role="status">
-            主题仅保存在本机。
-            @if (device.snapshot.disabled) {
-              设备已禁用，当前只能查看旧版界面。
-            } @else if (originalOnly) {
-              暂时无法核对关联设备，先显示旧版界面。请返回首页刷新设备列表。
-            } @else {
-              可在设备详情中切换。
-            }
-          </p>
-          @if (error) { <p class="error" role="alert">{{ error }}</p> }
-          <button class="primary" type="button" [disabled]="openingTheme" (click)="openWithTheme()">{{
-            originalOnly ? '保存并查看旧版界面' : pending && themeChoice === 'modern' ? '保存并查看接入设置' : '保存并查看设备'
-          }}</button>
-        } @else {
-          <p class="notice" role="status">设备资料已变化，请重新选择设备。</p>
-        }
-        <button class="link" type="button" [disabled]="openingTheme" (click)="backToDevices()">返回设备列表</button>
+      } @else if (choosingTheme) {
+        <h1>选择主页和设备主题</h1>
+        <p class="sync-hint">已迁入 {{ themeCount }} 台设备。选一次，整批应用。</p>
+        <fieldset class="theme-options" [disabled]="openingTheme" aria-label="主页和设备主题">
+          <label [class.chosen]="themeChoice === 'legacy'">
+            <input type="radio" name="theme" value="legacy" [(ngModel)]="themeChoice" />
+            <span>旧版 2.0</span>
+          </label>
+          <label [class.chosen]="themeChoice === 'modern'">
+            <input type="radio" name="theme" value="modern" [(ngModel)]="themeChoice" />
+            <span>新版 3.0</span>
+          </label>
+        </fieldset>
+        @let classic = themeChoice === 'legacy';
+        <div class="theme-previews" [class.classic]="classic" aria-live="polite">
+          <figure data-preview="home">
+            <div class="mock-screen" aria-hidden="true">
+              <div class="mock-title">我的设备<i class="fa-light fa-plus"></i></div>
+              <div class="mock-list">
+                @for (pair of samples; track pair.icon) {
+                  <div class="mock-card">
+                    @if (classic) { <img alt="" [src]="'img/legacy-import/devices/' + pair.icon + '.png'" /> }
+                    @else { <i [class]="'fa-light ' + pair.glyph"></i> }
+                    <b>{{ pair.name }}</b>
+                    @if (!classic) { <span>{{ pair.value }}</span> }
+                  </div>
+                }
+              </div>
+            </div>
+            <figcaption>{{ classic ? '2.0 主页' : '3.0 主页 · 浅色' }}</figcaption>
+          </figure>
+          <figure data-preview="device">
+            <div class="mock-screen room" aria-hidden="true">
+              <div class="mock-title"><i class="fa-light fa-chevron-left"></i>客厅灯<i class="fa-light fa-ellipsis"></i></div>
+              <div class="mini-controls">
+                <div><i class="mock-switch"></i>主灯</div>
+                <div><i class="mock-switch off"></i>夜灯</div>
+              </div>
+              <div class="mini-slider"><span>亮度</span><span>65%</span></div>
+              <div class="mini-meter"><span>温度</span><span>24°C</span></div>
+            </div>
+            <figcaption>{{ classic ? '2.0 设备界面' : '3.0 设备界面' }}</figcaption>
+          </figure>
+        </div>
+        <p class="theme-note">{{ classic ? '保留原来的控件布局，主页只显示设备卡片。' : '主页显示设备数据，接入后按设备能力显示面板。' }}{{ linkedThemes ? '已开启联动，主页和本账号其他设备也会跟随切换。' : '仅应用到主页和这批设备。' }}可在「设置」中单独搭配。</p>
+        @if (error) { <p role="alert" class="error">{{ error }}</p> }
+        <button class="primary" type="button" [disabled]="openingTheme || !accountReady || loginPending" (click)="openWithTheme()">
+          {{ openingTheme ? '正在应用…' : '应用到全部 ' + themeCount + ' 台并返回首页' }}
+        </button>
+        @if (hasFailures) { <button class="link" type="button" [disabled]="openingTheme" (click)="backToDevices()">查看未迁入的设备</button> }
       } @else if (syncResult; as sync) {
         @let conflictCount = conflicts;
         @let accountNotice = ownerNotice;
         @if (sync.summary.saved) {
           <img class="art saved" src="img/legacy-import/saved.webp" alt="" />
           <h1>已保存 <strong>{{ sync.summary.saved }}</strong> 台设备资料</h1>
-          <p>为每台设备选择主题，需要控制时再接入设备。</p>
+          <p>已保存的设备可一起设置主题。其他设备可稍后再处理。</p>
         } @else {
           <h1>{{ accountNotice || (conflictCount && conflictCount === sync.summary.failed) ? '请核对迁入账号' : '未能保存设备资料' }}</h1>
         }
@@ -290,13 +326,6 @@
             <a routerLink="/home/profile">去「我的」核对新版账号 <i class="fa-light fa-chevron-right" aria-hidden="true"></i></a>
           </div>
         }
-        @if (sync.summary.incomplete) {
-          <button type="button" class="review" (click)="sheet = '待核对资料'">
-            <i class="fa-regular fa-circle-exclamation" aria-hidden="true"></i>
-            <span>{{ sync.summary.incomplete }} 台设备有同步说明<small>查看未复制的内容及接入提示</small></span>
-            <i class="fa-light fa-chevron-right" aria-hidden="true"></i>
-          </button>
-        }
         @if (sync.summary.failed) {
           <button type="button" class="review" (click)="sheet = '保存失败'">
             <i class="fa-regular fa-circle-exclamation" aria-hidden="true"></i>
@@ -305,15 +334,10 @@
           </button>
         }
         @if (sync.summary.saved) {
-          <h2>选择设备</h2>
-          <div class="tips">
-            <i class="fa-light fa-microchip" aria-hidden="true"></i>
-            <p>下一步可选择旧版 2.0 或新版界面。<br />安装 V2 固件并接入后，可控制已匹配的设备功能。</p>
-          </div>
-          <button class="primary" type="button" (click)="sheet = '选择设备接入'">选择设备并设置主题</button>
+          <button class="primary" type="button" [disabled]="checkingDirectory || loginPending" (click)="chooseBatch()">为已保存的 {{ sync.summary.saved }} 台设置主题</button>
         }
         @if (!accountNotice && (sync.summary.failed || error)) {
-          <button type="button" class="link" (click)="reset()">{{ conflictCount ? '重新填写旧版账号' : '重新验证并同步' }}</button>
+          <button type="button" class="link" (click)="useAnotherAccount()">{{ conflictCount ? '重新填写旧版账号' : '重新验证并同步' }}</button>
         }
       }
       @if (syncResult; as sync) {
@@ -321,7 +345,7 @@
           <ng-template>
             <div class="sheet">
               <header>
-                <h2>{{ sheet === '选择设备接入' ? '选择设备' : sheet }}</h2>
+                <h2>{{ sheet }}</h2>
                 <button class="icon" type="button" aria-label="关闭" (click)="sheet = undefined">
                   <i class="fa-light fa-xmark" aria-hidden="true"></i>
                 </button>
@@ -335,20 +359,6 @@
                       @if (result.sourceId) { <small>来源 ID <bdi>{{ result.sourceId }}</bdi></small> }
                     </div>
                   }
-                }
-              } @else {
-                @let cards = pickerCards | async;
-                @let shown = sheet === '选择设备接入' ? cards?.all : cards?.review;
-                <app-legacy-device-grid>
-                  @for (record of shown; track path(record)) {
-                    <a class="source" [legacyDeviceCard]="record" [identifier]="record.snapshot.deviceName || record.sourceId"
-                      [note]="sheet === '待核对资料' ? reviewText(record) : undefined"
-                      [attr.href]="path(record)" (click)="$event.preventDefault(); chooseDevice(record)"
-                      (keydown.space)="$event.preventDefault(); chooseDevice(record)"></a>
-                  }
-                </app-legacy-device-grid>
-                @if (!shown?.length) {
-                  <p class="notice" role="status">暂时无法核对这些设备，请返回首页重新读取设备资料。</p>
                 }
               }
             </div>

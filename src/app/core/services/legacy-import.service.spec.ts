@@ -1003,3 +1003,76 @@ describe('legacy source inventory', () => {
     expect(service.records.value).toEqual([]);
   });
 });
+
+
+describe('legacy interrupted continuation is session-only and single-use', () => {
+  const preview = () => ({ authorization: 'synthetic-continuation', items: [], issues: [],
+    nextPage: null, previewComplete: true, total: 2, expiresAt: Date.now() + 60_000 });
+  const receipt = (nextOffset: number | null = 1) => ({ results: [], nextOffset,
+    summary: { total: 2, processed: 1, saved: 1, failed: 0, incomplete: 0, complete: nextOffset === null },
+    expiresAt: Date.now() + 60_000 });
+  beforeEach(() => { localStorage.setItem('service-region', 'China'); vi.useFakeTimers(); vi.setSystemTime(new Date('2030-01-01T00:00:00Z')); });
+  afterEach(() => { vi.useRealTimers(); localStorage.clear(); vi.restoreAllMocks(); });
+
+  it('takes the same-session continuation once without modifying the formal inventory or reading HTTP', () => {
+    const f = harness(); const p = preview(), r = receipt();
+    const inventory = f.service.records.value;
+    const names = new Map([['devices/a', 'Lamp']]);
+    f.service.rememberInterrupted(p, r, names);
+    names.clear();
+    expect(f.service.takeInterrupted()).toEqual({ preview: p, receipt: r, names: new Map([['devices/a', 'Lamp']]) });
+    expect(f.service.takeInterrupted()).toBeUndefined();
+    expect(f.service.records.value).toBe(inventory);
+    expect(f.get).not.toHaveBeenCalled();
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('clears explicitly and replaces an earlier continuation instead of retaining two', () => {
+    const f = harness(); f.service.rememberInterrupted(preview());
+    const next = { ...preview(), authorization: 'second-synthetic' };
+    f.service.rememberInterrupted(next);
+    expect(vi.getTimerCount()).toBe(1);
+    expect(f.service.takeInterrupted()?.preview.authorization).toBe(next.authorization);
+    f.service.rememberInterrupted(preview()); f.service.clearInterrupted();
+    expect(f.service.takeInterrupted()).toBeUndefined();
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it.each(['epoch', 'account', 'logout', 'region'] as const)('rejects continuation after %s changes', change => {
+    const f = harness(); f.service.rememberInterrupted(preview());
+    if (change === 'epoch') f.data.sessionEpoch++;
+    if (change === 'account') f.data.auth = { accessToken: 'other-test', uuid: 'other-owner' };
+    if (change === 'logout') f.data.auth = { accessToken: '', uuid: '' };
+    if (change === 'region') localStorage.setItem('service-region', 'Global');
+    f.data.authDataChanged.next();
+    expect(f.service.takeInterrupted()).toBeUndefined();
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it.each(['expired', 'complete', 'empty-token'] as const)('does not remember %s work', mode => {
+    const f = harness(), p = preview();
+    if (mode === 'expired') p.expiresAt = Date.now();
+    if (mode === 'empty-token') p.authorization = '';
+    f.service.rememberInterrupted(p, mode === 'complete' ? receipt(null) : undefined);
+    expect(f.service.takeInterrupted()).toBeUndefined();
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('expires at the server deadline and caps longer retention at thirty minutes', () => {
+    const f = harness(); f.service.rememberInterrupted(preview());
+    vi.advanceTimersByTime(60_000);
+    expect(f.service.takeInterrupted()).toBeUndefined();
+    f.service.rememberInterrupted({ ...preview(), expiresAt: Date.now() + 60 * 60_000 });
+    vi.advanceTimersByTime(30 * 60_000);
+    expect(f.service.takeInterrupted()).toBeUndefined();
+  });
+
+  it('does not persist the authorization or restore it in another service instance', () => {
+    const f = harness();
+    const write = vi.spyOn(Storage.prototype, 'setItem');
+    f.service.rememberInterrupted(preview(), receipt());
+    expect(write).not.toHaveBeenCalled();
+    expect(harness().service.takeInterrupted()).toBeUndefined();
+    expect(f.service.takeInterrupted()?.preview.authorization).toBe('synthetic-continuation');
+  });
+});

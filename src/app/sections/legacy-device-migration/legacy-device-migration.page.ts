@@ -6,9 +6,9 @@ import { ChangeDetectionStrategy, ChangeDetectorRef, Component, OnDestroy, ViewC
 import { FormsModule } from '@angular/forms';
 import { ActivatedRoute, Router, RouterModule } from '@angular/router';
 import { AlertController, IonHeader, IonToolbar, IonButtons, IonBackButton, IonTitle, IonContent, IonModal, IonProgressBar, NavController } from '@ionic/angular/standalone';
-import { defer, map, Subscription } from 'rxjs';
-import { LegacyDeviceCard, LegacyDeviceGrid } from '../../core/components/legacy-device-card/legacy-device-card.component';
-import { MenuListComponent, type MenuListItem } from '../../core/components/menu-list/menu-list';
+import { Subscription } from 'rxjs';
+import { ThemeLinkService } from '../../core/services/theme-link';
+import type { MenuListItem } from '../../core/components/menu-list/menu-list';
 import {
   LegacyDeviceTheme, LegacyImportIssue, LegacyImportPreview, LegacyImportRecord, LegacyImportSync, LegacySource,
   legacyImportPath, legacySource, canUseLegacySource, canStartLegacyCanvas,
@@ -53,7 +53,7 @@ const ISSUE_LABELS: Record<string, string> = {
   selector: 'app-legacy-device-migration',
   standalone: true,
   changeDetection: ChangeDetectionStrategy.Eager,
-  imports: [CommonModule, FormsModule, RouterModule, IonHeader, IonToolbar, IonButtons, IonBackButton, IonTitle, IonContent, IonModal, IonProgressBar, ImportedLayoutComponent, LegacyDeviceCard, LegacyDeviceGrid, MenuListComponent],
+  imports: [CommonModule, FormsModule, RouterModule, IonHeader, IonToolbar, IonButtons, IonBackButton, IonTitle, IonContent, IonModal, IonProgressBar, ImportedLayoutComponent],
   templateUrl: './legacy-device-migration.page.html',
   styleUrls: ['./legacy-device-migration.page.scss'],
 })
@@ -163,11 +163,16 @@ export class LegacyDeviceMigrationPage implements OnDestroy {
   preview?: LegacyImportPreview;
   syncResult?: LegacyImportSync;
   showPassword = false;
-  readonly steps = ['验证账号', '同步资料', '选择设备', '选择主题'];
-  themeTarget?: LegacySource;
+  readonly steps = ['验证账号', '同步资料', '同步结果', '应用主题'];
   themeChoice: LegacyDeviceTheme = 'legacy';
   openingTheme = false;
-  sheet?: '选择设备接入' | '待核对资料' | '保存失败';
+  sheet?: '保存失败';
+  choosingTheme = false;
+  checkingDirectory = false;
+  showAccountForm = false;
+  directoryFailed = false;
+  private savedBatch?: LegacySource[];
+  private returningHome = false;
   selected?: LegacyImportRecord;
   modernPending = false;
   openingConnection = false;
@@ -175,25 +180,13 @@ export class LegacyDeviceMigrationPage implements OnDestroy {
   readonly path = legacyImportPath;
   readonly canUse = canUseLegacySource;
   readonly canStartCanvas = canStartLegacyCanvas;
-  // The receipt determines membership and order, not current registration or
-  // access. Returning from a device can change its association in the directory.
-  readonly pickerCards = defer(() => this.imports.records.pipe(map(records => {
-    const live = new Map(records.filter(row => !row.previewOnly).map(row => [this.path(row), row]));
-    const all: LegacyImportRecord[] = [], review: LegacyImportRecord[] = [];
-    if (this.data.auth?.accessToken && this.observedAccount === this.data.auth.uuid
-      && this.observedEpoch === this.data.sessionEpoch) {
-      for (const result of this.syncResult?.results ?? []) {
-        if (result.code || !result.record) continue;
-        const path = this.path(result.record);
-        const record = live.get(path);
-        if (!record) continue;
-        live.delete(path);
-        all.push(record);
-        if (result.incomplete) review.push(record);
-      }
-    }
-    return { all, review };
-  })));
+  get existingCount(): number {
+    if (this.detail || !this.accountReady || this.showAccountForm || this.checkingDirectory) return 0;
+    return this.imports.records.value.filter(r => !r.previewOnly).length;
+  }
+  get linkedThemes(): boolean { return !!this.link?.enabled?.(); }
+  get themeCount(): number { return this.savedBatch?.length ?? 0; }
+  get hasFailures(): boolean { return !!this.syncResult?.summary.failed || !!this.ownerNotice; }
   private generation = 0;
   private observedEpoch: number;
   private observedAccount?: string;
@@ -210,6 +203,7 @@ export class LegacyDeviceMigrationPage implements OnDestroy {
     private readonly changeDetector?: ChangeDetectorRef,
     private readonly themes?: LegacyDeviceThemeService,
     private readonly alerts?: AlertController,
+    private readonly link?: ThemeLinkService,
   ) {
     this.observedEpoch = data.sessionEpoch;
     this.observedAccount = data.auth?.uuid;
@@ -267,32 +261,105 @@ export class LegacyDeviceMigrationPage implements OnDestroy {
   get detail(): boolean { return this.route.snapshot.paramMap.has('sourceId'); }
   get step(): number {
     if (this.busy || this.preview) return 2;
-    if (!this.syncResult) return 1;
-    return this.themeTarget ? 4 : 3;
+    if (this.choosingTheme) return 4;
+    return this.syncResult ? 3 : 1;
   }
 
-  // A receipt can outlive a directory update. Recheck membership on confirm,
-  // and only use the live name and association for the selected source.
-  get themeDevice(): LegacyImportRecord | undefined {
-    const source = this.themeTarget;
-    if (!source || !this.data.auth?.accessToken || this.data.auth.uuid !== this.observedAccount
-      || this.data.sessionEpoch !== this.observedEpoch || !this.syncResult?.results.some(
-        result => !result.code && result.record && sameSource(source, result.record))) return undefined;
-    return this.imports.records.value.find(record => !record.previewOnly && sameSource(source, record));
+  useAnotherAccount(): void {
+    this.reset();
+    this.imports.clearInterrupted?.();
+    this.showAccountForm = true;
   }
 
-  chooseDevice(record: LegacyImportRecord): void {
-    if (this.openingTheme || record.previewOnly || !this.syncResult || this.detail) return;
+  private async checkDirectory(): Promise<void> {
+    if (this.detail || !this.data.auth?.accessToken || !this.imports.load || this.checkingDirectory) return;
+    const generation = this.generation;
+    this.checkingDirectory = true;
+    this.directoryFailed = false;
+    try {
+      await this.imports.load();
+    } catch {
+      if (generation === this.generation) this.directoryFailed = true;
+    } finally {
+      if (generation === this.generation) {
+        this.checkingDirectory = false;
+        this.changeDetector?.markForCheck();
+      }
+    }
+  }
+
+  readonly samples = [
+    { name: '客厅灯', icon: 'ownbulb', glyph: 'fa-lightbulb', value: '已开启' },
+    { name: '温湿度计', icon: 'hygrothermograph', glyph: 'fa-temperature-half', value: '24°C' },
+    { name: '风扇', icon: 'fan', glyph: 'fa-fan', value: '2 档' },
+    { name: '插座', icon: 'ownplug', glyph: 'fa-plug', value: '已关闭' },
+  ];
+
+  async goHome(): Promise<void> {
+    if (this.detail || this.busy || this.openingTheme) return;
+    try { if (await this.nav.navigateRoot('/home/device')) return; } catch { /* retry below */ }
+    this.error = '暂时无法返回首页，请重试。';
+  }
+
+  async showSaved(): Promise<void> {
+    if (!this.accountReady || this.loginPending || this.detail || this.busy || this.checkingDirectory) return;
+    const records = this.imports.records.value.filter(r => !r.previewOnly);
+    if (!records.length) return;
+    this.startThemes(records);
+  }
+
+  private startThemes(sources: readonly LegacySource[]): void {
+    if (!sources.length || this.detail) return;
+    this.savedBatch = sources.map(legacySource);
+    this.password = this.phone = this.error = '';
     this.sheet = undefined;
-    this.error = '';
-    this.themeTarget = legacySource(record);
-    this.themeChoice = this.themes?.read(this.themeTarget) ?? 'legacy';
+    this.themeChoice = 'legacy';
+    this.choosingTheme = true;
+  }
+
+  private savedSources(): LegacySource[] {
+    const sourceMap = new Map<string, LegacySource>();
+    for (const result of this.syncResult?.results ?? []) {
+      if (result.code || result.record?.previewOnly) continue;
+      try {
+        const source = legacySource(result.record ?? result);
+        if ((result.sourceId != null && result.sourceId !== source.sourceId)
+            || (result.sourceCollection && result.sourceCollection !== source.sourceCollection)) continue;
+        sourceMap.set(this.path(source), source);
+      } catch { /* An invalid source must not pick a device by display name. */ }
+    }
+    return [...sourceMap.values()];
+  }
+
+  private listed(sources: readonly LegacySource[]): boolean {
+    const live = new Set(this.imports.records.value.filter(row => !row.previewOnly).map(this.path));
+    return sources.every(source => live.has(this.path(source)));
+  }
+
+  async chooseBatch(): Promise<void> {
+    if (!this.syncResult || !this.accountReady || this.openingTheme || this.detail || this.checkingDirectory) return;
+    const generation = this.generation;
+    const saved = this.savedSources();
+    if (!saved.length || saved.length !== this.syncResult.summary.saved) {
+      this.error = '已保存的数量与设备清单不一致。请返回首页核对，再从已迁入设备设置主题。';
+      return;
+    }
+    if (!this.listed(saved) || this.syncResult.results.some(row => !row.code && !row.record)) {
+      await this.checkDirectory();
+      if (generation !== this.generation) return;
+      if (this.directoryFailed || !this.accountReady || !this.syncResult || !this.listed(saved)) {
+        this.error = '设备资料已保存，暂时无法读取清单，请重试。';
+        return;
+      }
+    }
+    this.startThemes(saved);
   }
 
   backToDevices(): void {
-    this.themeTarget = undefined;
-    this.themeChoice = 'legacy';
+    this.savedBatch = undefined;
+    this.choosingTheme = false;
     this.openingTheme = false;
+    this.returningHome = false;
     this.error = '';
   }
 
@@ -330,32 +397,34 @@ export class LegacyDeviceMigrationPage implements OnDestroy {
     if (links.length === 1 && !links[0].previewOnly && sameSource(links[0], record)) return id;
   }
 
-  private themePath(record: LegacyImportRecord): string {
-    const id = this.themeChoice === 'modern' && this.managedDeviceId(record);
-    return id ? '/device/' + id : this.path(record);
-  }
-
   async openWithTheme(): Promise<void> {
-    const record = this.themeDevice;
-    if (!record || this.openingTheme) return;
-    if (!this.themes?.save(record, this.themeChoice)) {
-      this.error = '本机未能保存主题，请检查可用空间后重试。设备资料已保留。';
-      return;
-    }
-    const target = this.themeTarget;
+    const sources = this.savedBatch;
+    if (!sources?.length || this.detail || !this.choosingTheme || this.openingTheme
+        || this.busy || !this.accountReady || this.loginPending) return;
     this.openingTheme = true;
     this.error = '';
     try {
-      if (await this.nav.navigateForward(this.themePath(record))) return;
-    } catch {
-      // Keep the chosen theme and allow another navigation without resyncing.
-    } finally {
-      if (target === this.themeTarget) {
+      // Only sources in this batch, still in this account's directory, are eligible.
+      // An incomplete layout may use a theme. A local preview is not a directory entry.
+      if (!this.listed(sources)) {
+        this.error = '设备清单已变化，请返回首页刷新，重新打开已迁入的设备。';
+        return;
+      }
+      if (!this.themes?.saveBatch(sources, this.themeChoice, () => !!this.link?.applyImport(this.themeChoice))) {
+        this.error = '主题未能全部保存，请检查本机可用空间后重试。已迁入的设备不受影响。';
+        return;
+      }
+      this.returningHome = true;
+      if (await this.nav.navigateRoot('/home/device')) return;
+    } catch { /* A failed return must not trigger another synchronization. */ }
+    finally {
+      if (sources === this.savedBatch) {
+        this.returningHome = false;
         this.openingTheme = false;
         this.changeDetector?.markForCheck();
       }
     }
-    if (target === this.themeTarget) this.error = '主题已保存，暂时无法打开设备，请重试。';
+    if (sources === this.savedBatch) this.error = '主题已保存，暂时无法返回首页。请重试。';
   }
 
   async ionViewWillEnter(): Promise<void> {
@@ -365,7 +434,18 @@ export class LegacyDeviceMigrationPage implements OnDestroy {
       return;
     }
     if (this.detail) await this.refresh();
-    else if (this.router.lastSuccessfulNavigation()?.extras.info === 'reverify') this.reset();
+    else if (this.router.lastSuccessfulNavigation()?.extras.info === 'reverify') this.useAnotherAccount();
+    else if (!this.busy && !this.syncResult && !this.preview && !this.choosingTheme && !this.phone && !this.password) {
+      const paused = this.imports.takeInterrupted?.();
+      if (paused) {
+        this.preview = paused.preview;
+        this.syncResult = paused.receipt;
+        paused.names?.forEach((name, key) => this.previewNames.set(key, name));
+        this.error = '上次同步尚未完成。可继续同步，无需再输入旧账号密码。';
+      } else if (!this.showAccountForm) {
+        await this.checkDirectory();
+      }
+    }
   }
 
   async refresh(): Promise<void> {
@@ -407,7 +487,7 @@ export class LegacyDeviceMigrationPage implements OnDestroy {
   }
 
   async sync(): Promise<void> {
-    if (this.detail || this.busy || (this.syncResult && !this.preview)
+    if (this.detail || this.busy || this.openingTheme || this.checkingDirectory || this.choosingTheme || (this.syncResult && !this.preview)
       || (!this.preview && (!this.phone.trim() || !this.password))) return;
     if (!this.accountReady) {
       this.password = '';
@@ -423,6 +503,7 @@ export class LegacyDeviceMigrationPage implements OnDestroy {
     this.password = '';
     try {
       if (!this.preview) {
+        this.imports.clearInterrupted?.();
         this.previewNames.clear();
         const first = await this.imports.preview(input);
         input.password = '';
@@ -467,12 +548,8 @@ export class LegacyDeviceMigrationPage implements OnDestroy {
       // A finished batch can still contain saved records that need review.
       this.preview = undefined;
       this.phone = '';
-      // A single saved layout needs no picker, but still needs a theme choice.
-      const saved = results.length === 1 && !results[0].code ? results[0].record : undefined;
-      if (saved?.snapshot?.layout && ['layouter', 'dashboard', 'elements'].includes(saved.snapshot.layout.format)
-        && this.syncResult?.summary.saved === 1 && this.syncResult.summary.failed === 0) {
-        this.chooseDevice(saved);
-      }
+      // The result step is useful only when there are failures to explain.
+      if (this.syncResult.summary.saved && !this.hasFailures) await this.chooseBatch();
     } catch (error) {
       if (generation === this.generation) {
         this.error = this.message(error);
@@ -501,12 +578,6 @@ export class LegacyDeviceMigrationPage implements OnDestroy {
       && this.themes?.read(record) === 'modern';
   }
 
-  // Registered devices switch themes on the device page. The migration
-  // route must still let their owners inspect the saved original layout.
-  protected canSwitchPendingTheme(record: LegacyImportRecord): boolean {
-    return record.logicalDeviceId == null && !record.previewOnly && !record.snapshot.disabled && !this.linkedReadOnly(record);
-  }
-
   get detailMenu(): MenuListItem[] {
     const record = this.selected;
     if (!record || record.snapshot.disabled || record.previewOnly || this.linkedReadOnly(record)) return [];
@@ -524,10 +595,6 @@ export class LegacyDeviceMigrationPage implements OnDestroy {
     if (this.managedDeviceId(record)) {
       items.push({ id: 'settings', title: '设备设置', disabled });
     }
-    if (this.canSwitchPendingTheme(record)) {
-      items.push({ id: 'theme', icon: 'fa-palette', disabled,
-        title: this.modernPending ? '切换旧版 2.0 界面' : '切换新版界面' });
-    }
     return items;
   }
 
@@ -538,13 +605,6 @@ export class LegacyDeviceMigrationPage implements OnDestroy {
       void this.getAuthorizationCode();
     } else if (item.id === 'key' || item.id === 'ble' || item.id === 'settings') {
       void this.connect(item.id);
-    } else if (item.id === 'theme' && this.canSwitchPendingTheme(record)) {
-      if (!this.themes?.save(record, this.modernPending ? 'legacy' : 'modern')) {
-        this.error = '本机未能保存主题，请检查可用空间后重试。';
-        return;
-      }
-      this.error = '';
-      this.modernPending = !this.modernPending;
     }
   }
 
@@ -673,6 +733,7 @@ export class LegacyDeviceMigrationPage implements OnDestroy {
       this.preview = undefined;
       return inactiveOwnerHint;
     }
+    if (status === 401 || status === 403) this.preview = undefined;
     if (status === 429) return '验证尝试过于频繁，请稍后重试';
     if (code === 'LEGACY_AUTH_EXPIRED' || code === 'LEGACY_AUTH_INVALID') {
       this.preview = undefined;
@@ -693,6 +754,10 @@ export class LegacyDeviceMigrationPage implements OnDestroy {
   reset(): void {
     this.clearDisplay();
     this.savingBatch = false;
+    this.checkingDirectory = false;
+    this.directoryFailed = false;
+    this.showAccountForm = false;
+    this.themeChoice = 'legacy';
     void this.leaveAlert?.dismiss(undefined, 'reset');
     this.previewNames.clear();
     this.backToDevices();
@@ -705,11 +770,13 @@ export class LegacyDeviceMigrationPage implements OnDestroy {
   }
 
   ionViewWillLeave(): void {
-    // Keep the completed list when returning from an individual device.
-    if (this.step >= 3) {
+    if (!this.detail && !this.busy && !this.savingBatch && this.accountReady && this.preview) {
+      this.imports.rememberInterrupted?.(this.preview, this.syncResult, this.previewNames);
+    }
+    if (!this.returningHome && this.step >= 3) {
       this.sheet = undefined;
-      this.backToDevices();
     } else this.reset();
   }
+
   ngOnDestroy(): void { this.reset(); this.subscriptions.unsubscribe(); }
 }
