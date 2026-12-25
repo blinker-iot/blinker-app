@@ -1,6 +1,6 @@
 // Offline smoke test for the unmodified cloud app in Chromium 80.
 // --switch-motion mounts the bundle's second, isolated original board with synthetic State inputs.
-// Usage: node tools/cloud-webview80-flow.mjs <managed build cache root> [relative browser directory] [--slow-start] [--switch-motion|--original-history|--original-series|--widget-inputs|--paired-directory|--paired-ble-first|--first-device|--sharing-preview|--sharing-existing|--sharing-accepted|--sharing-paste|--sharing-paste-legacy|--sharing-paste-console|--sharing-pair|--sharing-pair-leave|--feedback-refresh|--feedback-recovery|--feedback-recovery-small|--catalog-offline|--sharing|--sharing-revoked|--alarm-repeat|--ai-preview|--ai-large|--ai-apply|--alarm-retry|--alarm|--alarm-shortcut|--alarm-scroll|--migration|--migration-gateway|--migration-blank|--migration-offline|--migration-blank-offline|--migration-background-offline]
+// Usage: node tools/cloud-webview80-flow.mjs <managed build cache root> [relative browser directory] [--slow-start] [--switch-motion|--original-history|--original-series|--widget-inputs|--paired-directory|--paired-ble-first|--first-device|--sharing-preview|--sharing-existing|--sharing-accepted|--sharing-paste|--sharing-paste-legacy|--sharing-paste-console|--sharing-pair|--sharing-pair-leave|--feedback-refresh|--feedback-recovery|--feedback-recovery-small|--catalog-offline|--sharing|--sharing-revoked|--alarm-repeat|--ai-preview|--ai-large|--ai-apply|--alarm-retry|--alarm|--alarm-shortcut|--message-back|--alarm-scroll|--migration|--migration-gateway|--migration-blank|--migration-offline|--migration-blank-offline|--migration-background-offline]
 // Blank profiles only, no existing sessions or real devices. The --sharing-pair,
 // --sharing-pair-leave and --migration-gateway cases use a disposable loopback gateway.
 import assert from 'node:assert/strict';
@@ -77,6 +77,8 @@ if (testCatalog) args.pop();
 if (testMigration) args.pop();
 const testRevokedExpiry = args.at(-1) === '--revoked-expiry';
 if (testRevokedExpiry) args.pop();
+const testMessageBack = args.at(-1) === '--message-back';
+if (testMessageBack) args.pop();
 const testAlarmScroll = args.at(-1) === '--alarm-scroll';
 const testAlarmRepeat = args.at(-1) === '--alarm-repeat';
 const testAlarmRetry = args.at(-1) === '--alarm-retry';
@@ -462,7 +464,7 @@ async function intercept(request, who) {
     }
     return deny();
   }
-  if (testAlarm && name.startsWith('/api/v2/messages')) {
+  if ((testAlarm || testMessageBack) && name.startsWith('/api/v2/messages')) {
     const selected = testAlarmRepeat && name.startsWith('/api/v2/messages/' + repeatedAlarm.id) ? repeatedAlarm : alarm;
     const details = '/api/v2/messages/' + selected.id;
     if (name === details + ':read' && method === 'POST') {
@@ -1916,6 +1918,115 @@ try {
     assert.equal(await page.$('.message-detail-card'), null);
     assert.equal(result.detailReads, 3);
     assert.equal(revokedGone, true);
+  }
+  if (testMessageBack) {
+    const start = 'app-message:not(.ion-page-hidden) ion-buttons[slot="start"] > ';
+    const rootBack = start + 'ion-button.header-back';
+    const inbox = '.message-filters button:first-child[aria-pressed=true]';
+    const homePath = '/home/device';
+    const state = () => page.evaluate(() => ({
+      path: location.pathname + location.search, length: history.length,
+      inboxCanGoBack: !!document.querySelector('app-message.can-go-back:not(.ion-page-hidden)'),
+    }));
+    const traces = result.messageBack = [];
+    const returned = async (trace, destination) => {
+      await waitVisible(destination === homePath ? card : inbox);
+      if (destination === homePath) {
+        await waitVisible('ion-button.notice-button');
+        await page.waitForFunction(() => !document.querySelector('app-message:not(.ion-page-hidden)'));
+      }
+      trace.to = await state();
+      assert.equal(trace.to.path, destination);
+      // Closing a linked detail and leaving a root inbox must both replace
+      // their history entries. Popping an existing Ionic stack is independent.
+      if (!trace.from.inboxCanGoBack) assert.equal(trace.to.length, trace.from.length);
+    };
+    const toolbarBack = async (selector, destination, stacked = false) => {
+      await waitVisible(selector);
+      const trace = { from: await state() };
+      traces.push(trace);
+      assert.equal(trace.from.inboxCanGoBack, stacked);
+      // A coordinate alone cannot distinguish the toolbar from its control.
+      // Check the actual composed event path, not a shadow SPAN's tag name.
+      if (!stacked) {
+        // Hydrated Ionic moves the label into the shadow button.
+        const label = await page.$eval(selector, host =>
+          host.getAttribute('aria-label') ?? host.shadowRoot?.querySelector('button')?.getAttribute('aria-label'));
+        assert.equal(label, destination === homePath ? '返回设备主页' : '返回消息列表');
+      }
+      await page.$eval(selector, host => {
+        window.inboxHit = null;
+        document.addEventListener('click', event => {
+          const r = host.getBoundingClientRect();
+          window.inboxHit = {
+            host: host.tagName, target: event.composedPath()[0].tagName,
+            trusted: event.isTrusted, matched: event.composedPath().includes(host),
+            xy: [event.clientX, event.clientY], rect: [r.left, r.top, r.width, r.height],
+          };
+        }, { once: true, capture: true });
+      });
+      await tap(selector);
+      await page.waitForFunction(() => !!window.inboxHit);
+      trace.hit = await page.evaluate(() => window.inboxHit);
+      assert.ok(trace.hit.trusted && trace.hit.matched);
+      await returned(trace, destination);
+    };
+    result.step = 'home inbox: alarm, sharing, all, then tap the upper-left back control';
+    assert.equal((await state()).path, homePath);
+    await page.evaluate(() => document.documentElement.style.setProperty('--safe-area-inset-top', '27px'));
+    await tap('ion-button.notice-button');
+    await waitVisible(inbox);
+    for (const n of [3, 2, 1]) {
+      const filter = '.message-filters button:nth-child(' + n + ')';
+      await tap(filter);
+      await waitVisible(filter + '[aria-pressed=true]');
+      await waitVisible(n === 2 ? '[data-testid="message-empty"]' : '.message-item.is-unread .message-open');
+    }
+    assert.equal(result.filtered, true);
+    assert.equal((await state()).path, '/message');
+    await toolbarBack(start + 'ion-back-button', homePath, true);
+    assert.equal(result.detailReads ?? 0, 0);
+    assert.equal(result.receipts ?? 0, 0);
+
+    result.step = 'cold inbox: handle the Ionic back event with no previous view';
+    await page.goto(origin + '/message', { waitUntil: 'domcontentloaded' });
+    await waitVisible(inbox);
+    await waitVisible(rootBack);
+    const cold = { from: await state() };
+    traces.push(cold);
+    assert.equal(cold.from.path, '/message');
+    assert.equal(cold.from.inboxCanGoBack, false);
+    // Exercise Ionic's registered handlers without claiming a native keypress.
+    cold.ionicBack = await page.evaluate(() => {
+      const handlers = [], used = [];
+      document.dispatchEvent(new CustomEvent('ionBackButton', { detail: {
+        register: (priority, run) => handlers.push({ priority, run }),
+      } }));
+      handlers.sort((a, b) => a.priority - b.priority);
+      const next = () => {
+        const handler = handlers.pop();
+        if (handler) { used.push(handler.priority); handler.run(next); }
+      };
+      next();
+      return used;
+    });
+    assert.deepEqual(cold.ionicBack, [2]);
+    await returned(cold, homePath);
+    assert.equal(result.receipts ?? 0, 0);
+
+    result.step = 'cold notification: close linked detail, then leave root inbox without pushing history';
+    const linked = '/message?messageId=' + alarm.id;
+    confirmAlarm();
+    await page.goto(origin + linked, { waitUntil: 'domcontentloaded' });
+    await waitText('.message-detail-card p', alarm.body);
+    await page.waitForFunction(() =>
+      document.querySelector('.message-detail-card .detail-status')?.innerText.trim() === '已读');
+    assert.equal((await state()).path, linked);
+    await toolbarBack(rootBack, '/message');
+    await waitVisible('.message-item:not(.is-unread) .message-open');
+    await toolbarBack(rootBack, homePath);
+    assert.equal(result.detailReads, 1);
+    assert.equal(result.receipts, 1);
   }
   if (testAlarm) {
     result.step = 'alarm list';
