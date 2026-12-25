@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import type { DeviceUiEndpoint } from '../../core/device-v2/device-ui.port';
 import { DeviceV2EndpointKind as Kind, DeviceV2ValueType as Type } from '../../core/protocol/device-v2/types';
-import { originalAiArrangement, originalAiTiles } from './original-ai-layout';
+import { originalAiArrangement, originalAiDraft, originalAiTiles } from './original-ai-layout';
 import { acceptsOriginalCommand, canUseOriginalControl, originalField } from './original-binding';
 import { restoreOriginalDraft, storeOriginalDraft } from './original-draft';
 
@@ -70,6 +70,27 @@ describe('AI placement on a new original dashboard', () => {
     expect(originalAiArrangement(fields, [number])).toEqual([expect.objectContaining({
       widget: expect.objectContaining({ key: 'temperature', x: 0, y: 0 }),
     })]);
+  });
+
+  it('keeps the local slider unit, ticks and chosen title after adoption without sharing the unit with AI', () => {
+    const slider = { ...temperature, writable: true, minimum: 10, maximum: 35, step: 0.5 };
+    const [proposal] = originalAiTiles([slider]);
+    expect(proposal).toMatchObject({ type: 'slider', unit: '', value: '' });
+    const entries = originalAiArrangement([slider], [{ ...proposal, title: '设定温度', unit: '°F' }]);
+    const adopted = originalAiDraft(entries, [slider]);
+    expect(adopted[0].widget).toMatchObject({
+      type: 'ran', key: 'temperature', t0: '设定温度', min: 10, max: 35, step: 0.5, uni: '°C',
+    });
+    expect(acceptsOriginalCommand(adopted[0].widget, slider, 23.5)).toBe(true);
+    expect(acceptsOriginalCommand(adopted[0].widget, slider, '23.5°C')).toBe(false);
+    const key = 'test:original-ai-slider';
+    const original = { dashboard: [], config: {} };
+    try {
+      storeOriginalDraft(key, original, adopted);
+      const saved = localStorage.getItem(key)!;
+      expect(saved).not.toContain('32.375');
+      expect(restoreOriginalDraft(saved, original)).toEqual(adopted);
+    } finally { localStorage.removeItem(key); }
   });
 
   it('persists the generated dashboard against an empty import without saving device values', () => {

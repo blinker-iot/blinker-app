@@ -121,7 +121,9 @@ function makeWidget(candidate: Candidate, proposal: InterfaceTile, aliases?: rea
     case 'switch': return { ...widget, type: 'btn', cols: 2, mode: 1, lstyle: 1 };
     case 'button': return { ...widget, type: 'btn', cols: 2, mode: 0, ico: 'fal fa-bolt' };
     case 'input': return { ...widget, type: 'inp', cols: 8, inputMode: 'text' };
-    case 'slider': return { ...widget, ...slider };
+    // A 2.0 range without an explicit unit stays unitless on rebinding.
+    // Only the local manifest supplies this optional caption, never the model.
+    case 'slider': return { ...widget, ...slider, ...(field.unit ? { uni: field.unit } : {}) };
     default:
       if (field.valueType === 'number' || field.valueType === 'integer') {
         return { ...widget, type: 'num', lstyle: 1, ico: 'fal fa-chart-line', uni: field.unit ?? '' };

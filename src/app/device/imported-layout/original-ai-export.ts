@@ -106,7 +106,8 @@ export function originalAiExport(entries: readonly DraftEntry[], skin?: Original
         });
         if (lstyle !== 0 || max <= min || step <= 0 || !Number.isFinite(max - min)
           || min + step <= min || max - step >= max) invalid('NUMBER');
-        dashboard.push({ ...item, min, max, step });
+        const unit = Object.prototype.hasOwnProperty.call(widget, 'uni') ? { uni: label(get('uni'), true) } : {};
+        dashboard.push({ ...item, min, max, step, ...unit });
         break;
       }
       case 'inp':

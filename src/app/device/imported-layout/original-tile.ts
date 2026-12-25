@@ -301,6 +301,14 @@ export class OriginalTileComponent implements DoCheck, OnDestroy {
     }
   }
 
+  // An actual reading can exceed the last selectable tick. Keep the knob
+  // bounded and the command numeric, but show the exact measurement.
+  get rangeReadout(): number | string {
+    if (!this.display.uni || this.binding.draft !== undefined) return this.display.val;
+    const sample = this.value ?? this.widget?.['val'] ?? this.widget?.['value'];
+    return typeof sample === 'bigint' || numeric(sample) !== undefined ? reading(sample) : this.display.val;
+  }
+
   get rangePercent(): number {
     return ((Number(this.display.val) - this.min) / (this.max - this.min)) * 100;
   }

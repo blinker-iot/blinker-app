@@ -14,6 +14,11 @@ export class WidgetRangeComponent implements Layouter2Widget {
   @Input() device;
   @Input() widget;
   @Input() isDemo = false;
+  @Input() readout?: number | string;
+
+  get unit() {
+    return this.getValue('uni') ?? this.getValue('unit');
+  }
 
   get key() {
     return this.widget.key;

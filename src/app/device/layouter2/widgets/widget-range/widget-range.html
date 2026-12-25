@@ -13,7 +13,7 @@
   >
     <div class="textbox">
       <span>{{t0}}</span>
-      <span>{{value}}</span>
+      <span>{{readout ?? value}}{{unit}}</span>
     </div>
     <b-range
       [min]="min"
@@ -25,7 +25,7 @@
     >
       <div class="textbox top" aria-hidden="true" [ngStyle]="{'width': textBoxWidth}">
         <span>{{t0}}</span>
-        <span>{{value}}</span>
+        <span>{{readout ?? value}}{{unit}}</span>
       </div>
     </b-range>
   </div>

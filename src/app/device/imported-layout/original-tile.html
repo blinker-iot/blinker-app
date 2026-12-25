@@ -72,13 +72,15 @@
         </div>
       }
       @case ('ran') {
-        <widget-range class="visual" inert aria-hidden="true" [widget]="display" [device]="displayDevice" [isDemo]="true"
+        @let readout = rangeReadout;
+        <widget-range class="visual" inert aria-hidden="true" [widget]="display" [device]="displayDevice" [isDemo]="true" [readout]="readout"
           [style.--range-percent]="rangePercent + '%'" [style.--range-fraction]="rangePercent / 100" [style.--range-color]="display.clr" />
         <div class="slider-controls">
           @if (display.lstyle === 3) {
             <button type="button" aria-label="减小数值" [disabled]="!enabled" (click)="target === binding && adjust(-1)"></button>
           }
           <input #range type="range" [attr.aria-label]="label" [disabled]="!enabled"
+            [attr.aria-valuetext]="display.uni ? readout + display.uni : null"
             [min]="min" [max]="max" [step]="step" [value]="display.val"
             (input)="target === binding && changeRange(range.valueAsNumber, false)"
             (change)="target === binding && changeRange(range.valueAsNumber, true, range)"

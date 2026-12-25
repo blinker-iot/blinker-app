@@ -362,6 +362,43 @@ describe('imported original Blinker tiles', () => {
     manifestKind: DeviceV2EndpointKind.Property, manifestType: DeviceV2ValueType.Float64,
     minimum: 0, maximum: 100, step: 1 };
 
+  it('labels both slider layers with the precise reading while only sending a bounded number', () => {
+    const t = render('ran', { lstyle: 3, t0: '调温', min: -5, max: 5, step: 2.5, uni: '°C' }, 5.875, true);
+    t.set('endpoint', { ...level, minimum: -5, maximum: 6, step: 2.5, unit: '°C' });
+    const input = t.host.querySelector<HTMLInputElement>('input[type=range]')!;
+    const check = (expected: string) => {
+      const values = t.host.querySelectorAll('widget-range .textbox span:last-child');
+      expect(Array.from(values, node => node.textContent)).toEqual([expected, expected]);
+      expect(input.getAttribute('aria-valuetext')).toBe(expected);
+      expect(input.getAttribute('aria-label')).toBe('调温');
+    };
+    expect(input.max).toBe('5');
+    expect(input.value).toBe('5');
+    check('5.875°C');
+    input.value = '0';
+    input.dispatchEvent(new Event('input'));
+    t.fixture.detectChanges();
+    check('0°C');
+    input.dispatchEvent(new Event('change'));
+    t.fixture.detectChanges();
+    expect(t.command).toHaveBeenCalledExactlyOnceWith(0);
+    check('5.875°C');
+    t.set('value', -2.5);
+    check('-2.5°C');
+  });
+
+  it('keeps legacy sliders unitless unless they declare a unit, including an explicit blank override', () => {
+    const t = render('ran', { min: 10, max: 40 }, 21.5);
+    t.set('endpoint', { ...level, unit: '°C' });
+    const value = () => t.host.querySelector('widget-range .textbox span:last-child')?.textContent;
+    expect(value()).toBe('21.5');
+    expect(t.host.querySelector('input[type=range]')?.getAttribute('aria-valuetext')).toBeNull();
+    t.set('widget', { ...t.widget, unit: '°F' });
+    expect(value()).toBe('21.5°F');
+    t.set('widget', { ...t.widget, unit: '°F', uni: '' });
+    expect(value()).toBe('21.5');
+  });
+
   it.each(['ran', 'inp'])('keeps the active %s draft through a new reading until a single explicit commit', type => {
     const t = render(type, { inputMode: 'number' }, 20, true);
     t.set('endpoint', level);

@@ -457,6 +457,8 @@ describe('original layout generation from visible capabilities', () => {
     expect(dom.querySelectorAll('input[type="range"]')).toHaveLength(1);
     const control = dom.querySelector<HTMLInputElement>('input[type="range"]')!;
     expect([control.min, control.max, control.step]).toEqual(['-5', '5', '2.5']);
+    expect(dom.querySelector('widget-range .textbox span:last-child')?.textContent).toBe('2.5°C');
+    expect(control.getAttribute('aria-valuetext')).toBe('2.5°C');
     expect(dom.querySelector('widget-number')?.textContent).toContain('17');
     t.page.adopt();
     await t.page.copy();
@@ -464,7 +466,7 @@ describe('original layout generation from visible capabilities', () => {
     const copied = readOriginalDocument({ format: 'layouter', data: t.copyText.mock.calls[0][0] })!.dashboard;
     for (const widgets of [adopted, copied]) {
       expect(widgets).toMatchObject([
-        { key: slider.key, type: 'ran', t0: '调温', min: -5, max: 5, step: 2.5 },
+        { key: slider.key, type: 'ran', t0: '调温', min: -5, max: 5, step: 2.5, uni: '°C' },
         { key: fixed.key, type: 'num', t0: '固定值', uni: '°C' },
       ]);
     }
