@@ -98,6 +98,16 @@ describe('imported original Blinker tiles', () => {
     } finally { vi.useRealTimers(); }
   });
 
+  it('keeps the legacy green default for unstyled switches and honors an explicit accent', () => {
+    const t = render('btn', { mode: 1, lstyle: 1 }, true, true);
+    const accent = () => t.host.querySelector<HTMLElement>('widget-button')!.style.getPropertyValue('--widget-accent');
+    expect(accent()).toBe('');
+    t.set('widget', { ...t.widget, clr: '#00b000' });
+    expect(accent()).toBe('#00b000');
+    t.set('widget', t.widget);
+    expect(accent()).toBe('');
+  });
+
   it('cancels touch previews, drops late updates on a route switch and never treats timers as State', () => {
     vi.useFakeTimers();
     try {
@@ -106,8 +116,12 @@ describe('imported original Blinker tiles', () => {
       const old = t.host.querySelector<HTMLButtonElement>('button.face')!;
       old.dispatchEvent(new MouseEvent('pointerdown')); t.fixture.detectChanges();
       expect(lens()).not.toBeNull();
+      expect(t.host.querySelector('widget-button.original-switch.toggle-on')).not.toBeNull();
+      expect(old.getAttribute('aria-pressed')).toBe('false');
+      expect(t.host.querySelector('.glass-sample')).toBeNull();
       old.dispatchEvent(new MouseEvent('pointercancel')); t.fixture.detectChanges();
       expect(lens()).toBeNull();
+      expect(t.host.querySelector('widget-button.toggle-on')).toBeNull();
       expect(t.command).not.toHaveBeenCalled();
       old.click();
       t.set('awaiting', true); t.set('interactive', false);

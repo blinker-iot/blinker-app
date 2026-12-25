@@ -10,11 +10,11 @@
        mounted across command dispatch and the device's State response. -->
   <fieldset [disabled]="!enabled" [attr.inert]="enabled ? null : ''" [attr.aria-label]="label || widget.key">
     <widget-button class="visual" inert aria-hidden="true" [widget]="display" [device]="displayDevice" [isDemo]="true"
-      [class.unknown-state]="unknownSwitch" [attr.data-flight]="motion.phase()" [class.to-on]="motion.toOn">
+      [class.original-switch]="display.lstyle === 1 || display.lstyle === 3"
+      [class.unknown-state]="unknownSwitch" [attr.data-flight]="motion.phase()" [class.to-on]="motion.toOn"
+      [style.--widget-accent]="textColor ?? null" [class.toggle-on]="motion.phase() === 'outbound' ? motion.toOn : on">
       @if (motion.phase()) {
-        <span class="toggle-glass-lens">
-          <span class="glass-sample" [style.--rail-color]="on ? display.clr : '#e0e0e0'"></span>
-        </span>
+        <span class="toggle-glass-lens" aria-hidden="true"></span>
       }
     </widget-button>
     @for (target of [binding]; track target.id) {

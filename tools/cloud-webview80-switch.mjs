@@ -56,6 +56,9 @@ async function mount({ board, runtime }) {
   let frames, raf;
   function observe(key) {
     const cell = host.querySelector('[data-key="' + key + '"]');
+    const widget = cell.querySelector('widget-button [widget]');
+    const size = Math.min(widget.clientWidth, widget.clientHeight);
+    const scale = Math.max(.62, Math.min(1, size / 100));
     const track = cell.querySelector('.toggle-box').getBoundingClientRect();
     const dot = cell.querySelector('.toggle-inner');
     const lens = cell.querySelector('.toggle-box .toggle-glass-lens');
@@ -63,14 +66,18 @@ async function mount({ board, runtime }) {
     const style = getComputedStyle(lens || dot);
     return {
       phase: cell.querySelector('widget-button').dataset.flight || 'idle',
-      x: rect.left - track.left + (rect.width - track.width) / 2,
-      y: rect.top - track.top + (rect.height - track.height) / 2,
-      width: rect.width, height: rect.height, opacity: Number(style.opacity),
+      // Normalize measured screen rectangles by the original Layouter2 sizing rule.
+      size, scale, screenWidth: rect.width, screenHeight: rect.height,
+      trackWidth: track.width / scale, trackHeight: track.height / scale,
+      x: (rect.left - track.left + (rect.width - track.width) / 2) / scale,
+      y: (rect.top - track.top + (rect.height - track.height) / 2) / scale,
+      width: rect.width / scale, height: rect.height / scale, opacity: Number(style.opacity),
       state: cell.querySelector('.face').getAttribute('aria-pressed'),
       dot: Number(getComputedStyle(dot).opacity),
       caption: cell.querySelector('.content')?.innerText ?? '',
       lens: !!lens, style: style.animationName, glass: style.backdropFilter,
-      clipped: !!lens && style.overflow === 'hidden' && style.borderTopLeftRadius === '50%',
+      radius: style.borderTopLeftRadius, filter: style.filter, shadow: style.boxShadow,
+      replica: !!cell.querySelector('.glass-sample'),
       spinner: getComputedStyle(dot, '::after').animationName !== 'none'
         || /发送中/.test(cell.innerText) || /orbit|spin/.test(style.animationName),
     };
@@ -104,17 +111,53 @@ function verifyFrames(frames, key, fromOn, accepted) {
   assert.ok(frames.every(f => !f.spinner && f.caption === (key === 'b8' ? '' : key.slice(1))),
     'a spinner or wrong label appeared');
   assert.ok(path.length && descent.length, 'missing lift or descent');
-  assert.ok([...path, ...descent].every(f => f.clipped && Math.abs(f.y) < 1 && Math.abs(f.width - f.height) < 0.25),
-    'lens shifted vertically or lost its circular shape');
-  assert.ok(path.some(f => sign * f.x < -5 && f.width < 29), 'missing lift near the original dot');
-  assert.ok(path.some(f => Math.abs(f.x) < 6 && f.width > 26 && f.opacity > 0.35), 'missing visible horizontal travel');
-  assert.ok(descent.some(f => f.width < 29 && f.opacity < 0.65 && f.dot > 0.35), 'lens did not shrink into the dot');
+  assert.ok(frames.every(f => Math.abs(f.trackWidth - 60) < 1 && Math.abs(f.trackHeight - 30) < 1 && !f.replica),
+    'expected the original 60 × 30 track with no painted replica');
+  assert.ok([...path, ...descent].every(f => f.radius === '21px' && Math.abs(f.y) < 1 && f.width > 1.26 * f.height
+    && f.width <= 65.5 && f.height <= 43.5 && f.filter === 'none' && !/blur\(/.test(f.glass)),
+    'capsule shifted vertically, changed shape or acquired blur');
+  const start = frames[0];
+  assert.ok(!start.lens && Math.abs(start.width - 34) < 1 && Math.abs(start.height - 26) < 1
+    && Math.abs(sign * start.x + 11) < 1 && Math.abs(start.y) < 1, 'wrong resting thumb or origin');
+  assert.ok(path.some(f => sign * f.x < -5 && f.width < 50 && f.height < 36), 'missing lift near the original dot');
+  assert.ok(path.some(f => Math.abs(f.x) < 6 && f.width > 49 && f.height > 34 && f.opacity > 0.35),
+    'missing visible horizontal travel');
+  assert.ok(descent.some(f => f.width < 50 && f.height < 36 && f.opacity < 0.65 && f.dot > 0.35),
+    'lens did not shrink into the dot');
   const end = frames.at(-1);
-  assert.ok(!end.lens && end.phase === 'idle' && end.dot === 1 && Math.abs(end.width - 21) < 1);
+  assert.ok(!end.lens && end.phase === 'idle' && end.dot === 1 && Math.abs(end.width - 34) < 1
+    && Math.abs(end.height - 26) < 1 && Math.abs(end.y) < 1);
   assert.equal(end.state, String(accepted ? !fromOn : fromOn));
-  assert.ok(Math.abs(sign * end.x - (accepted ? 10 : -10)) < 1, 'landed on the wrong side');
+  assert.ok(Math.abs(sign * end.x - (accepted ? 11 : -11)) < 1, 'landed on the wrong side');
   return { key, fromOn, accepted, outboundFrames: path.length, descentFrames: descent.length,
     startX: frames[0].x, endX: end.x, caption: end.caption };
+}
+
+// Browser screenshots are PNGs. Compare decoded pixels, not just the file
+// hashes. A parsed CSS URL need not actually paint on an older WebView.
+async function pixelDiffs(images) {
+  const pixels = [];
+  for (const encoded of images) {
+    const bytes = Uint8Array.from(atob(encoded), ch => ch.charCodeAt(0));
+    const bitmap = await createImageBitmap(new Blob([bytes], { type: 'image/png' }));
+    const canvas = document.createElement('canvas');
+    canvas.width = bitmap.width;
+    canvas.height = bitmap.height;
+    const ctx = canvas.getContext('2d');
+    ctx.drawImage(bitmap, 0, 0);
+    bitmap.close();
+    pixels.push(ctx.getImageData(0, 0, canvas.width, canvas.height));
+  }
+  const [baseline, ...comparisons] = pixels;
+  return comparisons.map(frame => {
+    if (frame.width !== baseline.width || frame.height !== baseline.height) throw Error('switch screenshot size changed');
+    let count = 0;
+    for (let i = 0; i < frame.data.length; i += 4) {
+      if (frame.data[i] !== baseline.data[i] || frame.data[i + 1] !== baseline.data[i + 1]
+        || frame.data[i + 2] !== baseline.data[i + 2] || frame.data[i + 3] !== baseline.data[i + 3]) count++;
+    }
+    return count;
+  });
 }
 
 export async function exerciseSwitch({ page, result, bundle, cache, checked, digest, tap, waitVisible }) {
@@ -130,15 +173,30 @@ export async function exerciseSwitch({ page, result, bundle, cache, checked, dig
     const file = 'switch-' + label + '.png';
     fs.writeFileSync(path.join(cache, evidence.directory, file), png, { flag: 'wx' });
     evidence.screens.push({ file, sha256: digest(png) });
+    return Buffer.from(png).toString('base64');
   };
   try {
     await waitVisible('#switch-fixture [data-key="b4"] button.face');
-    const ready = await page.evaluate(() => {
+    evidence.filterSurface = await page.evaluate(() => {
       const filter = document.querySelector('app-root #bl-original-switch-refraction');
-      return !!filter?.querySelector('feDisplacementMap') &&
-        filter.querySelector('feImage')?.getAttribute('href')?.startsWith('data:image/png;base64,');
+      const map = filter?.querySelector('feDisplacementMap');
+      const image = filter?.querySelector('feImage');
+      if (!map || !image?.getAttribute('href')?.startsWith('data:image/png;base64,')) return null;
+      return {
+        width: Number(image.getAttribute('width')), height: Number(image.getAttribute('height')),
+        scale: Number(map.getAttribute('scale')), xChannel: map.getAttribute('xChannelSelector'),
+        yChannel: map.getAttribute('yChannelSelector'),
+        blur: Number(filter.querySelector('feGaussianBlur')?.getAttribute('stdDeviation') ?? 0),
+      };
     });
-    if (ready) await photo('rest');
+    assert.ok(evidence.filterSurface, 'production app root has no optical map');
+    assert.deepEqual([evidence.filterSurface.width, evidence.filterSurface.height,
+      evidence.filterSurface.xChannel, evidence.filterSurface.yChannel, evidence.filterSurface.blur], [64, 42, 'R', 'G', 0]);
+    assert.ok(Math.abs(evidence.filterSurface.scale - 27.206) < .001, 'wrong displacement in CSS pixels');
+    await photo('rest');
+    // Archive the actual bootstrapped filter beside the captures for offline replay.
+    const svg = await page.$eval('app-root #bl-original-switch-refraction', f => f.closest('svg').outerHTML);
+    fs.writeFileSync(path.join(cache, evidence.directory, 'filter.svg'), svg, { flag: 'wx' });
     const exercise = async (key, fromOn, accepted, first = false) => {
       const selector = '#switch-fixture [data-key="' + key + '"]';
       const face = selector + ' button.face';
@@ -149,34 +207,48 @@ export async function exerciseSwitch({ page, result, bundle, cache, checked, dig
       evidence.commands.push([key, !fromOn]);
       assert.deepEqual(await fixture.evaluate(f => f.commands), evidence.commands);
       assert.ok(await page.$(selector + ' .toggle-glass-lens'), 'Missing glass lens');
-      assert.ok(ready, 'production app root has no optical map');
       // Wait past both outbound and checkpoint. No State was delivered.
       await new Promise(resolve => setTimeout(resolve, 960));
       const hover = await fixture.evaluate((f, k) => f.observe(k), key);
       assert.ok(hover.lens && hover.phase === 'outbound' && hover.opacity > 0.98 && hover.dot < 0.02,
         'did not hold the optical layer while waiting');
       assert.equal(hover.state, String(fromOn), 'unconfirmed input changed the accessible switch state');
-      assert.ok(Math.abs(hover.width - 34) < 1 && Math.abs(hover.x - (fromOn ? -10 : 10)) < 1,
+      assert.ok(Math.abs(hover.width - 64) < 1 && Math.abs(hover.height - 42) < 1
+        && Math.abs(hover.x - (fromOn ? -11 : 11)) < 1 && Math.abs(hover.y) < 1,
         'hover requires a fully enlarged lens over the opposite position');
-      assert.match(hover.glass, /bl-original-switch-refraction|blur\(/);
+      assert.match(hover.glass, /bl-original-switch-refraction/);
+      assert.equal(hover.shadow.match(/inset/g)?.length, 4, 'expected all four original lens edges');
       if (first) {
-        await photo('hover');
+        const baseline = await photo('hover');
         // A computed SVG URL alone is not evidence that the WebView painted
         // refraction. Compare the same stationary thumb with and without the map.
-        const glass = await page.$(selector + ' .glass-sample');
+        const glass = await page.$(selector + ' .toggle-glass-lens');
         assert.ok(glass);
-        const refract = await glass.evaluate(node => getComputedStyle(node).filter);
-        assert.match(refract, /bl-original-switch-refraction/);
+        const savedStyle = await glass.evaluate(node => node.getAttribute('style'));
+        const restore = () => glass.evaluate((node, value) => {
+          if (value === null) node.removeAttribute('style');
+          else node.setAttribute('style', value);
+        }, savedStyle);
+        let noMap, hidden;
         try {
-          await glass.evaluate(node => { node.style.filter = 'blur(.35px)'; });
-          await photo('without-map');
-          await glass.evaluate(node => { node.style.removeProperty('filter'); });
-          await photo('restored');
-        } finally { await glass.dispose(); }
-        const [original, noMap, restored] = evidence.screens.slice(-3).map(image => image.sha256);
-        assert.notEqual(original, noMap, 'optical displacement did not change rendered pixels');
-        assert.equal(restored, original, 'stationary lens changed independently of its filter');
-        evidence.refractionVerified = true;
+          await glass.evaluate(node => node.style.setProperty('backdrop-filter', 'none', 'important'));
+          assert.equal(await glass.evaluate(node => getComputedStyle(node).backdropFilter), 'none');
+          noMap = await photo('without-map');
+          await restore();
+          await glass.evaluate(node => node.style.setProperty('visibility', 'hidden', 'important'));
+          assert.equal(await glass.evaluate(node => getComputedStyle(node).visibility), 'hidden');
+          hidden = await photo('without-lens');
+        } finally {
+          await restore();
+          await glass.dispose();
+        }
+        const restored = await photo('restored');
+        const [mapPixels, lensPixels, driftPixels] = await page.evaluate(pixelDiffs, [baseline, noMap, hidden, restored]);
+        evidence.opticalPixels = { mapPixels, lensPixels, driftPixels };
+        assert.equal(driftPixels, 0, 'stationary lens changed independently of its filter');
+        assert.equal(await fixture.evaluate((f, k) => f.observe(k).glass, key), hover.glass);
+        assert.ok(lensPixels > 0, 'hiding the entire lens did not change rendered pixels');
+        evidence.refractionVerified = mapPixels > 0;
         // A second physical tap on the busy tile must not enqueue a command.
         await page.tap(face);
         assert.deepEqual(await fixture.evaluate(f => f.commands), evidence.commands);

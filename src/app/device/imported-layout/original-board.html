@@ -5,6 +5,7 @@
     @let target = field(w);
     @let busy = !editing && !!target && pending.has(w.key);
     <gridster-item [attr.aria-busy]="busy ? 'true' : null" [item]="drawing[$index]" [attr.data-key]="w.key"
+      [class.switch-cell]="w.type === 'btn' && (+(w.lstyle ?? 0) === 1 || +(w.lstyle ?? 0) === 3)"
       [class.spacer]="(!editing || !showKeys) && isSpacer(w)"
       [class.translucent]="w.bg === 1" [class.transparent]="background(w) === 2" [class.round]="w.bg === 3">
       <app-original-tile [class.awaiting]="busy" [awaiting]="busy && !offline" [chartLookup]="chartLookup" [chartEditing]="editing" [widget]="w" [endpoint]="target" [value]="w.type === 'deb' ? monitor : target?.readable ? target?.value : undefined"

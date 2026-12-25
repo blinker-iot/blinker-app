@@ -1,4 +1,4 @@
-import { ChangeDetectionStrategy, Component, DoCheck, OnDestroy, EventEmitter, Input, Output } from '@angular/core';
+import { ChangeDetectionStrategy, Component, DoCheck, OnDestroy, ViewChild, EventEmitter, Input, Output } from '@angular/core';
 import { OriginalSwitchMotion } from './original-switch-motion';
 import { OriginalHistoryComponent, type ChartLookup, type ChartSeries } from './original-history';
 import { NativeService } from '../../core/services/native.service';
@@ -103,6 +103,27 @@ function chartSeries(w: OriginalWidget) {
 })
 export class OriginalTileComponent implements DoCheck, OnDestroy {
   readonly motion = new OriginalSwitchMotion();
+  private controlSizeObserver?: ResizeObserver;
+
+  // Preserve the legacy widget's entire optical coordinate system at small
+  // grid sizes. Its inner [widget] node is stable across state changes.
+  @ViewChild(WidgetButtonComponent)
+  set buttonView(view: WidgetButtonComponent | undefined) {
+    this.controlSizeObserver?.disconnect();
+    this.controlSizeObserver = undefined;
+    if (!view) return;
+    const element = view.button.nativeElement as HTMLElement;
+    const resize = () => {
+      const size = Math.min(element.clientWidth, element.clientHeight);
+      if (size > 0) element.style.setProperty('--widget-control-scale', String(Math.max(0.62, Math.min(1, size / 100))));
+    };
+    resize();
+    if (typeof ResizeObserver !== 'undefined') {
+      this.controlSizeObserver = new ResizeObserver(resize);
+      this.controlSizeObserver.observe(element);
+    }
+  }
+
   @Input() awaiting = false;
   @Input({ required: true }) widget!: OriginalWidget;
   @Input() value: unknown;
@@ -289,7 +310,10 @@ export class OriginalTileComponent implements DoCheck, OnDestroy {
     return this.display.val === '—' ? 0 : Math.min(100, Math.max(0, this.rangePercent));
   }
 
-  ngOnDestroy(): void { this.motion.reset(); }
+  ngOnDestroy(): void {
+    this.controlSizeObserver?.disconnect();
+    this.motion.reset();
+  }
 
   press(): void {
     if (!this.enabled || this.awaiting || this.type !== 'btn') return;
