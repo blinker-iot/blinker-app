@@ -20,7 +20,7 @@
     <ion-buttons slot="start"><ion-back-button text="" defaultHref="/home/device"></ion-back-button></ion-buttons>
     <ion-title>
       <div class="name">{{ selected.snapshot.displayName }}</div>
-      <div class="state">{{ needsCheck(selected) ? '资料待核对' : '待接入' }}</div>
+      <div class="state">{{ selected.previewOnly ? '本机预览' : needsCheck(selected) ? '资料待核对' : '待接入' }}</div>
     </ion-title>
   </ion-toolbar>
 </ion-header>
@@ -42,9 +42,11 @@
         }
         @if (modernPending) {
           <h2>设备接入设置</h2>
-          @if (!needsCheck(record)) { <p>设备资料已同步。请按新版固件支持的方式接入设备。</p> }
-          <app-menu-list appearance="settings" [detailed]="true" [items]="detailMenu"
-            (itemSelected)="selectDetailItem($event)"></app-menu-list>
+          @if (!record.previewOnly) {
+            @if (!needsCheck(record)) { <p>设备资料已同步。请按新版固件支持的方式接入设备。</p> }
+            <app-menu-list appearance="settings" [detailed]="true" [items]="detailMenu"
+              (itemSelected)="selectDetailItem($event)"></app-menu-list>
+          }
           <ng-container [ngTemplateOutlet]="deviceDetails"></ng-container>
         } @else {
         <app-imported-layout #layout [record]="record" [devicePage]="true" [allowBlank]="!sourceOnly && canStartCanvas(record)"
@@ -82,7 +84,11 @@
         }
         <ng-template #deviceDetails>
           @if (record.previewOnly) {
-            <p role="status">{{ busy ? '正在读取最新资料，当前仅可查看本机保存的旧界面。' : '暂时连不上服务。正在显示本机保存的旧界面，恢复连接后可继续编辑或接入。' }}</p>
+            @if (modernPending) {
+              <p role="status">{{ busy ? '正在读取最新设备资料…' : '暂时连不上服务。请在恢复连接后重新读取资料，再接入设备。' }}</p>
+            } @else {
+              <p role="status">{{ busy ? '正在读取最新资料，当前仅可查看本机保存的旧界面。' : '暂时连不上服务。正在显示本机保存的旧界面，恢复连接后可继续编辑或接入。' }}</p>
+            }
             <button type="button" [disabled]="busy" (click)="refresh()">重新读取资料</button>
           } @else {
         <section>

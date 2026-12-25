@@ -404,6 +404,101 @@ describe('legacy device automatic import', () => {
     fixture.destroy();
   });
 
+  it('keeps a saved modern pending preview read-only through a slow read, offline fallback and retry', async () => {
+    const { source, cached, live, late, imports, data, nav, route } = pendingDetail();
+    cached.logicalDeviceId = null;
+    imports.cachedLayout.mockReturnValue(cached);
+    const themes = { read: vi.fn().mockReturnValue('modern'), save: vi.fn() };
+    await TestBed.configureTestingModule({ imports: [LegacyDeviceMigrationPage], providers: [
+      provideRouter([]), provideIonicAngular({ animated: false }),
+      { provide: DataService, useValue: data }, { provide: LegacyImportService, useValue: imports },
+      { provide: LegacyDeviceThemeService, useValue: themes }, { provide: NavController, useValue: nav },
+      { provide: ActivatedRoute, useValue: route },
+    ] }).compileComponents();
+    const fixture = TestBed.createComponent(LegacyDeviceMigrationPage);
+    const page = fixture.componentInstance;
+    const root: HTMLElement = fixture.nativeElement;
+    const preview = (busy: boolean) => {
+      fixture.detectChanges();
+      expect(root.querySelector('.control-page-header .state')?.textContent).toContain('本机预览');
+      expect(root.querySelector('.pending-device [role=status]')?.textContent).toContain(busy ? '正在读取' : '暂时连不上');
+      expect(root.textContent).not.toContain('设备资料已同步');
+      expect(root.querySelector('app-imported-layout, app-menu-list, .layout-source, .edit-layout, .get-key')).toBeNull();
+      expect(page.detailMenu).toEqual([]);
+      const retry = root.querySelector<HTMLButtonElement>('.pending-device button')!;
+      expect(retry.textContent).toContain('重新读取资料');
+      expect(retry.disabled).toBe(busy);
+      return retry;
+    };
+    const opening = page.ionViewWillEnter();
+    preview(true).click();
+    expect(imports.detail).toHaveBeenCalledExactlyOnceWith(source, true);
+    // The service returns the read-only projection for transient failures.
+    late.next(cached);
+    await opening;
+    const retry = preview(false);
+    page.selectDetailItem({ id: 'theme', title: '切换旧版' });
+    await page.getAuthorizationCode();
+    await page.connect('ble');
+    expect(themes.save).not.toHaveBeenCalled();
+    expect(nav.navigateForward).not.toHaveBeenCalled();
+    retry.click();
+    preview(true);
+    await vi.waitFor(() => {
+      fixture.detectChanges();
+      expect(root.querySelector('.pending-device app-menu-list')?.textContent).toContain('获取网络接入授权码');
+    });
+    expect(page.selected).toBe(live);
+    expect(root.querySelector('app-imported-layout, .pending-device [role=status]')).toBeNull();
+    expect(imports.detail).toHaveBeenCalledTimes(2);
+    fixture.destroy();
+  });
+
+  it.each(['legacy', 'linked', 'source-only', 'wrong-source'] as const)(
+    'does not replace a %s cached view with modern pending settings', async kind => {
+      const { cached, late, imports, data, nav, route } = pendingDetail();
+      if (kind !== 'linked') cached.logicalDeviceId = null;
+      if (kind === 'source-only') Object.assign(route.snapshot, { queryParamMap: convertToParamMap({ view: 'source' }) });
+      if (kind === 'wrong-source') cached.sourceCollection = 'diy_devices';
+      const themes = { read: vi.fn().mockReturnValue(kind === 'legacy' ? 'legacy' : 'modern') };
+      const page = new LegacyDeviceMigrationPage(imports as any, data as any, route as any, nav as any,
+        {} as any, undefined, themes as any);
+      const opening = page.ionViewWillEnter();
+      expect(page.selected).toBe(kind === 'wrong-source' ? undefined : cached);
+      expect(page.modernPending).toBe(false);
+      late.next(cached);
+      await opening;
+      expect(page.modernPending).toBe(false);
+      expect(page.detailMenu).toEqual([]);
+      if (kind !== 'legacy') expect(themes.read).not.toHaveBeenCalled();
+      page.ngOnDestroy();
+    });
+
+  it.each(['account', 'denied', 'disabled', 'linked'] as const)(
+    'retires the modern pending preview on %s without adopting stale actions', async change => {
+      const { cached, live, late, imports, data, nav, route } = pendingDetail();
+      cached.logicalDeviceId = null;
+      const themes = { read: vi.fn().mockReturnValue('modern') };
+      const page = new LegacyDeviceMigrationPage(imports as any, data as any, route as any, nav as any,
+        {} as any, undefined, themes as any);
+      const opening = page.ionViewWillEnter();
+      expect(page.modernPending).toBe(true);
+      if (change === 'account') {
+        data.auth.uuid = 'other';
+        data.authDataChanged.next();
+        expect(page.modernPending).toBe(false);
+        late.next(cached);
+      } else if (change === 'denied') late.error(new HttpErrorResponse({ status: 403 }));
+      else if (change === 'disabled') late.next({ ...live, snapshot: { ...live.snapshot, disabled: true } });
+      else late.next({ ...live, logicalDeviceId: 'device_registered' });
+      await opening;
+      expect(page.modernPending).toBe(false);
+      if (change === 'account' || change === 'denied') expect(page.selected).toBeUndefined();
+      expect(page.detailMenu.some(item => item.id === 'theme')).toBe(false);
+      expect(nav.navigateForward).not.toHaveBeenCalled();
+      page.ngOnDestroy();
+    });
+
   it('does not let a late offline fallback replace a newer live read of the same source', async () => {
     const { source, cached, live, late, imports, data, nav, route } = pendingDetail();
     const page = new LegacyDeviceMigrationPage(imports as any, data as any, route as any, nav as any, {} as any);

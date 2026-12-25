@@ -382,18 +382,18 @@ export class LegacyDeviceMigrationPage implements OnDestroy {
       });
       const cached = this.imports.cachedLayout?.(source);
       if (cached?.previewOnly && sameSource(cached, source) && cached.snapshot.layout?.data != null) {
-        this.selected = cached;
+        this.displayDetail(cached);
       }
       this.changeDetector?.markForCheck();
       const record = await this.imports.detail(source, true);
       if (generation !== this.generation) return;
       if (!sameSource(record, source)) throw new Error('旧设备资料不匹配，请重新选择');
-      this.selected = record;
+      this.displayDetail(record);
       this.rememberListedTarget();
-      this.modernPending = this.canSwitchPendingTheme(record) && this.themes?.read(record) === 'modern';
     } catch (error) {
       if (generation === this.generation) {
         this.selected = undefined;
+        this.modernPending = false;
         this.error = this.message(error);
       }
     } finally {
@@ -487,6 +487,18 @@ export class LegacyDeviceMigrationPage implements OnDestroy {
         this.changeDetector?.markForCheck();
       }
     }
+  }
+
+  private displayDetail(record: LegacyImportRecord): void {
+    this.selected = record;
+    // Cached snapshots are always disabled for safety. They can still show
+    // the saved pending theme, but cannot grant any menu or editor action.
+    const auth = this.data.auth;
+    this.modernPending = record.logicalDeviceId == null && !this.linkedReadOnly(record)
+      && (record.previewOnly === true || !record.snapshot.disabled)
+      && !!auth?.accessToken && !!auth.uuid && auth.uuid === this.observedAccount
+      && this.data.sessionEpoch === this.observedEpoch && this.matchesRoute(record)
+      && this.themes?.read(record) === 'modern';
   }
 
   // Registered devices switch themes on the device page. The migration
