@@ -721,6 +721,41 @@ try {
         initial: code.placeholder === '验证码' && code.placeholder === code.getAttribute('aria-label'),
       };
     }, registering);
+    // Reproduce the 320px Android login viewport with a software keyboard.
+    // Keep focus throughout, as when dismissing the keyboard with Back.
+    const size = height => page.setViewport({ width: 320, height, isMobile: true, hasTouch: true });
+    const measure = () => page.evaluate(async () => {
+      const scroll = await document.querySelector('app-login ion-content').getScrollElement();
+      const logo = document.querySelector('app-login .logo');
+      return { height: innerHeight, top: scroll.scrollTop, logoY: logo.getBoundingClientRect().top };
+    });
+    await size(704);
+    await page.waitForFunction(() => innerHeight === 704);
+    await page.evaluate(async () => {
+      const scroll = await document.querySelector('app-login ion-content').getScrollElement();
+      scroll.scrollTop = 0;
+      const input = document.querySelector('input[name=email]');
+      input.blur();
+      input.focus({ preventScroll: true });
+    });
+    const expanded = await measure();
+    await size(430);
+    await page.waitForFunction(() => innerHeight === 430);
+    await page.evaluate(async () => {
+      const scroll = await document.querySelector('app-login ion-content').getScrollElement();
+      scroll.scrollTop = 92;
+    });
+    const compact = await measure();
+    assert.equal(compact.top, 92);
+    await size(704);
+    await page.waitForFunction(async () => {
+      const scroll = await document.querySelector('app-login ion-content').getScrollElement();
+      return innerHeight === 704 && scroll.scrollTop === 0;
+    }, { timeout: 3000 });
+    const restored = await measure();
+    result.loginScroll = { expanded, compact, restored };
+    assert.ok(expanded.logoY > 0 && Math.abs(restored.logoY - expanded.logoY) < 1);
+    await size(720);
     result.loginForm = await inspect(false);
     assert.ok(Object.values(result.loginForm).every(Boolean));
     const option = '#email-suggestions[role=listbox] [role=option]';
