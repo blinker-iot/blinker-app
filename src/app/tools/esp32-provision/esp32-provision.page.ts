@@ -909,6 +909,16 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
         : '输入 ESP32 临时热点信息后建立连接';
   }
 
+  changeDevicePrefix(value: string): void {
+    if (!this.canOperate || this.operationBusy || this.isScanning || this.transport !== 'ble') return;
+    const changed = this.devicePrefix.trim() !== value.trim();
+    this.devicePrefix = value;
+    if (!changed) return;
+    this.devices = [];
+    this.emptyScanMessage = '';
+    if (this.phase === 'idle') this.statusMessage = '扫描并选择附近处于配网模式的 ESP32';
+  }
+
   async toggleBleScan(): Promise<void> {
     if (this.isScanning) {
       await this.stopBleScan();
@@ -1031,6 +1041,9 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
     }
 
     const generation = this.generation;
+    // The native scanner keeps its old candidates until it starts again.
+    // A denied permission or a busy scanner must not reopen that list.
+    this.devices = [];
     this.scanRequestPending = true;
     this.scanFeedback.begin();
     let nativeStart = false;
@@ -1041,7 +1054,6 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
       await this.acquireDiscovery();
       if (!this.current(generation)) return;
       this.scanFeedback.advance('native-start');
-      this.devices = [];
       this.phase = 'scanning';
       this.statusMessage = '正在扫描附近的 ESP32 配网设备…';
       // Freeze the event contract before native start, including callbacks that
@@ -3646,6 +3658,7 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
   private scanFailed(error: unknown, fallback: string): void {
     this.clearScanTimer();
     this.emptyScanMessage = '';
+    this.devices = [];
     this.scanFeedback.fail(error);
     if (bleScanFailureCode(error) === 'BLE_SCAN_CLOSE_FAILED') this.closeFailed = true;
     this.refreshScanRetry();
@@ -3749,6 +3762,7 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
       case 'BLE_SCAN_BUSY': return '扫描器仍被占用，请结束当前扫描后再试。';
       case 'BLE_SCAN_THROTTLED': return '蓝牙扫描过于频繁，请稍后再试。';
       case 'BLE_SCAN_PERMISSION': return '请在手机设置中允许蓝牙和附近设备权限，再重新扫描。';
+      case 'Bluetooth is disabled or scanning could not start.': return '扫描未能启动，请检查手机蓝牙后重新扫描。';
       case 'Bluetooth disabled':
       case 'BLE_SCAN_DISABLED': return '请打开手机蓝牙后重新扫描。';
       case 'BLE_SCAN_CLOSE_FAILED': return '扫描关闭未确认，请手动重新开始。';

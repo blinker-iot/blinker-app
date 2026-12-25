@@ -921,6 +921,68 @@ describe('same-device BLE and SoftAP recovery on the production page', () => {
     await f.page.stopBleScan();
   });
 
+  it.each(['prefix', 'permission', 'busy'] as const)(
+    'retires a stopped discovery list on %s before any old row can be selected', async reason => {
+      const f = await render('ble', false, 'android', false);
+      Object.defineProperty(f.page, 'scanFeedback', { value: new BleScanFeedback(new BleScanCooldown()) });
+      bridge.startBleScan.mockResolvedValueOnce({ started: true });
+      await f.settle();
+      const events = new Map(bridge.addListener.mock.calls as unknown as [string, (event: unknown) => void][]);
+      const scan = () => f.element.querySelector<HTMLButtonElement>('.scan-options button')!;
+      const row = () => f.element.querySelector<HTMLButtonElement>('.device-row');
+      const device = { id: 'old', name: 'BLINKER_old', transport: 'ble' as const };
+      scan().click(); await f.settle();
+      events.get('bleScanResult')!(device); await f.settle();
+      scan().click(); await f.settle();
+      expect(row()?.textContent).toContain(device.name);
+      expect(row()?.disabled).toBe(false);
+
+      if (reason === 'prefix') {
+        const prefix = f.element.querySelector<HTMLInputElement>('#device-prefix')!;
+        prefix.value = ' BLINKER_ '; prefix.dispatchEvent(new Event('input')); await f.settle();
+        expect(row()?.textContent).toContain(device.name);
+        prefix.value = 'OTHER_'; prefix.dispatchEvent(new Event('input')); await f.settle();
+        expect(f.element.querySelector('.device-empty strong')?.textContent).toContain('等待扫描');
+      } else {
+        if (reason === 'permission') {
+          bridge.requestPermissions.mockResolvedValueOnce({ bluetooth: 'denied', location: 'granted', nearbyWifi: 'granted' });
+        } else {
+          vi.spyOn(f.page as any, 'acquireDiscovery').mockRejectedValueOnce(Error('BLE_SCAN_BUSY'));
+        }
+        scan().click(); await f.settle();
+        expect(f.page.phase).toBe('error');
+        expect(f.page.statusMessage).toContain(reason === 'permission' ? '权限' : '占用');
+      }
+      events.get('bleScanResult')!(device); await f.settle();
+      expect(row()).toBeNull();
+      expect(bridge.startBleScan).toHaveBeenCalledOnce();
+      if (reason === 'prefix') {
+        bridge.startBleScan.mockResolvedValueOnce({ started: true });
+        scan().click(); await f.settle();
+        expect(bridge.startBleScan).toHaveBeenLastCalledWith(expect.objectContaining({ prefix: 'OTHER_' }));
+        events.get('bleScanResult')!({ ...device, name: 'OTHER_new' });
+        events.get('bleScanState')!({ state: 'completed' }); await f.settle();
+        expect(row()?.textContent).toContain('OTHER_new');
+        expect(row()?.disabled).toBe(false);
+      }
+      expect(bridge.connect).not.toHaveBeenCalled();
+    });
+
+  it('explains the ambiguous Android scan startup failure without asserting Bluetooth is off', async () => {
+    const f = await render('ble', false, 'android', false);
+    Object.defineProperty(f.page, 'scanFeedback', { value: new BleScanFeedback(new BleScanCooldown()) });
+    bridge.startBleScan.mockResolvedValueOnce({ started: true });
+    await f.settle();
+    f.element.querySelector<HTMLButtonElement>('.scan-options button')!.click(); await f.settle();
+    expect(f.page.isScanning).toBe(true);
+    const events = new Map(bridge.addListener.mock.calls as unknown as [string, (event: unknown) => void][]);
+    events.get('bleScanState')!({ state: 'failed', message: 'Bluetooth is disabled or scanning could not start.' });
+    await f.settle();
+    expect(f.page.phase).toBe('error');
+    expect(f.page.statusMessage).toContain('检查手机蓝牙');
+    expect(bridge.connect).not.toHaveBeenCalled();
+  });
+
   it('keeps the last empty discovery result visible until the next scan or a filter change, even without QA diagnostics', async () => {
     const f = await render('ble', false, 'android', false);
     bridge.startBleScan.mockResolvedValueOnce({ started: true }).mockResolvedValueOnce({ started: true });
