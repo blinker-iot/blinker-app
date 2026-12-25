@@ -288,12 +288,8 @@ export class LegacyDeviceMigrationPage implements OnDestroy {
     }
   }
 
-  readonly samples = [
-    { name: '客厅灯', icon: 'ownbulb', glyph: 'fa-lightbulb', value: '已开启' },
-    { name: '温湿度计', icon: 'hygrothermograph', glyph: 'fa-temperature-half', value: '24°C' },
-    { name: '风扇', icon: 'fan', glyph: 'fa-fan', value: '2 档' },
-    { name: '插座', icon: 'ownplug', glyph: 'fa-plug', value: '已关闭' },
-  ];
+  readonly samples = [{ id: 'home', label: '主页' }, { id: 'device', label: '设备界面' }] as const;
+  picture?: { src: string; title: string };
 
   async goHome(): Promise<void> {
     if (this.detail || this.busy || this.openingTheme) return;
@@ -356,6 +352,7 @@ export class LegacyDeviceMigrationPage implements OnDestroy {
   }
 
   backToDevices(): void {
+    this.picture = undefined;
     this.savedBatch = undefined;
     this.choosingTheme = false;
     this.openingTheme = false;
@@ -770,6 +767,7 @@ export class LegacyDeviceMigrationPage implements OnDestroy {
   }
 
   ionViewWillLeave(): void {
+    this.picture = undefined;
     if (!this.detail && !this.busy && !this.savingBatch && this.accountReady && this.preview) {
       this.imports.rememberInterrupted?.(this.preview, this.syncResult, this.previewNames);
     }

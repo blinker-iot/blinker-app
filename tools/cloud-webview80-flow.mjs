@@ -12,6 +12,12 @@ import { setTimeout as sleep } from 'node:timers/promises';
 
 const require = createRequire(import.meta.url);
 const args = process.argv.slice(2);
+// Use --theme-screens alone to refresh the built-in migration preview pictures.
+const themeScreens = args.at(-1) === '--theme-screens';
+if (themeScreens) {
+  args.pop();
+  assert.ok(args.every(arg => !arg.startsWith('--')));
+}
 const testSwitch = args.at(-1) === '--switch-motion';
 if (args.includes('--switch-motion')) {
   assert.ok(testSwitch && args.slice(0, -1).every(arg => !arg.startsWith('--')), 'Use --switch-motion on its own');
@@ -1332,7 +1338,11 @@ try {
       }
       assert.equal((await page.$$('.theme-previews [data-preview]')).length, 2);
       assert.equal(await page.$eval('.theme-previews', el => el.classList.contains('classic')), value === 'legacy');
-      assert.equal((await page.$$('.theme-previews .mock-card span')).length, value === 'legacy' ? 0 : 4);
+      await page.waitForFunction(style => ['home', 'device'].every(kind => {
+        const img = document.querySelector('.theme-previews [data-preview="' + kind + '"] img');
+        return img?.complete && img.naturalWidth === 720 && img.naturalHeight === 1440 &&
+          img.currentSrc.endsWith('/img/legacy-import/' + style + '-' + kind + '.png');
+      }), {}, value === 'legacy' ? 'classic' : 'modern');
     };
     await checkTheme('legacy');
     const choiceRects = await page.$$eval('.wizard .theme-options label', labels =>
@@ -1343,6 +1353,15 @@ try {
     await tap('.wizard .theme-options label:nth-of-type(2)');
     await checkTheme('modern');
     await page.screenshot({ path: path.join(migrationScreens, 'migration-modern.png') });
+    await tap('.theme-previews [data-preview="device"]');
+    await waitVisible('.picture-view .close-picture');
+    assert.equal(await page.$eval('.picture-view img', img => img.src.endsWith('/modern-device.png')), true);
+    await page.waitForFunction(() => document.querySelector('.picture-view img')?.naturalWidth === 720);
+    await page.screenshot({ path: path.join(migrationScreens, 'migration-detail.png') });
+    await tap('.picture-view .close-picture');
+    await page.waitForFunction(() => !document.querySelector('.picture-view'));
+    assert.equal(stats.create, 0);
+    await checkTheme('modern');
     await tap('.wizard .theme-options label:first-of-type');
     await checkTheme('legacy');
     await page.screenshot({ path: path.join(migrationScreens, 'migration-step4.png') });
@@ -2387,6 +2406,10 @@ try {
     assert.ok(rows[0].label.startsWith('1. 室温') && rows[1].label.startsWith('2. 客厅温度'));
     assert.ok(rows.every(row => row.disabled && row.fits) && rows[0].bottom + 4 <= rows[1].top);
     await capture('separate-widgets');
+  }
+  if (themeScreens) {
+    const { captureMigrationThemes } = await import('./cloud-webview80-theme-samples.mjs');
+    await captureMigrationThemes({ page, fixtures, device, manifest, panel, cache, origin, gateway, tap, result });
   }
   assert.ok(result.mainHash);
   assert.ok(result.reads.includes(api + '/console') && result.reads.includes(api + '/manifest'));

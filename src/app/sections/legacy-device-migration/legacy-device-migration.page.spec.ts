@@ -603,9 +603,12 @@ describe('legacy device automatic import', () => {
     fixture.detectChanges();
     expect(root.querySelector<HTMLInputElement>('input[value="legacy"]')!.checked).toBe(true);
     expect(root.querySelector('.theme-previews.classic')).toBeTruthy();
+    const pictures = () => Array.from(root.querySelectorAll('.theme-previews img'), img => img.getAttribute('src'));
+    expect(pictures()).toEqual(['img/legacy-import/classic-home.png', 'img/legacy-import/classic-device.png']);
     root.querySelector<HTMLInputElement>('input[value="modern"]')!.click();
     fixture.detectChanges();
     expect(root.querySelector('.theme-previews.classic')).toBeNull();
+    expect(pictures()).toEqual(['img/legacy-import/modern-home.png', 'img/legacy-import/modern-device.png']);
     expect(root.querySelector('.primary')?.textContent).toContain('全部 1 台并返回首页');
     expect(themes.saveBatch).not.toHaveBeenCalled();
     root.querySelector<HTMLButtonElement>('.primary')!.click();

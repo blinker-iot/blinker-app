@@ -265,37 +265,31 @@
           </label>
         </div>
         @let classic = themeChoice === 'legacy';
+        @let version = classic ? '2.0' : '3.0';
         <div class="theme-previews" [class.classic]="classic" aria-live="polite">
-          <figure data-preview="home">
-            <div class="mock-screen" aria-hidden="true">
-              <div class="mock-title">我的设备<i class="fa-light fa-plus"></i></div>
-              <div class="mock-list">
-                @for (pair of samples; track pair.icon) {
-                  <div class="mock-card">
-                    @if (classic) { <img alt="" [src]="'img/legacy-import/devices/' + pair.icon + '.png'" /> }
-                    @else { <i [class]="'fa-light ' + pair.glyph"></i> }
-                    <b>{{ pair.name }}</b>
-                    @if (!classic) { <span>{{ pair.value }}</span> }
-                  </div>
-                }
-              </div>
-            </div>
-            <figcaption>{{ classic ? '2.0 主页' : '3.0 主页 · 浅色' }}</figcaption>
-          </figure>
-          <figure data-preview="device">
-            <div class="mock-screen room" aria-hidden="true">
-              <div class="mock-title"><i class="fa-light fa-chevron-left"></i>客厅灯<i class="fa-light fa-ellipsis"></i></div>
-              <div class="mini-controls">
-                <div><i class="mock-switch"></i>主灯</div>
-                <div><i class="mock-switch off"></i>夜灯</div>
-              </div>
-              <div class="mini-slider"><span>亮度</span><span>65%</span></div>
-              <div class="mini-meter"><span>温度</span><span>24°C</span></div>
-            </div>
-            <figcaption>{{ classic ? '2.0 设备界面' : '3.0 设备界面' }}</figcaption>
-          </figure>
+          @for (sample of samples; track sample.id) {
+            @let title = version + ' ' + sample.label;
+            @let src = 'img/legacy-import/' + (classic ? 'classic' : 'modern') + '-' + sample.id + '.png';
+            <button type="button" [attr.data-preview]="sample.id" aria-haspopup="dialog"
+              [attr.aria-label]="'放大查看 ' + title + ' 示例'" (click)="picture = { src, title }">
+              <img [src]="src" width="720" height="1440" [alt]="title + '示例截图'" />
+              <span>{{ title }} <i class="fa-regular fa-magnifying-glass-plus" aria-hidden="true"></i></span>
+            </button>
+          }
         </div>
-        <p class="theme-note">{{ classic ? '保留原布局，首页卡片不显示读数。' : '首页显示读数，接入后按设备能力显示面板。' }}{{ linkedThemes ? '主页和本账号其他设备会同步切换。可在「设置」关闭联动。' : '已关闭联动，仅应用到主页和这批设备。' }}</p>
+        <ion-modal class="picture-dialog" [isOpen]="!!picture" (didDismiss)="picture = undefined" [attr.aria-label]="picture?.title">
+          <ng-template>
+            @if (picture; as photo) {
+              <div class="picture-view">
+                <header><h2>{{ photo.title }} · 示例</h2>
+                  <button type="button" class="close-picture" aria-label="关闭大图" (click)="picture = undefined">关闭</button>
+                </header>
+                <img [src]="photo.src" [alt]="photo.title + '示例截图'" (click)="picture = undefined" />
+              </div>
+            }
+          </ng-template>
+        </ion-modal>
+        <p class="theme-note">{{ classic ? '保留原布局，首页隐藏读数。' : '接入后可在首页显示读数。' }}{{ linkedThemes ? '主页和其他自有设备同步切换，可在设置中关闭联动。' : '已关闭联动，仅应用到主页和这批设备。' }}</p>
         @if (error) { <p role="alert" class="error">{{ error }}</p> }
         <button class="primary" type="button" [disabled]="openingTheme || !accountReady || loginPending" (click)="openWithTheme()">
           {{ openingTheme ? '正在应用…' : '应用到全部 ' + themeCount + ' 台并返回首页' }}
