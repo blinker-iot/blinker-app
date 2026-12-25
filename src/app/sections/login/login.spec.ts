@@ -554,6 +554,43 @@ describe('Login code production template and lifecycle', () => {
     f.http.expectNone(API.AUTH.PHONE_CODE);
   });
 
+  it.each(['close', 'manual', 'rotate', 'leave', 'change method'])(
+    'restores only keyboard-driven scrolling on a short OPPO login page (%s)', async action => {
+      const f = await render('China');
+      f.page.selectMethod('email'); await f.settle();
+      const field = f.element.querySelector<HTMLInputElement>('input[type=email]')!;
+      const scroll = document.createElement('div');
+      scroll.scrollTop = 7;
+      const content = f.element.querySelector('ion-content')!;
+      Object.defineProperty(content, 'getScrollElement', { configurable: true, value: async () => scroll });
+      const oldHeight = window.innerHeight, oldWidth = window.innerWidth;
+      const resize = (height: number, width = 320) => {
+        Object.defineProperty(window, 'innerWidth', { configurable: true, value: width, writable: true });
+        Object.defineProperty(window, 'innerHeight', { configurable: true, value: height, writable: true });
+        window.dispatchEvent(new Event('resize'));
+      };
+      try {
+        resize(704);
+        field.focus();
+        await f.settle();
+        resize(430);
+        TestBed.inject(Platform).keyboardDidShow.next({ keyboardHeight: 274 });
+        scroll.scrollTop = 92;
+        if (action === 'manual') field.dispatchEvent(new Event('touchmove', { bubbles: true }));
+        if (action === 'leave') f.page.ionViewWillLeave();
+        if (action === 'change method') f.page.selectMethod('phone');
+        TestBed.inject(Platform).keyboardDidHide.next();
+        expect(scroll.scrollTop).toBe(92); // The viewport has not yet recovered.
+        resize(704, action === 'rotate' ? 704 : 320);
+        await vi.advanceTimersByTimeAsync(100);
+        expect(scroll.scrollTop).toBe(action === 'close' ? 7 : 92);
+        expect(f.page.email).toBe('');
+      } finally {
+        resize(oldHeight, oldWidth);
+      }
+    },
+  );
+
   function registrationBackHandlers() {
     const register = vi.fn();
     TestBed.inject(Platform).backButton.next({ register });

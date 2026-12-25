@@ -277,9 +277,61 @@ export class LoginPage implements OnDestroy {
     this.syncCountdown();
   }
 
+  @ViewChild(IonContent, { read: ElementRef }) private content?: ElementRef<HTMLIonContentElement>;
+  private beforeKeyboard?: {
+    width: number; height: number; shrunk: boolean;
+    scroll?: HTMLElement; top?: number; frame?: number;
+  };
+
+  // Android adjustResize can leave ion-content scrolled after dismissing
+  // the IME even when the input stays focused. Remember the original offset
+  // before the resize, never an account value or the suggested address.
+  rememberScroll(event: Event): void {
+    const input = event.target;
+    if (!(input instanceof HTMLInputElement) || input.type === 'checkbox' || !this.canPresent ||
+        this.beforeKeyboard?.shrunk || !this.content?.nativeElement.getScrollElement) return;
+    const saved: NonNullable<typeof this.beforeKeyboard> = {
+      width: window.innerWidth, height: window.innerHeight, shrunk: false,
+    };
+    this.beforeKeyboard = saved;
+    void this.content.nativeElement.getScrollElement().then(scroll => {
+      if (this.beforeKeyboard !== saved || saved.shrunk) return;
+      saved.scroll = scroll;
+      saved.top = scroll.scrollTop;
+    }).catch(() => { if (this.beforeKeyboard === saved) this.cancelScrollRestore(); });
+  }
+
+  cancelScrollRestore(): void {
+    const frame = this.beforeKeyboard?.frame;
+    if (frame != null) cancelAnimationFrame(frame);
+    this.beforeKeyboard = undefined;
+  }
+
+  private readonly onLoginResize = () => {
+    const saved = this.beforeKeyboard;
+    if (!saved) return;
+    if (!this.canPresent || window.innerWidth !== saved.width) return this.cancelScrollRestore();
+    const shrink = saved.height - window.innerHeight;
+    if (shrink > 100) saved.shrunk = true;
+    if (!saved.shrunk || shrink > 2 || saved.frame != null) return;
+    saved.frame = requestAnimationFrame(() => {
+      if (this.beforeKeyboard !== saved) return;
+      saved.frame = undefined;
+      if (window.innerHeight + 2 < saved.height) return;
+      if (this.canPresent && window.innerWidth === saved.width && saved.scroll &&
+          saved.top != null && saved.scroll.scrollTop > saved.top) saved.scroll.scrollTop = saved.top;
+      this.cancelScrollRestore();
+    });
+  };
+
   private listenForRegistrationBack(subscriptions: Subscription): void {
     const platform = this.platform;
     if (!platform) return;
+    window.addEventListener('resize', this.onLoginResize);
+    subscriptions.add(() => {
+      window.removeEventListener('resize', this.onLoginResize);
+      this.cancelScrollRestore();
+    });
     let keyboardOpen = false;
     subscriptions.add(platform.keyboardDidShow.subscribe(() => { keyboardOpen = true; }));
     subscriptions.add(platform.keyboardDidHide.subscribe(() => { keyboardOpen = false; }));
@@ -349,6 +401,7 @@ export class LoginPage implements OnDestroy {
     if (this.socialPending || this.wechatNeedsBinding || this.emailNeedsWechatBinding || this.registering === active) return;
     this.cancelCodePreparation();
     this.closeEmailMenu();
+    this.cancelScrollRestore();
     this.registering = active;
     this.registrationAgreed = false;
     this.socialMessage = '';
@@ -361,6 +414,7 @@ export class LoginPage implements OnDestroy {
     if (this.codeBusy || !this.phoneAvailable || this.wechatNeedsBinding || this.method === method) return;
     this.cancelCodePreparation();
     this.closeEmailMenu();
+    this.cancelScrollRestore();
     this.selectedMethod = method;
     this.socialMessage = '';
     if (this.loginStatus === 'ACCOUNT.EMAIL_LOGIN_FAILED') this.loginStatus = '';
