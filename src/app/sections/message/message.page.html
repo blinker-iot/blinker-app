@@ -5,6 +5,10 @@
       <ion-button class="header-back" aria-label="返回消息列表" (click)="closeDetail()">
         <i class="fa-light fa-chevron-left" aria-hidden="true"></i>
       </ion-button>
+      } @else if (rootInbox) {
+      <ion-button class="header-back" aria-label="返回设备主页" (click)="leaveRootInbox()">
+        <i class="fa-light fa-chevron-left" aria-hidden="true"></i>
+      </ion-button>
       } @else {
       <ion-back-button text="" defaultHref="/home/device"></ion-back-button>
       }

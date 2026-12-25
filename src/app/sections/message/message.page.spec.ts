@@ -1,6 +1,7 @@
 import 'zone.js';
 
-import { provideZoneChangeDetection } from '@angular/core';
+import { Location } from '@angular/common';
+import { Component, provideZoneChangeDetection } from '@angular/core';
 import { ComponentFixture, TestBed } from '@angular/core/testing';
 import { By } from '@angular/platform-browser';
 import {
@@ -8,14 +9,17 @@ import {
   convertToParamMap,
   type ParamMap,
   provideRouter,
+  RouteReuseStrategy,
   Router,
 } from '@angular/router';
-import { IonContent, Platform, provideIonicAngular } from '@ionic/angular/standalone';
+import {
+  IonApp, IonContent, IonicRouteStrategy, IonRouterOutlet, Platform, provideIonicAngular,
+} from '@ionic/angular/standalone';
 import {
   InfiniteScrollCustomEvent,
   RefresherCustomEvent,
 } from '@ionic/angular';
-import { BehaviorSubject, EMPTY } from 'rxjs';
+import { BehaviorSubject, EMPTY, firstValueFrom, timeout } from 'rxjs';
 
 import { MessageItem } from './message.model';
 import { MessagePage } from './message.page';
@@ -1185,6 +1189,95 @@ describe('MessagePage', () => {
       page.detailError = service.errorMessage || '';
     });
     expect(fixture.nativeElement.textContent).toContain(service.errorMessage);
+  });
+});
+
+@Component({
+  imports: [IonApp, IonRouterOutlet],
+  template: '<ion-app><ion-router-outlet [animated]="false" /></ion-app>',
+})
+class InboxHost {}
+
+@Component({ template: '<p>Home</p>' })
+class HomeStub {}
+
+describe('MessagePage in the Ionic navigation stack', () => {
+  async function start() {
+    const service = createMessageService();
+    service.items = [message({ unread: false })];
+    service.getMessage.mockResolvedValue(service.items[0]);
+    await TestBed.configureTestingModule({
+      imports: [InboxHost],
+      providers: [
+        provideIonicAngular({ animated: false }),
+        provideRouter([
+          { path: 'home/device', component: HomeStub },
+          { path: 'home/profile', component: HomeStub },
+          { path: 'message', component: MessagePage },
+        ]),
+        { provide: RouteReuseStrategy, useClass: IonicRouteStrategy },
+        { provide: MessageService, useValue: service },
+        { provide: AppVisibilityService, useValue: { active: new BehaviorSubject(true) } },
+        { provide: DeviceV2ShareInvitationService, useValue: {} },
+      ],
+    }).compileComponents();
+    const fixture = TestBed.createComponent(InboxHost);
+    fixture.autoDetectChanges();
+    const outlet = fixture.debugElement.query(By.directive(IonRouterOutlet)).componentInstance as IonRouterOutlet;
+    const router = TestBed.inject(Router);
+    const push = async (url: string) => {
+      const changed = firstValueFrom(outlet.stackDidChange.pipe(timeout(3000)));
+      await router.navigateByUrl(url);
+      await changed;
+      await fixture.whenStable();
+    };
+    const button = (selector: string) =>
+      (fixture.nativeElement as HTMLElement).querySelector<HTMLElement>('app-message ' + selector)!;
+    return { fixture, outlet, router, service, push, button };
+  }
+
+  it.each(['/home/device', '/home/profile'])('pops to %s after tapping the three category filters', async origin => {
+    const { fixture, outlet, router, service, push, button } = await start();
+    await push(origin);
+    await push('/message');
+    expect(outlet.canGoBack()).toBe(true);
+    for (const n of [2, 3, 1]) {
+      button(`.message-filters button:nth-child(${n})`).click();
+      await fixture.whenStable();
+    }
+    expect(service.loadFirst.mock.calls.map(([options]) => options.category)).toEqual([
+      'device_sharing', 'device_alarm', undefined,
+    ]);
+    button('ion-back-button').click();
+    await vi.waitFor(() => expect(router.url).toBe(origin));
+    expect(outlet.canGoBack()).toBe(false);
+  });
+
+  it.each(['hardware', 'toolbar'])('closes the detail, then leaves a cold inbox by %s without a history loop', async source => {
+    const { fixture, outlet, router, push, button } = await start();
+    await push('/message?messageId=message-1');
+    expect(outlet.canGoBack()).toBe(false);
+    expect(button('.message-detail-card')).toBeTruthy();
+    const back = () => {
+      if (source === 'toolbar') return button('ion-buttons[slot="start"] > *').click();
+      const handlers: { priority: number; run: (next: () => void) => void }[] = [];
+      TestBed.inject(Platform).backButton.next({
+        register: (priority, run) => handlers.push({ priority, run }),
+      });
+      handlers.sort((a, b) => a.priority - b.priority);
+      const next = () => handlers.pop()?.run(next);
+      next();
+    };
+    back();
+    await vi.waitFor(() => expect(router.url).toBe('/message'));
+    await fixture.whenStable();
+    expect(button('.message-filters')).toBeTruthy();
+    const replace = vi.spyOn(TestBed.inject(Location), 'replaceState');
+    back();
+    await vi.waitFor(() => expect(router.url).toBe('/home/device'));
+    expect(replace.mock.calls.some(([url]) => url === '/home/device')).toBe(true);
+    expect(outlet.canGoBack()).toBe(false);
+    expect(router.url).toBe('/home/device');
   });
 });
 

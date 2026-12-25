@@ -12,9 +12,11 @@ import {
   IonInfiniteScroll,
   IonRefresher,
   IonRefresherContent,
+  IonRouterOutlet,
   IonSpinner,
   IonTitle,
   IonToolbar,
+  NavController,
   Platform,
   RefresherCustomEvent,
 } from '@ionic/angular/standalone';
@@ -151,6 +153,8 @@ export class MessagePage implements OnInit, DoCheck, OnDestroy {
   private readonly failedLink = signal<FailedNotification | undefined>(undefined);
   private routeSubscription: Subscription | null = null;
   private backSubscription?: Subscription;
+  private readonly outlet?: IonRouterOutlet | null;
+  private returningHome = false;
   @ViewChild(IonContent) private content?: IonContent;
   private inboxElement?: HTMLElement;
   private returnRow?: { epoch: number; category: MessageService['categoryFilter']; id: string; nextId?: string; top: number };
@@ -180,7 +184,27 @@ export class MessagePage implements OnInit, DoCheck, OnDestroy {
     private readonly router: Router,
     private readonly invitationFlow: DeviceV2ShareInvitationService,
     private readonly injector?: Injector,
-  ) {}
+  ) {
+    this.outlet = injector?.get(IonRouterOutlet, null);
+  }
+
+  // A cold notification may own the only view. Ionic's pop then does
+  // nothing, and defaultHref alone leaves the inbox in browser history.
+  get rootInbox(): boolean {
+    return !!this.outlet?.isActivated && this.outlet.component === this
+      && !this.outlet.parentOutlet && !this.outlet.canGoBack();
+  }
+
+  async leaveRootInbox(): Promise<void> {
+    if (this.returningHome || !this.visible || !this.foreground || this.destroyed ||
+        this.detailItem || this.openingLinkedDetail || !this.rootInbox) return;
+    this.returningHome = true;
+    try {
+      await this.injector?.get(NavController).navigateRoot('/home/device', { replaceUrl: true });
+    } finally {
+      this.returningHome = false;
+    }
+  }
 
   get messages(): readonly MessageItem[] {
     return this.messageService.items;
@@ -320,9 +344,9 @@ export class MessagePage implements OnInit, DoCheck, OnDestroy {
     // The detail lives inside the inbox route. Let Ionic close overlays
     // first, but handle this view before ViewService pops the whole page.
     this.backSubscription = this.injector?.get(Platform, null)?.backButton.subscribeWithPriority(2, next => {
-      if (this.visible && this.foreground && !this.destroyed && (this.detailItem || this.openingLinkedDetail)) {
-        this.closeDetail();
-        return;
+      if (this.visible && this.foreground && !this.destroyed) {
+        if (this.detailItem || this.openingLinkedDetail) return this.closeDetail();
+        if (this.rootInbox) return this.leaveRootInbox();
       }
       next();
     });
