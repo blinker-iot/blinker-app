@@ -67,8 +67,17 @@ if (requireRecovery) {
   ordered(bridge('consumeNotificationAction'), 'NtfyStore.recoveredAlarmTap');
   console.log('Verified Android alarm gap, scoped display and recovered tap bridge.');
 }
-ordered(service('handleMessage'), 'NtfyMessageJson.fromRaw', 'NtfyEventBus.messageReceived',
-  'NtfyConfig.getShowNotifications', 'showMessageNotification');
+const incoming = service('handleMessage');
+ordered(incoming, 'NtfyMessageJson.fromRaw', 'NtfyEventBus.messageReceived',
+  'NtfyConfig.getShowNotifications');
+if (incoming.includes('showMessageNotification')) {
+  ordered(incoming, 'NtfyConfig.getShowNotifications', 'showMessageNotification');
+} else {
+  // Later inbox plugins post through the alarm-recovery gate. The live post
+  // still reaches showMessageNotification from the callback passed to postLive.
+  ordered(incoming, 'NtfyConfig.getShowNotifications', 'NtfyAlarmRecovery.postLive');
+  ordered(service('handleMessage$lambda$0$2'), 'showMessageNotification');
+}
 const display = service('showMessageNotification');
 const copy = ['String title', 'JSONObject.optString', 'NotificationCompat$Builder.setContentTitle',
   'String message', 'JSONObject.optString', 'NotificationCompat$Builder.setContentText',
@@ -81,13 +90,27 @@ if (requireTag || tagged) {
   if (sequenced) {
     // Collapse transport retries in the scoped card only. A tap still needs
     // the current delivery in the native history, even with historyLimit=1.
-    ordered(display, 'NtfyConfig.getSignature', 'String topic', 'JSONObject.optString',
-      'String id', 'JSONObject.optString', 'String raw', 'JSONObject.optJSONObject',
-      'String sequence_id', 'JSONObject.opt', 'NtfyNotificationTap$Companion.identity',
-      ...copy, 'NtfyNotificationIdentity.getRequestCode', 'NtfyNotificationIdentity.getTapUri',
-      ...tap, 'NtfyNotificationIdentity.getOnlyAlertOnce', 'NotificationCompat$Builder.setOnlyAlertOnce',
-      'NotificationCompat$Builder.setAutoCancel', 'NtfyNotificationIdentity.getTag',
-      'NtfyNotificationIdentity.getNotificationId', 'NotificationManagerCompat.notify');
+    const titleAt = display.indexOf('NotificationCompat$Builder.setContentTitle');
+    const tapUriAt = display.indexOf('NtfyNotificationIdentity.getTapUri');
+    if (tapUriAt !== -1 && titleAt !== -1 && tapUriAt < titleAt) {
+      // b2e2000 resolves the inbox tap before painting title and body.
+      ordered(display, 'NtfyConfig.getSignature', 'String topic', 'JSONObject.optString',
+        'String id', 'JSONObject.optString', 'String raw', 'JSONObject.optJSONObject',
+        'String sequence_id', 'JSONObject.opt', 'NtfyNotificationTap$Companion.identity',
+        'NtfyNotificationTap$Companion.inboxUri', 'NtfyNotificationIdentity.getTapUri',
+        ...copy, 'NtfyNotificationIdentity.getRequestCode',
+        ...tap, 'NtfyNotificationIdentity.getOnlyAlertOnce', 'NotificationCompat$Builder.setOnlyAlertOnce',
+        'NotificationCompat$Builder.setAutoCancel', 'NtfyNotificationIdentity.getTag',
+        'NtfyNotificationIdentity.getNotificationId', 'NotificationManagerCompat.notify');
+    } else {
+      ordered(display, 'NtfyConfig.getSignature', 'String topic', 'JSONObject.optString',
+        'String id', 'JSONObject.optString', 'String raw', 'JSONObject.optJSONObject',
+        'String sequence_id', 'JSONObject.opt', 'NtfyNotificationTap$Companion.identity',
+        ...copy, 'NtfyNotificationIdentity.getRequestCode', 'NtfyNotificationIdentity.getTapUri',
+        ...tap, 'NtfyNotificationIdentity.getOnlyAlertOnce', 'NotificationCompat$Builder.setOnlyAlertOnce',
+        'NotificationCompat$Builder.setAutoCancel', 'NtfyNotificationIdentity.getTag',
+        'NtfyNotificationIdentity.getNotificationId', 'NotificationManagerCompat.notify');
+    }
     console.log('Verified sequence card with transport-specific tap and alert policy.');
   } else {
     ordered(display, 'String id', 'JSONObject.optString', 'NtfyConfig.getSignature', 'String topic',
