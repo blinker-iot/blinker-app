@@ -132,6 +132,13 @@ export function selectAccessApi(base, current) {
 }
 
 function withoutUnrelatedApi(text) {
+  // Diagnostics is outside the registration review. Only accept its exact location.
+  const feedback = "  FEEDBACK: {\n";
+  const diagnostics = "    DIAGNOSTICS_CAPABILITIES: API_V1_URL + '/feedback/diagnostics-capabilities',\n";
+  const submit = "    SUBMIT: API_V1_URL + '/feedback/submit',\n";
+  if (text.includes(diagnostics)) {
+    text = replaceOne(text, feedback + diagnostics + submit, feedback + submit, 'ACCESS_SOURCE_API_SHAPE');
+  }
   if (text.includes(ANDROID_REPLACEMENTS[0][0])) {
     for (const [anchor, addition] of ANDROID_ADDITIONS) {
       text = replaceOne(text, anchor + '\n' + addition + '\n', anchor + '\n', 'ACCESS_SOURCE_API_SHAPE');

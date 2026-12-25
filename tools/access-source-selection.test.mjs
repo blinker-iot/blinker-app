@@ -155,9 +155,18 @@ test('current API selects exactly the original registration changes across the A
   const original = selectAccessApi(base, from('3fc39ffbdf56963f18bafeb4ecd9129dd3b9298c'));
   assert.equal(selectAccessApi(base, integrated), original);
   assert.equal(selectAccessApi(base, integrated.replace(/\n/g, '\r\n')), original);
-  assert.doesNotMatch(original, /registrationDirectoryEnabled|PHONE_CODE|CREDITS_ME|LEGACY_IMPORTS|ORIGINAL_ADMIN|TASK_SNAPSHOT/);
+  assert.doesNotMatch(original, /registrationDirectoryEnabled|PHONE_CODE|CREDITS_ME|LEGACY_IMPORTS|ORIGINAL_ADMIN|TASK_SNAPSHOT|DIAGNOSTICS_CAPABILITIES/);
   const phone = "    PHONE_CODE: API_V1_URL + '/auth/phone/code',\n";
+  const diagnostics = "    DIAGNOSTICS_CAPABILITIES: API_V1_URL + '/feedback/diagnostics-capabilities',\n";
+  const submit = "    SUBMIT: API_V1_URL + '/feedback/submit',\n";
+  assert.equal(selectAccessApi(base, integrated.replace(diagnostics, '')), original);
   for (const changed of [
+    integrated.replace(diagnostics, diagnostics + diagnostics),
+    integrated.replace(diagnostics, '').replace(submit, submit + diagnostics),
+    integrated.replace('/feedback/diagnostics-capabilities', '/feedback/not-known'),
+    integrated.replace('DIAGNOSTICS_CAPABILITIES', 'OTHER'),
+    integrated.replace('/feedback/submit', '/feedback/change'),
+    integrated + diagnostics,
     integrated.replace(phone, ''), integrated.replace(phone, phone + phone),
     integrated.replace(phone, '') + phone,
     integrated.replace("from './android-lab'", "from './other-lab'"),
