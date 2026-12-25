@@ -868,8 +868,8 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
     this.verifiedSwitchSession = undefined;
     this.clearScanTimer();
     this.clearNearbySoftAp();
-    this.selectedDevice = undefined;
-    this.devices = []; this.networks = []; this.scanningNetworks = false; this.result = undefined;
+    this.retireTargetSession();
+    this.devices = []; this.scanningNetworks = false; this.result = undefined;
     this.networkScanMessage = '';
     if (this.suspendedHandoff) {
       if (this.allocation) this.allocation.deviceKey = '';
@@ -1374,9 +1374,28 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
 
   private quarantineBleSession(): void {
     this.nativeSessionQuarantined = true;
-    this.selectedDevice = undefined;
-    this.networks = [];
+    this.retireTargetSession();
     this.clearProvisioningPoP();
+  }
+
+  private retireTargetSession(): void {
+    // A named draft belongs only to that exact SSID, even if the session
+    // ended before blur. A password entered first cannot follow another device.
+    if (this.sessionReady && !this.readOnlySoftAp && this.password) {
+      if (this.ssid) this.passwordTarget = this.ssid;
+      else this.password = '';
+    }
+    this.retireTargetChoices();
+    this.selectedDevice = undefined;
+  }
+
+  private retireTargetChoices(): void {
+    this.passwordVisible = false;
+    // A failed or empty scan, including after a restart, must not approve
+    // a password for a name that still needs an explicit choice.
+    if (this.targetChoiceNotice && this.password) this.pendingChoiceSsid = this.ssid;
+    this.pickedNetwork = undefined;
+    this.networks = [];
   }
 
   private reportNetworkScan(message: string): void {
@@ -1391,13 +1410,8 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
     if (!this.canOperate || !this.sessionReady || this.operationBusy || this.isScanning) return;
     const generation = this.generation;
     this.finishTargetSsidEdit();
-    // A failed or empty refresh cannot silently approve a previously
-    // ambiguous SSID and its retained password.
-    if (this.targetChoiceNotice && this.password) this.pendingChoiceSsid = this.ssid;
-    this.pickedNetwork = undefined;
+    this.retireTargetChoices();
     this.scanningNetworks = true;
-    // Retire old choices, not the SSID and password the user has entered.
-    this.networks = [];
     this.reportNetworkScan('正在让 ESP32 扫描附近 Wi-Fi…');
     this.cdr.detectChanges();
     try {
@@ -1511,6 +1525,7 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
 
   async provision(): Promise<void> {
     if (!this.canProvision) return;
+    this.passwordVisible = false;
     this.networkScanMessage = '';
     if (this.usesRekeyPilot) { await this.provisionRekeyPilot(); return; }
     // Keep the pair the user submitted across both manual network handoffs.
@@ -1602,9 +1617,8 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
             // and its event listeners, leaving the enrollment journal untouched.
             const notice = this.errorMessage(error, '蓝牙管理开通未完成，请核对原设备和账号。');
             this.reconfigureReady = false;
-            this.selectedDevice = undefined;
+            this.retireTargetSession();
             this.devices = [];
-            this.networks = [];
             this.clearProvisioningPoP();
             this.setError(notice);
             try { await this.releasePlugin(); }
@@ -1616,7 +1630,7 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
             }
           } else if (this.sealedInstallingGeneration === generation) {
             this.setError(wiFiProvAllocationConflict(error) ?? '设备接入结果尚未确认。可核对原请求；不会重发 Key 或 Wi-Fi。');
-            try { await this.releasePlugin(); if (this.current(generation)) this.selectedDevice = undefined; }
+            try { await this.releasePlugin(); if (this.current(generation)) this.retireTargetSession(); }
             catch { this.closeFailed = true; }
             if (this.current(generation)) await this.loadSealedRecoveries();
           } else this.setError(wiFiProvAllocationConflict(error) ?? this.errorMessage(error, 'Wi-Fi 配置未完成'));
@@ -1753,7 +1767,7 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
       if (this.current(generation)) {
         this.clearProvisioningPoP();
         try { await this.releasePlugin(); } catch { this.closeFailed = true; }
-        if (this.current(generation)) { this.selectedDevice = undefined; this.cdr.detectChanges(); }
+        if (this.current(generation)) { this.retireTargetSession(); this.cdr.detectChanges(); }
       }
     }
   }
@@ -1941,6 +1955,7 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
     const generation = ++this.generation;
     this.firstInstallPort?.retire();
     this.wifiReconfigurePort?.retire();
+    this.passwordVisible = false;
     this.retireSoftApDraft(!this.sessionReady);
     this.clearProvisioningPoP();
     this.softApStages?.cancel();
@@ -1968,7 +1983,7 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
     }
     // releasePlugin has drained the selection and confirmed the old session closed.
     this.selectionStarting = undefined;
-    this.selectedDevice = undefined;
+    this.retireTargetSession();
     this.softApStages = undefined;
     this.softApSpec = undefined;
     this.selectedSoftApMode = 'sdk-managed';
@@ -1980,7 +1995,6 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
     this.clearNearbySoftAp();
     this.emptyScanMessage = '';
     this.devices = [];
-    this.networks = [];
     this.networkScanMessage = '';
     this.result = undefined;
     this.progress = 0;
@@ -2000,8 +2014,12 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
     if (this.current(generation)) this.cdr.detectChanges();
   }
 
+  get canToggleRemember(): boolean {
+    return !this.readOnlySoftAp && this.canOperate && !this.operationBusy && (this.rememberNetwork || !!this.ssid);
+  }
+
   toggleRemember(): void {
-    if (this.readOnlySoftAp || !this.canOperate || this.operationBusy) return;
+    if (!this.canToggleRemember) return;
     this.rememberNetwork = !this.rememberNetwork;
     this.persistNetwork();
   }
@@ -2255,8 +2273,7 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
     const generation = this.generation;
     this.manualWritePort?.retire();
     this.clearProvisioningPoP();
-    this.selectedDevice = undefined;
-    this.networks = [];
+    this.retireTargetSession();
     void this.releasePlugin().catch(() => {
       this.closeFailed = true;
       if (this.current(generation)) this.setError('热点连接关闭尚未确认，请点“重新开始”重试关闭。');
@@ -3529,7 +3546,7 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
               this.phase !== 'success' &&
               this.phase !== 'error'
             ) {
-              this.selectedDevice = undefined;
+              this.retireTargetSession();
               this.phase = 'idle';
               this.statusMessage = '设备连接已断开';
             }
@@ -3609,6 +3626,7 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
   }
 
   private setError(message: string): void {
+    this.passwordVisible = false;
     this.phase = 'error';
     this.statusMessage = this.nativeSessionQuarantined
       ? '当前蓝牙配网会话无法在本次运行中恢复。请完全退出并重新打开 App，不要清除数据。'

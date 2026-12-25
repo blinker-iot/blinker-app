@@ -378,6 +378,7 @@
         @let ssidError = targetSsidError;
         @let spaceHint = targetSpaceHint(ssid);
         @let passwordError = targetPasswordError;
+        @let showPassword = passwordVisible && canOperate && !operationBusy;
         <div class="field-group">
           <label for="wifi-ssid">Wi-Fi 名称</label>
           <div class="input-shell">
@@ -400,18 +401,19 @@
           <label for="wifi-password">Wi-Fi 密码</label>
           <div class="input-shell">
             <i class="fa-light fa-lock-keyhole" aria-hidden="true"></i>
-            <input id="wifi-password" [type]="passwordVisible ? 'text' : 'password'" autocomplete="off" placeholder="开放网络可留空"
+            <input id="wifi-password" [type]="showPassword ? 'text' : 'password'" autocomplete="off" placeholder="开放网络可留空"
+              autocapitalize="none" autocorrect="off" spellcheck="false"
               [ngModel]="password" (ngModelChange)="editTargetPassword($event)"
               [attr.aria-invalid]="passwordError ? 'true' : null" [attr.aria-describedby]="passwordError ? 'wifi-password-error' : null"
               [disabled]="!canOperate || operationBusy" />
-            <button type="button" class="inline-action" aria-label="显示或隐藏密码" [disabled]="!canOperate || operationBusy" [attr.aria-pressed]="passwordVisible" (click)="passwordVisible = !passwordVisible">
-              <i [class]="passwordVisible ? 'fa-light fa-eye-slash' : 'fa-light fa-eye'" aria-hidden="true"></i>
+            <button type="button" class="inline-action" aria-label="显示或隐藏密码" [disabled]="!canOperate || operationBusy" [attr.aria-pressed]="showPassword" (click)="passwordVisible = !passwordVisible">
+              <i [class]="showPassword ? 'fa-light fa-eye-slash' : 'fa-light fa-eye'" aria-hidden="true"></i>
             </button>
           </div>
           @if (passwordError) { <p id="wifi-password-error" class="field-error" role="alert">{{ passwordError }}</p> }
         </div>
 
-        <button type="button" class="remember-row" [disabled]="!canOperate || operationBusy" [class.selected]="rememberNetwork" [attr.aria-pressed]="rememberNetwork" (click)="toggleRemember()">
+        <button type="button" class="remember-row" [disabled]="!canToggleRemember" [class.selected]="rememberNetwork" [attr.aria-pressed]="rememberNetwork" (click)="toggleRemember()">
           <span class="checkbox"><i class="fa-solid fa-check" aria-hidden="true"></i></span>
           <span>记住此 Wi-Fi</span>
         </button>

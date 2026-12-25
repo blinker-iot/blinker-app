@@ -356,10 +356,13 @@ describe('same-device BLE and SoftAP recovery on the production page', () => {
     const ssid = f.element.querySelector<HTMLInputElement>('#wifi-ssid')!;
     const password = f.element.querySelector<HTMLInputElement>('#wifi-password')!;
     password.value = 'fixture-draft'; password.dispatchEvent(new Event('input')); await f.settle();
+    const remember = f.element.querySelector<HTMLButtonElement>('.wifi-card .remember-row')!;
+    expect(remember.disabled).toBe(true);
     for (const name of ['f', 'first', 'first-router']) {
       ssid.value = name; ssid.dispatchEvent(new Event('input')); await f.settle();
       expect(password.value).toBe('fixture-draft');
     }
+    expect(remember.disabled).toBe(false);
     if (boundary === 'blur') {
       ssid.dispatchEvent(new Event('blur')); await f.settle();
       ssid.value = 'next-router'; ssid.dispatchEvent(new Event('input'));
@@ -472,6 +475,34 @@ describe('same-device BLE and SoftAP recovery on the production page', () => {
     }
   });
 
+  it('masks a manually revealed password during submission and after an identity failure', async () => {
+    const f = await render('ble');
+    (await f.read()).flush({ status: 200, data: context }, { headers });
+    await f.settle();
+    Object.assign(f.page, {
+      phase: 'ready', ssid: 'fixture-router', password: 'fixture-draft',
+      selectedDevice: { name: 'fixture-device', security: 1, connected: true, transport: 'ble' },
+    });
+    await f.settle();
+    const password = f.element.querySelector<HTMLInputElement>('#wifi-password')!;
+    const eye = f.element.querySelector<HTMLButtonElement>('.wifi-card .inline-action')!;
+    const submit = f.element.querySelector<HTMLButtonElement>('.wifi-card .provision-button')!;
+    eye.click(); await f.settle();
+    expect(password.type).toBe('text');
+    let reject!: (error: Error) => void;
+    vi.spyOn(f.page as any, 'installBlinkerIdentity').mockReturnValueOnce(new Promise((_, fail) => { reject = fail; }));
+    submit.click(); await f.settle();
+    expect(eye.disabled).toBe(true);
+    expect(eye.getAttribute('aria-pressed')).toBe('false');
+    expect(password.type).toBe('password');
+    reject(Error('fixture-error')); await f.settle();
+    expect(f.page.phase).toBe('error');
+    expect(password.value).toBe('fixture-draft');
+    expect(password.type).toBe('password');
+    expect(eye.getAttribute('aria-pressed')).toBe('false');
+    expect(bridge.provision).not.toHaveBeenCalled();
+  });
+
   it.each(['softap', 'ble'] as const)('retires stale %s scan results while preserving the target draft and manual entry', async transport => {
     const f = await render(transport);
     (await f.read()).flush({ status: 200, data: context }, { headers });
@@ -488,6 +519,14 @@ describe('same-device BLE and SoftAP recovery on the production page', () => {
     const refresh = f.element.querySelector<HTMLButtonElement>('.wifi-card .refresh-button')!;
     const submit = f.element.querySelector<HTMLButtonElement>('.provision-button')!;
     expect(list()?.textContent).toContain(previous.ssid);
+    const password = f.element.querySelector<HTMLInputElement>('#wifi-password')!;
+    const eye = f.element.querySelector<HTMLButtonElement>('.wifi-card .inline-action')!;
+    eye.click(); await f.settle();
+    expect(password.type).toBe('text');
+    expect(eye.getAttribute('aria-pressed')).toBe('true');
+    expect(password.getAttribute('autocapitalize')).toBe('none');
+    expect(password.getAttribute('autocorrect')).toBe('off');
+    expect(password.getAttribute('spellcheck')).toBe('false');
     let reject!: (error: unknown) => void;
     bridge.scanWifiNetworks.mockReturnValueOnce(new Promise((_, fail) => { reject = fail; }));
     const present = vi.fn(async () => undefined);
@@ -496,6 +535,9 @@ describe('same-device BLE and SoftAP recovery on the production page', () => {
     expect(list()).toBeNull();
     expect(feedback()).toContain('扫描');
     expect(refresh.disabled).toBe(true); expect(submit.disabled).toBe(true);
+    expect(password.type).toBe('password');
+    expect(eye.disabled).toBe(true);
+    expect(eye.getAttribute('aria-pressed')).toBe('false');
     reject({ code: 'WIFIPROV_SCAN_FAILED', message: 'private-network-diagnostics' });
     await f.settle();
     expect(list()).toBeNull(); expect(feedback()).toContain('手动输入 SSID');
@@ -506,6 +548,9 @@ describe('same-device BLE and SoftAP recovery on the production page', () => {
     if (!f.page.provisioningDiagnosticsEnabled) expect(f.element.textContent).not.toContain('WIFIPROV_');
     expect(refresh.disabled).toBe(false); expect(submit.disabled).toBe(false);
     expect(f.page.ssid).toBe('typed-router'); expect(f.page.password).toBe('private-target');
+    expect(password.type).toBe('password');
+    expect(eye.disabled).toBe(false);
+    expect(eye.getAttribute('aria-pressed')).toBe('false');
     bridge.scanWifiNetworks.mockResolvedValueOnce({ networks: [] });
     refresh.click(); await f.settle();
     expect(feedback()).toContain('未返回'); expect(feedback()).not.toContain('失败');
