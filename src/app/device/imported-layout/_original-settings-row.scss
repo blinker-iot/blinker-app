@@ -1,14 +1,40 @@
+// Blinker 2.0 b-item-list/b-item. The parent provides the 15px side insets.
+@mixin settings-card {
+  background: #fff;
+  border: 0;
+  border-radius: 8px;
+  box-shadow: 0 0 10px #ccc;
+  color: #666;
+  padding: 10px 15px;
+  font-size: 14px;
+  line-height: 1.45;
+}
+
 @mixin settings-row {
+  @include settings-card;
   display: flex;
   width: 100%;
   align-items: center;
   justify-content: space-between;
-  padding: 0 18px 0 0;
-  color: #333;
+  margin: 10px 0;
   min-height: 48px;
-  border-radius: 0;
-  font-size: 15px;
-  border-bottom: 1px solid #eee;
-  &::after { content: ''; width: 8px; height: 8px; color: #999; border: solid;
+  text-align: start;
+  overflow-wrap: anywhere;
+  &:active:not(:disabled) { background: #f2f2f2; }
+  &:disabled { opacity: .6; }
+  &::after { content: ''; flex: none; margin-left: 12px; width: 8px; height: 8px; color: #aaa; border: solid;
     border-width: 1px 1px 0 0; transform: rotate(45deg); }
+}
+
+@mixin device-summary {
+  display: grid;
+  grid-template-columns: 40% minmax(0, 1fr);
+  align-items: center;
+  background: white;
+  color: #333;
+  font-size: 13px;
+  line-height: 1.4;
+  padding: 15px 0;
+  margin: 3px 0;
+  overflow-wrap: anywhere;
 }

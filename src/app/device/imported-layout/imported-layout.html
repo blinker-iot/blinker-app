@@ -81,6 +81,15 @@
             @if (configPage.message) { <p role="status">{{ configPage.message }}</p> }
           </div>
         } @else {
+          <div class="original-summary">
+            <img [src]="menuImage" alt="" />
+            <div>
+              <p>设备名称：{{ record.snapshot.displayName || record.snapshot.deviceName }}</p>
+              @if (record.snapshot.deviceType) { <p>设备类型：{{ record.snapshot.deviceType }}</p> }
+              @if (record.logicalDeviceId) { <p>ID: {{ record.logicalDeviceId }}</p> }
+              @else if (record.snapshot.deviceName) { <p>旧设备标识：{{ record.snapshot.deviceName }}</p> }
+            </div>
+          </div>
           <div class="original-menu">
             @if (allowReconnect && !connected && !record.previewOnly) {
               <button type="button" class="original-reconnect" (click)="closeSettings(); reconnect.emit()">重新连接</button>
@@ -106,6 +115,9 @@
     </div>
   }
   <div #boardBox class="device-box" [hidden]="devicePage && (infoOpen || menuOpen)" [attr.inert]="form ? '' : null">
+  @if (devicePage && !editing && !menuOpen && !infoOpen) {
+    <ng-content select="[originalConnect]" />
+  }
   @if (original) {
     @if (!devicePage) {
     <div class="bar">

@@ -3,7 +3,7 @@
     <ion-buttons slot="start">
       <ion-back-button text="" [defaultHref]="loaded ? '/device/' + id : '/home/device'"></ion-back-button>
     </ion-buttons>
-    <ion-title>{{ 'DEVICE.SETTING' | translate }}</ion-title>
+    <ion-title>@if (originalSettings) { {{ device.config.customName }} }{{ 'DEVICE.SETTING' | translate }}</ion-title>
   </ion-toolbar>
 </ion-header>
 @if (loaded && device) {
@@ -15,10 +15,11 @@
         <span class="device-image-shell">
           <b-device-img [filename]="device.config.image"></b-device-img>
         </span>
+        @if (originalSettings && !isSharedDevice) { <span class="change-icon">修改设备图片</span> }
       </button>
       <div class="device-summary">
         <div class="device-name-row">
-          <h1 aria-live="polite">{{ device.config.customName }}</h1>
+          <h1 aria-live="polite">@if (originalSettings) { 设备名称： }{{ device.config.customName }}</h1>
 
           @if (isSharedDevice) {
           <span class="shared-device-badge" role="img" aria-label="别人共享的设备" title="别人共享的设备">
@@ -31,6 +32,7 @@
           }
 
         </div>
+        @if (originalSettings && device.deviceType) { <p class="device-type">设备类型：{{ device.deviceType }}</p> }
         <button type="button" class="device-id" (click)="copyDeviceId()"
           [title]="device.id || device.deviceName" aria-label="复制设备 ID">
 

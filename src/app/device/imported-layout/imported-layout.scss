@@ -189,10 +189,13 @@ nav {
     white-space: nowrap; text-overflow: ellipsis; margin: 0; }
   .menu-dismiss { color: #111; font-size: 20px; }
 }
+.original-summary {
+  @include legacy.device-summary;
+  img { width: 60%; max-width: 112px; justify-self: center; }
+  p { margin: 15px 10px; }
+}
 .original-menu {
-  margin-top: 12px;
-  padding-inline-start: 16px;
-  background: #fff;
+  padding: 5px max(15px, var(--ion-safe-area-right, 0px)) 65px max(15px, var(--ion-safe-area-left, 0px));
   button { @include legacy.settings-row; }
 }
 .ieconfig {

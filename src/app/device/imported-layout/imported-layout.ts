@@ -9,6 +9,7 @@ import { originalStyles } from './original-editor-styles';
 import type { DeviceUiEndpoint } from '../../core/device-v2/device-ui.port';
 import type { CapabilityDisplayMetadata } from '../../core/device-v2/display-metadata';
 import { canStartLegacyCanvas, hasLegacyLayout, type LegacyImportRecord } from '../../core/model/legacy-import.model';
+import { legacyDeviceImage } from '../../core/model/legacy-device-image';
 import { DataService } from '../../core/services/data.service';
 import { HorizontalDragScrollDirective } from '../layouter2/horizontal-drag-scroll.directive';
 import { configList, widgetList } from '../layouter2/widgets/config';
@@ -104,6 +105,12 @@ export class ImportedLayoutComponent implements OnChanges, OnDestroy {
     else this.infoOpen = false;
   }
   @Input({ required: true }) record!: OriginalLayoutContext;
+  protected get menuImage(): string {
+    const snapshot = this.record.snapshot;
+    // Use the same bundled artwork as the migration card. Imported image
+    // strings must never become a URL in this menu.
+    return 'img/legacy-import/devices/' + (snapshot.displayName ? legacyDeviceImage(snapshot) : 'unknown') + '.png';
+  }
   @Input() devicePage = false;
   @Input() connected = false;
   @Input() allowReconnect = false;

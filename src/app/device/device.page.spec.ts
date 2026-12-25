@@ -205,6 +205,46 @@ describe('DevicePage component switching', () => {
     expect(createComponent).toHaveBeenCalledTimes(1);
   });
 
+  it('links the explicit palette once without replacing a saved independent choice or moving on a failed save', () => {
+    const panel = Object.assign(replayFixture(), { canLinkHomeTheme: true, selectModernTheme: vi.fn(() => true) });
+    const link = { enabled: () => true, selectDevice: vi.fn().mockReturnValueOnce(false).mockReturnValue(true) };
+    Object.assign(page, { themeLink: link, selectedDeviceTheme: 'natural' });
+    const previous = localStorage.getItem('blinker-device-theme:device-1');
+    page.selectDeviceTheme('dark');
+    expect(page.themeSaved).toBe(false);
+    expect(panel.selectModernTheme).not.toHaveBeenCalled();
+    page.selectDeviceTheme('electronic');
+    expect(link.selectDevice.mock.calls).toEqual([['dark'], ['electronic']]);
+    expect(panel.selectModernTheme).toHaveBeenCalledExactlyOnceWith(false);
+    expect(page.themeSaved).toBe(true);
+    expect(page.selectedDeviceTheme).toBe('natural');
+    expect(localStorage.getItem('blinker-device-theme:device-1')).toBe(previous);
+    page.selectOriginalTheme();
+    expect(panel.selectOriginalTheme).toHaveBeenCalledOnce();
+    expect(link.selectDevice).toHaveBeenCalledTimes(2);
+  });
+
+  it.each(['shared', 'disabled', 'preview', 'readonly', 'unlinked'])('does not change the home palette for %s', reason => {
+    const panel = Object.assign(replayFixture(), {
+      canLinkHomeTheme: reason !== 'readonly', selectModernTheme: vi.fn(() => true),
+    });
+    const link = { enabled: () => reason !== 'unlinked', selectDevice: vi.fn() };
+    Object.assign(page, { themeLink: link });
+    if (reason === 'shared') device.config.isShared = true;
+    if (reason === 'disabled') device.config.disabled = true;
+    if (reason === 'preview') device.config.isPreview = true;
+    const key = 'blinker-device-theme:device-1', previous = localStorage.getItem(key);
+    try {
+      page.selectDeviceTheme('dark');
+      expect(link.selectDevice).not.toHaveBeenCalled();
+      expect(panel.selectModernTheme).toHaveBeenCalledExactlyOnceWith(false);
+      expect(page.selectedDeviceTheme).toBe('dark');
+    } finally {
+      if (previous === null) localStorage.removeItem(key);
+      else localStorage.setItem(key, previous);
+    }
+  });
+
   it('rebuilds the cached device view when the component event is emitted', () => {
     expect(createComponent).toHaveBeenLastCalledWith(
       deviceComponentDict['Layouter2Component'],

@@ -19,6 +19,8 @@ import {
 
 import { DeviceService } from 'src/app/core/services/device.service';
 import { DevicePanelService } from 'src/app/core/services/device-panel.service';
+import { LegacyDeviceThemeService } from 'src/app/core/services/legacy-device-theme.service';
+import { LegacyImportService } from 'src/app/core/services/legacy-import.service';
 import type { PanelMode } from 'src/app/core/device-v2/custom-panel';
 import { UserService } from 'src/app/core/services/user.service';
 import { ActivatedRoute } from '@angular/router';
@@ -94,6 +96,7 @@ interface PanelModeSelectionScope {
 @Component({
   selector: 'app-device-settings',
   standalone: true,
+  host: { '[class.original-settings]': 'originalSettings' },
   templateUrl: 'device-settings.html',
   styleUrls: ['device-settings.scss'],
   providers: [DeviceCardEditor],
@@ -186,6 +189,29 @@ export class DeviceSettingsPage implements OnInit, OnDestroy {
 
   get debugEnabled(): boolean {
     return this.device?.config.component === 'TestDashboard';
+  }
+
+  // A display preference only. Never query a device, reveal a key or infer
+  // ownership from the old source. Menu items still use their live guards.
+  protected originalSettings = false;
+  private refreshAppearance(): void {
+    const config = this.device?.config;
+    this.originalSettings = false;
+    if (!config || this.debugEnabled || this.panelMode === 'custom') return;
+    if (config.mode !== 'bbp2') {
+      this.originalSettings = config.component === 'Layouter2' || config.component === 'Layouter2Component';
+      return;
+    }
+    if (!this.dataService.auth?.accessToken || !this.dataService.auth.uuid || !this.logicalDeviceId
+      || config.isShared || config.disabled || config.isPreview || !this.legacyThemes) return;
+    const matches = this.legacyImports?.records.value.filter(row => row.logicalDeviceId === this.logicalDeviceId) ?? [];
+    if (matches.length === 0) {
+      this.originalSettings = config.canEditConsole !== false && this.legacyThemes.readNative(this.logicalDeviceId) === 'legacy';
+    } else if (matches.length === 1) {
+      const [source] = matches;
+      this.originalSettings = (source.previewOnly === true || !source.snapshot.disabled)
+        && this.legacyThemes.read(source) === 'legacy';
+    }
   }
 
   get keyBusy(): boolean {
@@ -406,9 +432,15 @@ export class DeviceSettingsPage implements OnInit, OnDestroy {
     @Inject(TASK_BLE_CARRIER_PROFILE) private readonly taskProfile?: TaskCarrierProfile,
     private readonly ble?: DeviceV2BleService,
     private readonly visibility?: AppVisibilityService,
+    private readonly legacyThemes?: LegacyDeviceThemeService,
+    private readonly legacyImports?: LegacyImportService,
   ) {}
 
   ngOnInit(): void {
+    this.subscriptions.add(this.legacyImports?.records.subscribe(() => {
+      this.refreshAppearance();
+      this.cd.markForCheck();
+    }));
     this.subscriptions.add(this.visibility?.active.subscribe(() => this.bindProvisioningSwitch()));
     this.subscriptions.add(this.activatedRoute.paramMap.subscribe(params => {
       const nextId = params.get('id') ?? '';
@@ -454,6 +486,7 @@ export class DeviceSettingsPage implements OnInit, OnDestroy {
     const previous = this.device;
 
     this.device = this.dataService.getDevice(this.logicalDeviceId) as ManagedDevice;
+    this.refreshAppearance();
     if (previous !== this.device) {
       this.closePanelModeSelector(true);
       ++this.panelReadVersion;
@@ -666,6 +699,10 @@ export class DeviceSettingsPage implements OnInit, OnDestroy {
 
   ionViewWillEnter(): void {
     this.settingsActive = true;
+    this.refreshAppearance();
+    // Ionic can reuse the same view after a palette change without
+    // emitting another directory update. Refresh its host class as well.
+    this.cd.markForCheck();
     this.bindProvisioningSwitch();
   }
 

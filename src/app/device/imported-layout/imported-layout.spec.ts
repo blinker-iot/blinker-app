@@ -345,7 +345,12 @@ describe('original Blinker document editing and safe endpoint binding', () => {
     };
     try {
       click('.more');
+      const summary = root.querySelector('.legacy-settings .original-summary')!;
+      expect(summary.textContent).toContain('温室');
+      expect(summary.querySelector('img')?.getAttribute('src')).toMatch(/^img\/legacy-import\/devices\/[\w-]+\.png$/);
+      expect(summary.textContent).not.toContain(record.sourceId);
       const box = open();
+      expect(root.querySelector('.original-summary')).toBeNull();
       expect(root.querySelector('.device-box app-original-board')).toBeNull();
       expect(parseOriginalLayoutPaste(box.value).document.dashboard[0].key).toBe('old');
       click('.btn40');

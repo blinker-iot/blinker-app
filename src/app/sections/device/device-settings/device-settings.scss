@@ -1,4 +1,5 @@
 @use '../../../../theme/settings-surface' as settings;
+@use '../../../device/imported-layout/original-settings-row' as legacy;
 
 :host {
   @include settings.tokens;
@@ -194,4 +195,77 @@ main {
   .device-card { padding: 14px; gap: 12px; }
   .device-image-shell { width: 56px; height: 56px; }
   .display-details .boolean-labels { grid-template-columns: minmax(0, 1fr); }
+}
+
+// Original 2.0 device-settings infobox and b-item-list. Keep the same live
+// controls, callbacks, validation and accessible names in both themes.
+:host(.original-settings) {
+  color-scheme: light;
+  --blinker-bg: #f5f5f5;
+  --blinker-surface: #fff;
+  --blinker-surface-muted: #f5f5f5;
+  --blinker-text-primary: #333;
+  --blinker-text-secondary: #666;
+  --blinker-divider: #eee;
+  --ion-toolbar-background: #fff;
+  --ion-toolbar-color: #111;
+  --ion-color-primary: #096bc0;
+  --ion-color-primary-contrast: #fff;
+  --ion-color-danger: #c00;
+  ion-toolbar { --background: #fff; --color: #111; }
+  ion-back-button { --color: #111; }
+  ion-title { font-size: 17px; font-weight: 500; }
+  main {
+    display: block;
+    padding: 0 max(15px, var(--ion-safe-area-right, 0px))
+      calc(65px + var(--ion-safe-area-bottom, 0px)) max(15px, var(--ion-safe-area-left, 0px));
+  }
+  .device-card {
+    @include legacy.device-summary;
+    margin-inline: -15px;
+    gap: 0;
+    border-radius: 0;
+  }
+  .device-image-button { width: 100%; }
+  .device-image-shell {
+    background: none; width: 60%; max-width: 112px; height: auto; padding: 0;
+    // Use the width for the image height on WebView 80 as well.
+    grid-template: 1fr / 1fr;
+    &::before { content: ''; grid-area: 1 / 1; padding-top: 100%; }
+    b-device-img { grid-area: 1 / 1; }
+  }
+  .change-icon { margin-top: 15px; color: var(--ion-color-primary); font-size: 12px; }
+  .device-summary { padding-inline: 10px; }
+  .device-name-row h1, .device-id, .device-type { font-size: 13px; font-weight: 400; margin: 0; color: #333; }
+  .rename-button { margin: 0; color: var(--ion-color-primary); }
+  .device-id { padding: 0; }
+  .menu-group { padding-top: 5px; }
+  .section-label { margin: 10px 0 5px; color: #666; }
+  .access-card, .info-card, .debug-entry, .reconfigure-card, .panel-mode-picker, .display-entry, .display-details {
+    @include legacy.settings-card;
+    margin: 10px 0;
+  }
+  .display-card { overflow: visible; background: none; }
+  .row-icon { display: none; }
+  .row-arrow { color: #aaa; font-size: 14px; }
+  // Only restyle the two menus in this page, not dialogs or the app settings.
+  .menu-group > app-menu-list ::ng-deep .menu-list--settings {
+    padding: 0;
+    background: transparent;
+    overflow: visible;
+    border-radius: 0;
+    .menu-row {
+      @include legacy.settings-card;
+      min-height: 48px;
+      margin: 10px 0;
+      &:active:not(:disabled) { background: #f2f2f2; }
+      &:disabled { opacity: .6; }
+    }
+    .menu-icon { display: none; }
+    .menu-title { font-size: 14px; font-weight: 400; }
+    .menu-description, .menu-value, .menu-badge { color: #666; }
+    .menu-badge { background: #eee; }
+    .menu-arrow { color: #aaa; font-size: 14px; }
+    .menu-row--danger { color: #c00; }
+  }
 }

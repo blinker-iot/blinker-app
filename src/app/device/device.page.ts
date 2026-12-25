@@ -1,6 +1,7 @@
 import { FirstPanelGuideComponent, type GuideChoice } from './first-panel-guide';
 import { newDeviceOffer, replayDeviceGuide, type DeviceGuideOffer } from '../core/services/first-device-guide';
 import { saveHomeCardStyle } from '../core/services/home-card-style';
+import { linkedDeviceDefault, ThemeLinkService } from '../core/services/theme-link';
 import type { DeviceUiSnapshot } from '../core/device-v2/device-ui.port';
 import { canEditConsole } from '../core/services/device-console.service';
 
@@ -66,10 +67,11 @@ interface LoadedDeviceComponent {
   readonly openingOriginal?: string;
   readonly originalThemeAvailable?: boolean;
   readonly originalThemeSelected?: boolean;
+  readonly canLinkHomeTheme?: boolean;
   readonly editingOriginal?: boolean;
   themePickerRequested?: Observable<void>;
   selectOriginalTheme?: () => boolean;
-  selectModernTheme?: () => boolean;
+  selectModernTheme?: (syncHome?: boolean) => boolean;
   device?: BlinkerDevice;
   customizerUrl?: string;
 
@@ -213,10 +215,14 @@ export class DevicePage implements OnInit, OnDestroy {
     finally { this.switchingMode = false; }
   }
 
-  // Personal choice, then the layout's own theme, then the app's light or dark mode.
+  // A linked palette temporarily overrides the individual choice. Unlinking
+  // restores the latter without a write or a page reload.
   get deviceTheme(): UiTheme {
     if (this.customMode && this.device?.config.customPanel) return this.device.config.customPanel.theme;
-
+    const config = this.device?.config;
+    const linked = config && !config.isShared && !config.disabled && !config.isPreview
+      ? linkedDeviceDefault(this.dataService) : undefined;
+    if (linked && linked !== 'legacy') return linked;
     return this.selectedDeviceTheme ?? this.layoutTheme ?? (this.viewService.theme === 'dark' ? 'dark' : 'natural');
   }
 
@@ -232,6 +238,12 @@ export class DevicePage implements OnInit, OnDestroy {
     return this.themePickerOpen && !!this.pickerGuide?.current() && this.guideEligible;
   }
 
+  get linksHomeTheme(): boolean {
+    const config = this.device?.config;
+    return !!this.editablePanel?.canLinkHomeTheme && config?.isShared === false && !config.disabled && !config.isPreview
+      && !this.subscriptions.closed && !!this.themeLink?.enabled();
+  }
+
   // Wait for Ionic to remove the picker before the walkthrough opens its own modal.
   onThemePickerDismiss(role?: string): void {
     if (role === 'replay-guide' && this.canReplayGuide) this.guideGuard = this.pickerGuide;
@@ -243,10 +255,17 @@ export class DevicePage implements OnInit, OnDestroy {
   selectDeviceTheme(theme: UiTheme): void {
     if (this.customMode || this.panelEditing || this.editablePanel?.editingOriginal) return;
 
-    const modeSaved = this.originalThemeAvailable ? this.editablePanel?.selectModernTheme?.() ?? false : true;
-
-    this.selectedDeviceTheme = theme;
-    this.themeSaved = saveDeviceTheme(this.id, theme) && modeSaved;
+    const panel = this.editablePanel;
+    if (this.linksHomeTheme && this.themeLink && panel) {
+      // The shell knows the exact palette. The nested renderer changes
+      // mode only, leaving the previous independent preference untouched.
+      this.themeSaved = this.themeLink.selectDevice(theme)
+        && (!this.originalThemeAvailable || !!panel.selectModernTheme?.(false));
+    } else {
+      const modeSaved = this.originalThemeAvailable ? panel?.selectModernTheme?.(false) ?? false : true;
+      this.selectedDeviceTheme = theme;
+      this.themeSaved = saveDeviceTheme(this.id, theme) && modeSaved;
+    }
     this.deviceComponentRef?.changeDetectorRef.detectChanges();
   }
 
@@ -289,6 +308,7 @@ export class DevicePage implements OnInit, OnDestroy {
     private readonly cd: ChangeDetectorRef,
     private readonly notice: NoticeService,
     private readonly panels: DevicePanelService,
+    private readonly themeLink?: ThemeLinkService,
   ) {}
 
   get isPreview(): boolean {
