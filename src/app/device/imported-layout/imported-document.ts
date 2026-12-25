@@ -197,6 +197,15 @@ function widgets(items: unknown[]): OriginalWidget[] | undefined {
       cols, rows,
       lstyle: integer(source['lstyle'], 0, Number.MAX_SAFE_INTEGER) ?? 0,
     };
+    // Layouter2 buttons read tex before t0. Resolve it only on this imported
+    // copy, so an edited t0 (including an empty one) survives draft reloads.
+    if (type === 'btn') {
+      const caption = source['tex'];
+      if (typeof caption === 'string' || typeof caption === 'number' || typeof caption === 'boolean') {
+        widget['t0'] = typeof caption === 'boolean' ? String(caption) : caption;
+        delete widget['tex'];
+      }
+    }
     if (source['layerIndex'] != null) {
       widget['layerIndex'] = integer(source['layerIndex'], 0, 2) ?? 1;
     }

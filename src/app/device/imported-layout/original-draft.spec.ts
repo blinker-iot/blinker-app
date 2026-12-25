@@ -2,6 +2,9 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { originalSkin, readOriginalDocument, type OriginalSkin } from './imported-document';
 import { entriesOf, originalDraftKey, OriginalDraftUnavailableError, restoreOriginalDraft, restoreOriginalSkin, storeOriginalDraft, type NativeOriginalContext } from './original-draft';
 
+import { exportOriginalConfig } from './original-config-export';
+import { parseOriginalLayoutPaste } from './original-layout-paste';
+
 const key = 'blinker-test-original-draft';
 describe('native original draft region storage', () => {
   it('returns no draft identity when storage is denied, without a fallback region or write', () => {
@@ -37,6 +40,37 @@ const source = () => readOriginalDocument({ format: 'layouter', data: {
 
 describe('local layouter2 appearance and per-widget settings', () => {
   afterEach(() => localStorage.removeItem(key));
+
+  it('uses the original button tex first and lets later local titles, including blanks, win', () => {
+    const btn = { type: 'btn', key: 'b1', mode: 1, lstyle: 1, tex: '台灯', t0: '文本1', t1: '已开启' };
+    const source = { dashboard: [btn] };
+    const doc = readOriginalDocument({ format: 'layouter', data: source })!;
+    const pasted = parseOriginalLayoutPaste(JSON.stringify(source)).document;
+    for (const layout of [doc, pasted]) {
+      expect(layout.dashboard[0]).toMatchObject({ t0: '台灯', t1: '已开启' });
+    }
+    for (const title of ['台灯', '工作灯', '']) {
+      const entries = entriesOf(doc);
+      entries[0].widget['t0'] = title;
+      const encoded = storeOriginalDraft(key, doc, entries)!;
+      const restored = restoreOriginalDraft(encoded, doc)!;
+      expect(restored[0].widget).toMatchObject({ t0: title, t1: '已开启' });
+      const roundTrip = parseOriginalLayoutPaste(exportOriginalConfig(restored, skin)).document;
+      expect(roundTrip.dashboard[0]).toMatchObject({ t0: title, t1: '已开启' });
+    }
+    expect(btn).toMatchObject({ tex: '台灯', t0: '文本1', t1: '已开启' });
+  });
+
+  it('resolves only button aliases and keeps an empty or zero legacy caption', () => {
+    const data = { dashboard: [
+      { type: 'btn', key: 'b1', tex: '', t0: '文本1' },
+      { type: 'btn', key: 'b2', tex: 0, t0: '文本1' },
+      { type: 'tex', key: 't1', tex: '旧标题', t0: '新标题' },
+      { type: 'btn', key: 'b3', text: '旧标题', t0: '新标题' },
+    ] };
+    const doc = readOriginalDocument({ format: 'layouter', data })!;
+    expect(doc.dashboard.map(widget => widget['t0'])).toEqual(['', 0, '新标题', '新标题']);
+  });
 
   it('checks the whole expected draft, including background-only changes and deletion, before writing', () => {
     const doc = source(), entries = entriesOf(doc);
