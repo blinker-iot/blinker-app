@@ -1,5 +1,5 @@
 // Offline smoke test for the unmodified cloud app in Chromium 80.
-// Usage: node tools/cloud-webview80-flow.mjs <managed build cache root> [relative browser directory] [--slow-start] [--original-history|--original-series|--widget-inputs|--paired-directory|--paired-ble-first|--first-device|--sharing-preview|--sharing-existing|--sharing-accepted|--sharing-paste|--sharing-paste-legacy|--sharing-paste-console|--sharing-pair|--sharing-pair-leave|--feedback-refresh|--feedback-recovery|--feedback-recovery-small|--catalog-offline|--sharing|--sharing-revoked|--alarm-repeat|--alarm-retry|--alarm|--alarm-shortcut|--alarm-scroll|--migration|--migration-gateway|--migration-blank|--migration-offline|--migration-blank-offline|--migration-background-offline]
+// Usage: node tools/cloud-webview80-flow.mjs <managed build cache root> [relative browser directory] [--slow-start] [--original-history|--original-series|--widget-inputs|--paired-directory|--paired-ble-first|--first-device|--sharing-preview|--sharing-existing|--sharing-accepted|--sharing-paste|--sharing-paste-legacy|--sharing-paste-console|--sharing-pair|--sharing-pair-leave|--feedback-refresh|--feedback-recovery|--feedback-recovery-small|--catalog-offline|--sharing|--sharing-revoked|--alarm-repeat|--ai-preview|--ai-large|--ai-apply|--alarm-retry|--alarm|--alarm-shortcut|--alarm-scroll|--migration|--migration-gateway|--migration-blank|--migration-offline|--migration-blank-offline|--migration-background-offline]
 // Blank profiles only, no existing sessions or real devices. The --sharing-pair,
 // --sharing-pair-leave and --migration-gateway cases use a disposable loopback gateway.
 import assert from 'node:assert/strict';
@@ -40,7 +40,12 @@ const autoPaste = chatPaste || consolePaste || legacyPaste || args.at(-1) === '-
 const testPaste = autoPaste || testExisting || args.at(-1) === '--sharing-preview';
 if (testFirst || testPaste) args.pop();
 const manyWidgets = args.at(-1) === '--ai-large';
-const testAI = manyWidgets || args.at(-1) === '--ai-preview';
+const applyModern = args.at(-1) === '--ai-apply';
+if (process.argv.includes('--ai-apply')) {
+  assert.ok(applyModern && process.argv.at(-1) === '--ai-apply'
+    && process.argv.slice(2, -1).every(arg => !arg.startsWith('--')), 'Use --ai-apply as a standalone case');
+}
+const testAI = manyWidgets || applyModern || args.at(-1) === '--ai-preview';
 if (testAI) args.pop();
 // --startup-recovery injects a single 503 on a restored device directory.
 const testStartupRecovery = args.at(-1) === '--startup-recovery';
@@ -223,7 +228,7 @@ if (testFirst || testPaste) {
   fixtures.set('/api/v1/auth/me', { ...owner, entitlements: { ...owner.entitlements, 'iot.devices': 5 } });
   fixtures.set('/api/v2/shares/summary', { ownedSharedDeviceCount: 0 });
 }
-const ai = testAI ? (await import('./cloud-webview80-ai.mjs')).createPreviewFixture({ panel, id, fixtures, api, manyWidgets }) : null;
+const ai = testAI ? (await import('./cloud-webview80-ai.mjs')).createPreviewFixture({ panel, id, fixtures, api, manyWidgets, applyModern }) : null;
 const sharePermissions = testSharePermissions
   ? (await import('./cloud-webview80-sharing-permissions.mjs')).createPermissionsFixture({ id, api }) : null;
 const migration = testMigration
@@ -284,9 +289,10 @@ async function intercept(request, who) {
       'Content-Security-Policy': csp } });
   }
   if (url.origin !== gateway || !name.startsWith('/api/')) return deny();
+  const aiConsole = applyModern && url.pathname === api + '/console' && !url.search;
   const headers = { 'Content-Type': 'application/json', 'Cache-Control': 'no-store',
     'Access-Control-Allow-Origin': origin, 'Access-Control-Allow-Credentials': 'true',
-    'Access-Control-Allow-Methods': pairPeer ? 'GET,OPTIONS,POST,DELETE' : 'GET,OPTIONS,POST',
+    'Access-Control-Allow-Methods': pairPeer ? 'GET,OPTIONS,POST,DELETE' : aiConsole ? 'GET,OPTIONS,PUT' : 'GET,OPTIONS,POST',
     'Access-Control-Allow-Headers': request.headers()['access-control-request-headers'] || 'authorization,content-type' };
   if (method === 'OPTIONS') return request.respond({ status: 204, headers });
   if (startupReads && method === 'GET' && name === '/api/v2/devices') {
@@ -330,6 +336,7 @@ async function intercept(request, who) {
     }
     return deny();
   }
+  if (aiConsole && method === 'PUT') return ai.save(request, ok);
   if (ai && method === 'POST' && name.startsWith('/api/v1/interface/')) {
     return ai.reply(request, name, headers);
   }
@@ -896,6 +903,9 @@ try {
     assert.equal(result.ai.generate, 1);
     assert.equal(result.ai.workflow, 0);
     assert.ok(result.ai.requestBytes > 4096 && result.ai.requestBytes <= 32768);
+  } else if (applyModern) {
+    assert.deepEqual(result.ai, { generate: 0, workflow: 1, saves: 1 });
+    assert.equal(result.applied?.reopened, true);
   } else if (testAI) {
     result.step = 'keep AI outcomes local for the older gateway';
     await tap('ion-tab-button[tab=profile]');
@@ -2146,7 +2156,7 @@ try {
   assert.ok(result.mainHash);
   assert.ok(result.reads.includes(api + '/console') && result.reads.includes(api + '/manifest'));
   assert.ok(result.snapshots.every(s => !s.errors.length));
-  assert.equal(result.loginCount, browserPair || (ai && !manyWidgets) ? 2 : 1);
+  assert.equal(result.loginCount, browserPair || (ai && !manyWidgets && !applyModern) ? 2 : 1);
   assert.deepEqual(result.errors, []);
   assert.deepEqual(result.rejected, []);
   if (pairPeer) await pairPeer.verify();

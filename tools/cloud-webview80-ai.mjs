@@ -1,14 +1,49 @@
 import assert from 'node:assert/strict';
 
 // The browser has no external network. Answer only the two explicit generation
-// paths and keep all other writes behind the harness's default rejection.
-export function createPreviewFixture({ panel, id, fixtures, api, manyWidgets = false }) {
+// paths. Only --ai-apply also accepts the one explicit Console PUT.
+export function createPreviewFixture({ panel, id, fixtures, api, manyWidgets = false, applyModern = false }) {
   panel.capabilities.canEditConsole = true;
   fixtures.set('/api/v1/credits/me', { available_micros: 2000000, balance_micros: 2000000, reserved_micros: 0 });
   fixtures.set(api + '/console-link', { publicAccessEnabled: false, link: null });
   const counts = { workflow: 0, generate: 0 };
   let release;
   const gate = new Promise(resolve => { release = resolve; });
+
+  // A generated draft is not a write. Hold the response until the UI has
+  // disabled Apply. Console and layout revisions are independent counters.
+  let applying = false;
+  const consolePath = api + '/console';
+  const keys = ['pm25', 'temperature', 'position'];
+  if (applyModern) counts.saves = 0;
+  async function save(request, ok) {
+    assert.ok(applyModern && applying);
+    assert.equal(++counts.saves, 1);
+    const input = JSON.parse(request.postData());
+    assert.deepEqual(Object.keys(input).sort(), ['expectedRevision', 'layout', 'uiConfig']);
+    assert.equal(input.expectedRevision, panel.revision);
+    assert.deepEqual(input.uiConfig, { panelMode: 'normal' });
+    const { widgets, ...meta } = input.layout;
+    assert.deepEqual(meta, { schemaVersion: 1, columns: 8, style: 'natural', revision: 7,
+      manifestFingerprint: panel.layout.manifestFingerprint });
+    assert.equal(widgets.length, keys.length);
+    for (const [i, widget] of widgets.entries()) {
+      assert.equal(widget.widgetId, 'endpoint-' + (i + 1));
+      assert.equal(widget.endpointKey, keys[i]);
+      assert.equal(widget.title, '新读数' + (i + 1));
+      assert.equal(widget.type, 'value');
+      assert.equal(widget.variant ?? 'number', 'number');
+      assert.equal(widget.appearance, 'default');
+      assert.deepEqual(widget.grid, { x: 4 * (i % 2), y: 2 * Math.floor(i / 2), width: 4, height: 2 });
+      assert.deepEqual(widget.options, { icon: 'chip', tone: 'orange', showDelta: true });
+    }
+    await gate;
+    const updated = { ...panel, revision: panel.revision + 1,
+      uiConfig: { ...panel.uiConfig, ...input.uiConfig },
+      layout: { ...input.layout, revision: panel.layout.revision + 1 } };
+    fixtures.set(consolePath, updated);
+    return ok(updated);
+  }
 
   async function reply(request, path, headers) {
     assert.ok(['/api/v1/interface/workflow', '/api/v1/interface/generate'].includes(path));
@@ -18,6 +53,10 @@ export function createPreviewFixture({ panel, id, fixtures, api, manyWidgets = f
     assert.equal(request.postData().includes(id), false);
     const source = old ? input.widgets : input.manifest;
     assert.ok(source.length >= 2);
+    if (applyModern) {
+      assert.ok(!old && !counts.workflow);
+      assert.deepEqual(source.map(field => field.key), keys);
+    }
     if (manyWidgets) {
       assert.ok(old);
       assert.equal(source.length, 64);
@@ -110,6 +149,53 @@ export function createPreviewFixture({ panel, id, fixtures, api, manyWidgets = f
     await tap('.generate-button');
     await has(current + ' .cell', '新读数1');
     await waitVisible('.apply-bar .apply-button:last-child');
+    if (applyModern) {
+      const apply = '.apply-bar .apply-button:last-child';
+      const device = 'app-device:not(.ion-page-hidden) app-page-layout-panel';
+      const cells = selector => page.$$eval(selector + ' .cell', nodes => nodes.filter(el => el.offsetWidth)
+        .map(el => [el.dataset.widgetId, el.innerText.match(/新读数[0-9]+/)?.[0],
+          ...['--col', '--row', '--span', '--rows'].map(key => Number(el.style.getPropertyValue(key)))]));
+      const preview = await cells(current);
+      assert.deepEqual(preview, [
+        ['endpoint-1', '新读数1', 1, 1, 4, 2], ['endpoint-2', '新读数2', 5, 1, 4, 2],
+        ['endpoint-3', '新读数3', 1, 3, 4, 2],
+      ]);
+      assert.equal(counts.saves, 0);
+      result.step = 'hold the only confirmed modern AI Console write';
+      const isConsole = req => new URL(req.url()).pathname === consolePath;
+      const pending = page.waitForRequest(req => req.method() === 'PUT' && isConsole(req));
+      applying = true;
+      await tap(apply);
+      await pending;
+      await has(apply, '正在保存');
+      assert.equal(await page.$eval(apply, el => el.disabled), true);
+      assert.deepEqual(await cells(current), preview);
+      assert.equal(fixtures.get(consolePath).revision, 12);
+      assert.equal(counts.saves, 1);
+      const receipt = page.waitForResponse(res => res.request().method() === 'PUT' && isConsole(res.request()));
+      release();
+      assert.equal((await receipt).status(), 200);
+      applying = false;
+      result.step = 'compare the applied modern panel to its generated preview';
+      await has(device + ' .cell', '新读数2');
+      assert.deepEqual(await cells(device), preview);
+      await tap('app-device ion-back-button');
+      await waitVisible(card);
+      result.step = 'reopen the device and verify its new Console and layout revisions';
+      const reread = page.waitForResponse(res => res.request().method() === 'GET' && isConsole(res.request()));
+      await tap(card);
+      const reply = await reread;
+      assert.equal(reply.status(), 200);
+      const { data } = await reply.json();
+      assert.equal(data.revision, 13);
+      assert.equal(data.layout.revision, 8);
+      assert.deepEqual(data, fixtures.get(consolePath));
+      await has(device + ' .cell', '新读数2');
+      assert.deepEqual(await cells(device), preview);
+      assert.deepEqual(await savedDraft(), []);
+      result.applied = { reopened: true, consoleRevision: data.revision, layoutRevision: data.layout.revision, preview };
+      return;
+    }
     result.step = 'duplicate binding must retain last preview';
     await tap('.generate-button');
     await has('.generate-feedback', '上一次预览已保留');
@@ -250,5 +336,5 @@ export function createPreviewFixture({ panel, id, fixtures, api, manyWidgets = f
     assert.equal(result.methodMenu.length, 4);
     assert.ok(result.methodMenu.every(row => row.inline));
   }
-  return { exercise, reply };
+  return { exercise, reply, save };
 }
