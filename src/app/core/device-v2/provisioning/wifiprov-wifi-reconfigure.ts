@@ -69,7 +69,7 @@ export class WiFiProvWifiReconfigurePort implements Esp32ProvisioningTransport {
 
   async provision(options: ProvisionOptions, signal?: AbortSignal): Promise<{ success: true }> {
     let snapshot: ProvisionOptions | undefined;
-    try { snapshot = copyWiFiProvWifiOptions(options); } catch { /* Serialized run owns retirement. */ }
+    try { snapshot = copyWiFiProvWifiOptions(options, this.capabilities); } catch { /* Serialized run owns retirement. */ }
     return this.run(async invoked => {
       if (!snapshot || !this.root || this.wifiAttempted) throw coded('WIFIPROV_REQUEST_INVALID');
       const request = { ...snapshot, ...this.root };

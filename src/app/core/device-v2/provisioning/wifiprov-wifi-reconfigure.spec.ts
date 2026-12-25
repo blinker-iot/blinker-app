@@ -13,7 +13,7 @@ function info(epoch = 7, instanceByte = 1, flags = 7) {
   new DataView(bytes.buffer).setUint32(20, epoch, false); return bytes;
 }
 const owned = (bytes: Uint8Array) => ({ base64: btoa(String.fromCharCode(...bytes)), localOwner: owner() });
-function setup() {
+function setup(caps: PlatformCapabilities = capabilities) {
   let active = true;
   const changed = Error('fixture changed account/generation');
   const current = vi.fn(() => { if (!active) throw changed; });
@@ -22,7 +22,7 @@ function setup() {
     provisionBlinkerWifiOnly: vi.fn(async (_options: BlinkerWifiOnlyProvisionOptions) => ({ success: true, localOwner: owner() })),
     bootstrapBlinkerAccess: vi.fn(), provisionBlinkerWifi: vi.fn(), provision: vi.fn(), sendCustomData: vi.fn(), clearState: vi.fn(),
   };
-  const selected = device(), port = new WiFiProvWifiReconfigurePort(client, capabilities, selected, current);
+  const selected = device(), port = new WiFiProvWifiReconfigurePort(client, caps, selected, current);
   const read = () => port.request(BLINKER_CONFIG_ENDPOINT, encodeBlinkerConfigInfoRequest());
   return { client, port, read, selected, current, changed, retireContext: () => { active = false; } };
 }
@@ -68,6 +68,16 @@ describe('WiFiProv explicit existing-root WiFi-only thin port', () => {
     await f.read();
     await expect(f.port.provision({ ssid: 'fixture' })).rejects.toThrow('WIFIPROV_REQUEST_INVALID');
     expect(f.client.provisionBlinkerWifiOnly).toHaveBeenCalledOnce(); noFallback(f);
+  });
+
+  it('keeps an exact one-space target and the owner identity on a supporting WiFi-only port', async () => {
+    const caps = { ...capabilities, softApSystemConnectedSpaceOnlySsid: true };
+    const f = setup(caps); await f.read();
+    await expect(f.port.provision({ ssid: ' ' })).resolves.toEqual({ success: true });
+    expect(f.client.provisionBlinkerWifiOnly).toHaveBeenCalledExactlyOnceWith({
+      ssid: ' ', deviceInstanceIdHex: '01'.repeat(16), accessEpoch: 7,
+    });
+    noFallback(f);
   });
 
   it('forbids provisioning without a prior fresh complete-root read', async () => {

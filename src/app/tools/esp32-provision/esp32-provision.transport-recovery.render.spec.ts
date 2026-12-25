@@ -256,6 +256,64 @@ describe('same-device BLE and SoftAP recovery on the production page', () => {
     expect(bridge.provisionBlinkerWifiOnly).not.toHaveBeenCalled();
   });
 
+  it.each(['first-install', 'reconfigure'] as const)('preserves exact space-only and edge-space router names on %s', async purpose => {
+    const changing = purpose === 'reconfigure';
+    const f = await render('softap', false, 'android', changing);
+    if (changing) (await f.read()).flush({ status: 200, data: context }, { headers });
+    await f.settle();
+    Object.assign(f.page, {
+      phase: 'ready', selectedSoftApMode: 'system-connected', firstInstallRequested: !changing, wifiReconfigureRequested: changing,
+      capabilities: { ...f.page.capabilities, softApSystemConnectedFirstInstall: true, softApSystemConnectedSpaceOnlySsid: true },
+      ssid: '', password: '', selectedDevice: { name: 'device', security: 1, connected: true, transport: 'softap' },
+    });
+    bridge.scanWifiNetworks.mockResolvedValueOnce({ networks: ['', '   ', '  home ', 'home'].map((ssid, index) => ({
+      ssid, rssi: -40 - index, security: 1,
+    })) });
+    await f.page.scanWifiNetworks(); await f.settle();
+    const rows = f.element.querySelectorAll<HTMLButtonElement>('.wifi-card .network-row');
+    const input = f.element.querySelector<HTMLInputElement>('#wifi-ssid')!;
+    const send = f.element.querySelector<HTMLButtonElement>('.provision-button')!;
+    expect(rows.length).toBe(4);
+    expect(rows[0].textContent).toContain('隐藏网络');
+    rows[0].click(); await f.settle();
+    expect(input.value).toBe('');
+    expect(send.disabled).toBe(true);
+    expect(f.element.querySelector('#wifi-ssid-error')?.textContent).toContain('手动输入完整');
+    expect(rows[1].textContent).toContain('仅含 3 个空格');
+    expect(rows[2].textContent).toContain('开头 2 个空格');
+    expect(rows[2].textContent).toContain('末尾 1 个空格');
+    rows[2].click(); await f.settle();
+    expect(input.value).toBe('  home ');
+    expect(rows[3].getAttribute('aria-pressed')).toBe('false');
+    rows[1].click(); await f.settle();
+    expect(input.value).toBe('   ');
+    expect(f.element.querySelector('#wifi-ssid-spaces')?.textContent).toContain('仅含 3 个空格');
+    expect(f.element.querySelector('#wifi-ssid-spaces')?.textContent).toContain('隐藏网络');
+    expect(send.disabled).toBe(false);
+    const type = async (value: string) => {
+      input.value = value; input.dispatchEvent(new Event('input')); await f.settle();
+    };
+    await type(' '.repeat(32));
+    expect(f.page.ssid).toBe(' '.repeat(32)); expect(send.disabled).toBe(false);
+    await type(' '.repeat(33)); expect(send.disabled).toBe(true);
+    await type(''); expect(send.disabled).toBe(true);
+    await type(' '); expect(send.disabled).toBe(false);
+    await type('  home '); expect(input.value).toBe('  home ');
+    expect(rows[2].getAttribute('aria-pressed')).toBe('true');
+    expect(rows[3].getAttribute('aria-pressed')).toBe('false');
+    await type(' ');
+    Object.assign(f.page, { selectedSoftApMode: 'sdk-managed' }); await f.settle();
+    expect(send.disabled).toBe(true);
+    Object.assign(f.page, { selectedSoftApMode: 'system-connected',
+      capabilities: { ...f.page.capabilities, platform: 'ios' } });
+    await f.settle(); expect(send.disabled).toBe(true);
+    Object.assign(f.page, {
+      capabilities: { ...f.page.capabilities, platform: 'android', softApSystemConnectedSpaceOnlySsid: undefined } });
+    await f.settle(); expect(send.disabled).toBe(true);
+    expect(bridge.provision).not.toHaveBeenCalled();
+    expect(bridge.provisionBlinkerWifiOnly).not.toHaveBeenCalled();
+  });
+
   it.each(['manual', 'scan'] as const)('retires an unsaved password after changing a %s Wi-Fi target on a new SoftAP scan', async source => {
     const f = await render('softap');
     (await f.read()).flush({ status: 200, data: context }, { headers });

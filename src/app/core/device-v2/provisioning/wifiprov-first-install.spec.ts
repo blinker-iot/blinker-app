@@ -20,7 +20,7 @@ function bootstrap() {
     accessEpoch: 1, credentialVersion: 1, controllerId: new Uint8Array(16).fill(2), controllerSecret: new Uint8Array(32).fill(3),
   });
 }
-function setup() {
+function setup(caps: PlatformCapabilities = capabilities) {
   let active = true;
   const changed = Error('fixture retired account/generation');
   const current = vi.fn(() => { if (!active) throw changed; });
@@ -30,7 +30,7 @@ function setup() {
     provisionBlinkerWifi: vi.fn(async (_options: ProvisionOptions) => ({ success: true, localOwner: owner() })),
     sendCustomData: vi.fn(), provision: vi.fn(), clearState: vi.fn(),
   };
-  const selected = device(), port = new WiFiProvFirstInstallPort(client, capabilities, selected, current);
+  const selected = device(), port = new WiFiProvFirstInstallPort(client, caps, selected, current);
   const read = () => port.request(BLINKER_CONFIG_ENDPOINT, encodeBlinkerConfigInfoRequest());
   const write = () => port.request(BLINKER_CONFIG_ENDPOINT, bootstrap());
   return { client, current, selected, port, read, write, changed, retireContext: () => { active = false; } };
@@ -73,6 +73,15 @@ describe('WiFiProv explicit first-install thin port', () => {
     expect(f.client.bootstrapBlinkerAccess).toHaveBeenCalledExactlyOnceWith({ deviceInstanceIdHex: '01'.repeat(16), base64: base64(bytes) });
     expect(await f.port.provision({ ssid: ' fixture wifi ', password: 'fixture-password' })).toEqual({ success: true });
     expect(f.client.provisionBlinkerWifi).toHaveBeenCalledExactlyOnceWith({ ssid: ' fixture wifi ', password: 'fixture-password' });
+    noFallback(f);
+  });
+
+  it('forwards a space-only target unchanged on an explicitly supporting manual first install', async () => {
+    const caps = { ...capabilities, softApSystemConnectedSpaceOnlySsid: true };
+    const f = setup(caps); await f.read(); await f.write();
+    const target = { ssid: ' '.repeat(32), password: '  fixture  ' };
+    await expect(f.port.provision(target)).resolves.toEqual({ success: true });
+    expect(f.client.provisionBlinkerWifi).toHaveBeenCalledExactlyOnceWith(target);
     noFallback(f);
   });
 

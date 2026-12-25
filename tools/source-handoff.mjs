@@ -33,6 +33,7 @@ export const APP_FILES = [
   'docs/patches/capacitor-wifiprov-8cc0af3-e7154fa.patch',
   'docs/patches/capacitor-wifiprov-e7154fa-03ae281.patch',
   'docs/patches/capacitor-wifiprov-03ae281-0f08aeb.patch',
+  'docs/patches/capacitor-wifiprov-0f08aeb-963cab1.patch',
   'tools/test-access-registration.mjs', 'tools/test-access-registration.suites.mjs',
   'tools/test-wifiprov.tsconfig.json', 'tools/test-access-registration.tsconfig.json',
   'tools/test-access-registration.vitest.mts', 'tools/test-access-registration.setup.ts',

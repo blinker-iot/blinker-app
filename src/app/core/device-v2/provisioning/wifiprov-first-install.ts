@@ -97,7 +97,7 @@ export class WiFiProvFirstInstallPort implements Esp32ProvisioningTransport {
 
   async provision(options: ProvisionOptions): Promise<{ success: true }> {
     let snapshot: ProvisionOptions | undefined;
-    try { snapshot = copyWifi(options); } catch { /* The serialized run owns failure/retirement. */ }
+    try { snapshot = copyWifi(options, this.capabilities); } catch { /* The serialized run owns failure/retirement. */ }
     return this.run(async invoked => {
       if (!snapshot) throw invalid();
       if (!this.bootstrapAcknowledged || this.wifiAttempted) throw invalid();

@@ -87,6 +87,7 @@ import { WiFiProvSoftApStages, WiFiProvSoftApHandoff, consumeWiFiProvSoftApHando
 import { readSystemConnectedConfigInfo, supportsSystemConnectedConfigInfo }
   from 'src/app/core/device-v2/provisioning/wifiprov-config-info-read';
 import { WiFiProvCloudLease, wiFiProvCloudBoundary } from 'src/app/core/device-v2/provisioning/wifiprov-cloud-boundary';
+import { supportsSpaceOnlyTarget } from 'src/app/core/device-v2/provisioning/wifiprov-owned-options';
 import { WiFiProvSoftApAcquisition } from 'src/app/core/device-v2/provisioning/wifiprov-softap-acquisition';
 import { assertProvisioningWritable, assertSystemConnectedReadOnly, supportsSystemConnectedReadOnly, systemConnectedErrorMessage }
   from 'src/app/core/device-v2/provisioning/wifiprov-system-connected';
@@ -1193,7 +1194,25 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
   // Check the exact target pair before allocation or bootstrap. The native
   // request is bounded in UTF-8 bytes and accepts significant edge spaces.
   get targetSsidError(): string {
-    return this.ssid ? this.wifiNameError(this.ssid, 'Wi-Fi 名称') : '';
+    if (!this.ssid) return this.pickedNetwork?.ssid === '' ? '隐藏网络需手动输入完整的 Wi-Fi 名称。' : '';
+    if (this.spaceOnlyTarget(this.ssid)) {
+      if (!this.manualWritableSoftAp || !supportsSpaceOnlyTarget(this.capabilities)) {
+        return '当前配网方式不支持仅含空格的 Wi-Fi 名称。';
+      }
+      return this.ssid.length > 32 ? 'Wi-Fi 名称最多 32 字节。' : '';
+    }
+    return this.wifiNameError(this.ssid, 'Wi-Fi 名称');
+  }
+
+  spaceOnlyTarget(ssid: string): boolean { return /^ +$/.test(ssid); }
+
+  // Count ASCII spaces for display only. The actual SSID remains untouched.
+  targetSpaceHint(ssid: string): string {
+    if (!ssid || ssid.length > 32) return '';
+    const leading = ssid.match(/^ +/)?.[0].length ?? 0;
+    if (leading === ssid.length) return `仅含 ${leading} 个空格`;
+    const trailing = ssid.match(/ +$/)?.[0].length ?? 0;
+    return [leading && `开头 ${leading} 个空格`, trailing && `末尾 ${trailing} 个空格`].filter(Boolean).join('，');
   }
 
   get targetPasswordError(): string {
