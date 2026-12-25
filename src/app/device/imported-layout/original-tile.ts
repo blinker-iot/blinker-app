@@ -135,6 +135,7 @@ export class OriginalTileComponent implements DoCheck, OnDestroy {
   tabs: { label: string; icon: string; selected: boolean }[] = [];
   on = false;
   toggle = false;
+  unknownSwitch = false;
   enabled = false;
   min = 0;
   max = 100;
@@ -199,7 +200,11 @@ export class OriginalTileComponent implements DoCheck, OnDestroy {
     const mode = numeric(w?.['mode']) ?? 0;
     this.toggle = mode === 1;
     const state = this.value ?? w?.['swi'] ?? w?.['switch'];
-    this.on = state === true || state === 'on' || state === 1;
+    // Template defaults belong to unbound previews. A missing live reading
+    // must never satisfy a pending write, in either direction.
+    this.unknownSwitch = this.type === 'btn' && this.toggle && field?.role === 'property' &&
+      (!field.readable || typeof this.value !== 'boolean');
+    this.on = !this.unknownSwitch && (state === true || state === 'on' || state === 1);
     if (this.type === 'tim' && typeof state === 'string' && /^[01]{3}$/.test(state)) this.on = state !== '000';
     // Both button factories seed t1 with a placeholder. Layouter2 kept
     // showing t0 when switched on. Only a custom on-label should replace it.
@@ -211,7 +216,7 @@ export class OriginalTileComponent implements DoCheck, OnDestroy {
     this.min = range?.min ?? 0;
     this.max = range?.max ?? 100;
     this.step = range?.step ?? 1;
-    this.enabled = this.interactive === true && !!key && ['btn', 'ran', 'inp', 'col'].includes(this.type) &&
+    this.enabled = this.interactive === true && !this.unknownSwitch && !!key && ['btn', 'ran', 'inp', 'col'].includes(this.type) &&
       (!numericControl || !!range) && (this.type !== 'btn' || mode === 0 || this.toggle);
     // A new target must never receive a late click or an old text draft.
     // A cloud-to-BLE handoff can keep both the field and its enabled state.
@@ -262,7 +267,7 @@ export class OriginalTileComponent implements DoCheck, OnDestroy {
     };
     this.readingValue = this.display.val;
     const movingSwitch = this.type === 'btn' && this.toggle && (this.display.lstyle === 1 || this.display.lstyle === 3);
-    this.motion.sync(movingSwitch && identity ? identity + ':' + this.display.lstyle : '', this.on, this.awaiting);
+    this.motion.sync(movingSwitch && !this.unknownSwitch && identity ? identity + ':' + this.display.lstyle : '', this.on, this.awaiting);
     if (this.binding.draft !== undefined) this.display.val = this.binding.draft;
     this.readingLength = this.type === 'num' ? String(widgetNumberReading(this.readingValue)).length : 0;
     this.gaugeArc = this.type === 'num' ? gaugeArcs[this.display.lstyle] ?? '' : '';
@@ -288,7 +293,7 @@ export class OriginalTileComponent implements DoCheck, OnDestroy {
 
   press(): void {
     if (!this.enabled || this.awaiting || this.type !== 'btn') return;
-    this.motion.commit();
+    if (!this.motion.allowClick()) return;
     this.tileCommand.emit(this.toggle ? !this.on : null);
   }
 

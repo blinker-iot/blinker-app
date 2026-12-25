@@ -125,6 +125,11 @@ fieldset:focus-within {
     .toggle-inner.off { right: calc(100% - 22px); }
   }
 }
+:host fieldset ::ng-deep widget-button.visual.unknown-state .toggle-box .toggle-inner {
+  right: 11px;
+  opacity: .6;
+  transition: none;
+}
 // The old layouter has two layers. The dot marks the real endpoint and the
 // travelling optical layer grows in depth around the same vertical centre.
 // Fit the legacy 42:26 height ratio to a circular 21px dot on a 45px rail.

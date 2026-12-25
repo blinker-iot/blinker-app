@@ -48,9 +48,13 @@ export class OriginalSwitchMotion {
     else this.reset();
   }
 
-  commit(): void {
-    if (!this.source || this.awaiting) return;
-    if (!this.phase() || this.committed || this.toOn === this.confirmed) this.lift();
+  allowClick(): boolean {
+    if (this.awaiting) return false;
+    if (!this.source) return true;
+    if (!this.phase() || this.committed) this.lift();
+    // Another controller may have reached our target between pointerdown and
+    // click. Finish that visual trip without reversing the user's intent.
+    const shouldSend = this.toOn !== this.confirmed;
     clearTimeout(this.timer);
     this.committed = true;
     this.pointer = undefined;
@@ -58,6 +62,7 @@ export class OriginalSwitchMotion {
       this.ready = true;
       this.settle();
     }, Math.max(MIN_FEEDBACK, OUTBOUND + CHECKPOINT - (performance.now() - this.started)));
+    return shouldSend;
   }
 
   reset(): void {

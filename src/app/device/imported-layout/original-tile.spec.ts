@@ -59,6 +59,45 @@ describe('imported original Blinker tiles', () => {
     return { fixture, host: fixture.nativeElement as HTMLElement, command, widget, set };
   }
 
+  it.each([false, true])('does not invert an external State received during a press starting at %s', fromOn => {
+    vi.useFakeTimers();
+    try {
+      const t = render('btn', { mode: 1, lstyle: 1 }, fromOn, true);
+      const face = t.host.querySelector<HTMLButtonElement>('button.face')!;
+      face.dispatchEvent(new MouseEvent('pointerdown'));
+      t.set('value', !fromOn);
+      face.dispatchEvent(new MouseEvent('pointerup'));
+      face.click();
+      expect(t.command).not.toHaveBeenCalled();
+      vi.advanceTimersByTime(1500); t.fixture.detectChanges();
+      expect(face.getAttribute('aria-pressed')).toBe(String(!fromOn));
+      expect(t.host.querySelector('.toggle-glass-lens')).toBeNull();
+      face.click(); // A new keyboard activation has its own intent.
+      expect(t.command).toHaveBeenCalledExactlyOnceWith(fromOn);
+    } finally { vi.useRealTimers(); }
+  });
+
+  it.each([false, true])('never settles from a saved switch default when the live %s reading drops', initial => {
+    vi.useFakeTimers();
+    try {
+      const t = render('btn', {mode: 1, lstyle: 1, swi: initial ? 'off' : 'on'}, initial, true);
+      t.set('endpoint', {id: 3, key: 'lamp', role: 'property', valueType: 'boolean', readable: true, writable: true});
+      const face = () => t.host.querySelector<HTMLButtonElement>('button.face')!;
+      face().click();
+      t.set('awaiting', true);
+      t.set('value', undefined);
+      vi.advanceTimersByTime(860); t.fixture.detectChanges();
+      expect(t.host.querySelector('.toggle-glass-lens')).toBeNull();
+      expect(face().getAttribute('aria-pressed')).toBeNull();
+      expect(face().disabled).toBe(true);
+      t.set('awaiting', false);
+      face().click();
+      expect(t.command).toHaveBeenCalledExactlyOnceWith(!initial);
+      t.set('value', !initial);
+      expect(face().getAttribute('aria-pressed')).toBe(String(!initial));
+    } finally { vi.useRealTimers(); }
+  });
+
   it('cancels touch previews, drops late updates on a route switch and never treats timers as State', () => {
     vi.useFakeTimers();
     try {
