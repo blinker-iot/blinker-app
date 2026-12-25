@@ -260,6 +260,9 @@ const result = { passed: false, profileRemoved: false, errors: [], rejected: [],
 const csp = "default-src 'self' data: blob:; script-src 'self' 'unsafe-inline' 'unsafe-eval' blob:; " +
   "style-src 'self' 'unsafe-inline'; worker-src 'none'; frame-src 'none'; connect-src 'self' " + gateway;
 let pairPeer, migrationPeer;
+const displacementHash = '46c8f201ca8bb1c8777542238a241cb8710f62546fd4009acbc9452f48466061';
+const specularHash = '1584b191206af84ded7b862ae888e52eefa98c7f74d73a34443ed95a1d77d360';
+
 async function intercept(request, who) {
   const url = new URL(request.url());
   const name = decodeURIComponent(url.pathname);
@@ -269,13 +272,13 @@ async function intercept(request, who) {
       url.origin === gateway || url.origin === origin ? name : 'non-fixture']);
     return request.abort();
   };
-  // SVG feImage requests the bundled switch lens's local 42×42 canvas map.
-  // Match the pinned Chromium 80 pixels. No network URL is allowed here.
+  // Only accept the two locally generated 64 × 42 feImage maps from
+  // the original capsule lens in this pinned Chromium 80 build.
   if (url.protocol === 'data:' && method === 'GET' && request.resourceType() === 'image' &&
-      /^data:image\/png;base64,[a-z0-9+/=]{2908}$/i.test(url.href)) {
+      /^data:image\/png;base64,(?:[a-z0-9+/=]{3088}|[a-z0-9+/=]{1996})$/i.test(url.href)) {
     const hash = digest(Buffer.from(url.href.split(',')[1], 'base64'));
-    if (hash === '2776113a376c45c9cb1f461c54bb2656a3191dba8b0c0978ea0f31c2da5e1580') {
-      result.lensMapSha256 = hash;
+    if (hash === displacementHash || hash === specularHash) {
+      (result.lensMaps ??= {})[hash === displacementHash ? 'displacement' : 'specular'] = hash;
       return request.continue();
     }
   }
@@ -2127,6 +2130,7 @@ try {
   if (testSwitch) {
     const { exerciseSwitch } = await import('./cloud-webview80-switch.mjs');
     await exerciseSwitch({ page, result, bundle, cache, checked, digest, tap, waitVisible });
+    assert.deepEqual(result.lensMaps, { displacement: displacementHash, specular: specularHash });
   }
   if (testInputs) {
     // Operate the actual preview cards. There is deliberately no live device.
