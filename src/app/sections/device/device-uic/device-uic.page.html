@@ -83,7 +83,7 @@
               } @else {
                 <p role="status">正在核对已有布局…</p>
               }
-              <button type="button" class="cancel" (click)="cancelOriginalApply()">取消</button>
+              <button type="button" class="cancel" (click)="dismissOriginalApply()">取消</button>
             } @else if (device.config.panelMode === 'custom') {
               <p>当前使用自定义 HTML。请先在设备页切回组件模式，再应用旧版布局。</p>
             } @else if (canApplyOriginal) {

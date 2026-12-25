@@ -182,7 +182,11 @@ describe('QA5 AI component generation original template ownership', () => {
     expect(img()?.getAttribute('referrerpolicy')).toBe('no-referrer');
     expect(img()?.parentElement?.classList.contains('full')).toBe(true);
     expect(t.page.originalStudio!.skin).toEqual(full);
-    t.page.cancelOriginalApply();
+    const reads = t.prepare.mock.calls.length;
+    dom.querySelector<HTMLButtonElement>('.original-apply .cancel')!.click();
+    t.fixture.detectChanges();
+    expect(t.prepare).toHaveBeenCalledTimes(reads);
+    expect(img()?.getAttribute('src')).toBe(full.background.img);
     t.state.next({ ...snapshot, fromCache: true });
     t.fixture.detectChanges();
     expect(img()?.parentElement?.classList.contains('offline')).toBe(true);
@@ -387,6 +391,43 @@ describe('QA5 AI component generation original template ownership', () => {
     expect(t.confirm).not.toHaveBeenCalled();
     expect(t.nav.navigateRoot).not.toHaveBeenCalled();
     expect(t.generate).not.toHaveBeenCalled();
+    for (const write of Object.values(t.writes)) expect(write).not.toHaveBeenCalled();
+  });
+
+  it('restores only the saved appearance after cancel during the first slow layout check', async () => {
+    const t = await mount(false, undefined, 'ai', true);
+    const dom: HTMLElement = t.fixture.nativeElement;
+    const background = (img: string) => ({ headerStyle: 'dark', headerColor: 'transparent', background: { img, isFull: true } });
+    const skin = background('assets/img/bg/2.jpg');
+    const stale = background('assets/img/bg/3.jpg');
+    let finishAppearance!: (value: unknown) => void;
+    let finishCheck!: (value: unknown) => void;
+    t.prepare.mockReturnValueOnce(new Promise(resolve => { finishAppearance = resolve; }))
+      .mockReturnValueOnce(new Promise(resolve => { finishCheck = resolve; }))
+      .mockResolvedValueOnce({ replacing: true, skin, confirm: t.confirm });
+    t.page.chooseOriginal(true);
+    t.fixture.detectChanges();
+    const proposal = t.page.originalStudio!.entries;
+    dom.querySelector<HTMLButtonElement>('.original-apply .start')!.click();
+    t.fixture.detectChanges();
+    expect(t.prepare).toHaveBeenCalledTimes(2);
+    expect(dom.querySelector('.original-apply')?.textContent).toContain('正在核对');
+    dom.querySelector<HTMLButtonElement>('.original-apply .cancel')!.click();
+    t.fixture.detectChanges();
+    await Promise.resolve();
+    finishCheck({ replacing: true, skin: stale, confirm: t.confirm });
+    finishAppearance({ replacing: true, skin: stale, confirm: t.confirm });
+    await Promise.resolve();
+    t.fixture.detectChanges();
+    expect(t.page.originalStudio!.skin).toEqual(skin);
+    expect(dom.querySelector('.preview-background img')?.getAttribute('src')).toBe(skin.background.img);
+    expect(t.page.originalStudio!.entries).toBe(proposal);
+    expect(t.page.originalCheck).toBeUndefined();
+    expect(dom.querySelector('.original-apply .confirm')).toBeNull();
+    await t.page.confirmOriginalApply();
+    expect(t.confirm).not.toHaveBeenCalled();
+    expect(t.generate).not.toHaveBeenCalled();
+    expect(t.nav.navigateRoot).not.toHaveBeenCalled();
     for (const write of Object.values(t.writes)) expect(write).not.toHaveBeenCalled();
   });
 

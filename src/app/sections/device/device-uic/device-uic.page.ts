@@ -289,6 +289,16 @@ export class DeviceUicPage implements OnInit, OnDestroy {
     return this.canPreviewOriginal && !this.originalConsoleNeedsRead;
   }
 
+  dismissOriginalApply(): void {
+    // Starting a check retires any in-flight background read. If the user
+    // cancels before either one provided a skin, restore only the appearance.
+    // Leaving the page or losing access must never start a read.
+    const check = this.originalCheck;
+    this.cancelOriginalApply();
+    if (check && !check.application && this.originalAppearance?.scope !== check.scope
+      && this.originalScope === check.scope && this.canPreviewOriginal) void this.readOriginalAppearance();
+  }
+
   cancelOriginalApply(): void {
     this.originalCheck = undefined;
     this.originalApplyMessage = '';
