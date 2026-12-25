@@ -309,6 +309,59 @@ describe('NtfyService backend installation', () => {
       expect(bridge.showRecoveredAlarm).not.toHaveBeenCalled();
     });
 
+    it('lets a late click outrank gap recovery on return without holding up foreground verification', async () => {
+      await connect();
+      const taps = vi.fn();
+      service.notificationActions$.subscribe(taps);
+      let finish!: () => void;
+      vi.mocked(Ntfy.consumeNotificationAction).mockImplementationOnce(() => new Promise(resolve => {
+        finish = () => resolve({ message: { ...message('tap', { sequence_id: alarm.messageId }), topic } });
+      }));
+      actionListener?.();
+      active.next(false);
+      const beforeResume = bridge.takeAlarmRecoveryWindow.mock.calls.length;
+      active.next(true);
+      await settle();
+      expect(service.confirmationPending()).toBe(false);
+      expect(bridge.takeAlarmRecoveryWindow).toHaveBeenCalledTimes(beforeResume);
+      dataService.userDataLoader.next(true);
+      await settle();
+      finish();
+      await settle();
+      expect(taps).toHaveBeenCalledExactlyOnceWith(alarm.messageId);
+      assertUntouched();
+    });
+
+    it.each(['empty', 'failed', 'next pause'] as const)(
+      'preserves an unconsumed recovery window after a late %s tap read', async outcome => {
+        await connect();
+        let finish!: () => void;
+        vi.mocked(Ntfy.consumeNotificationAction).mockImplementationOnce(() => new Promise((resolve, reject) => {
+          finish = () => outcome === 'failed' ? reject(new Error('read interrupted')) : resolve({});
+        }));
+        actionListener?.();
+        active.next(false);
+        const beforeResume = bridge.takeAlarmRecoveryWindow.mock.calls.length;
+        bridge.takeAlarmRecoveryWindow.mockResolvedValueOnce({ window: ticket });
+        active.next(true);
+        await settle();
+        expect(service.confirmationPending()).toBe(false);
+        expect(bridge.takeAlarmRecoveryWindow).toHaveBeenCalledTimes(beforeResume);
+        if (outcome === 'next pause') active.next(false);
+        finish();
+        await settle();
+        if (outcome === 'next pause') {
+          expect(bridge.takeAlarmRecoveryWindow).toHaveBeenCalledTimes(beforeResume);
+          httpTesting.expectNone(path);
+        } else {
+          expect(bridge.takeAlarmRecoveryWindow).toHaveBeenCalledTimes(beforeResume + 1);
+          httpTesting.expectOne(path).flush({ status: 200, data: { alarm } }, { headers });
+          await settle();
+          expect(bridge.showRecoveredAlarm).toHaveBeenCalledOnce();
+        }
+        assertUntouched();
+      });
+
     it('uses a native window from the background on foreground verification even without an interruption event', async () => {
       await connect();
       active.next(false);
@@ -2428,7 +2481,7 @@ describe('NtfyService backend installation', () => {
 
   // The Android plugin removes the tap before its bridge promise resolves.
   // A later foreground read returns an empty object unless another card was tapped.
-  async function takeBeforePause() {
+  async function pendingTapAtPause() {
     const route = attachTapRouter();
     await startWithStoredInstallation();
     let finish!: (value: { message: NtfyMessage }) => void;
@@ -2436,11 +2489,94 @@ describe('NtfyService backend installation', () => {
     actionListener?.();
     expect(Ntfy.consumeNotificationAction).toHaveBeenCalledTimes(2);
     active.next(false);
-    finish({ message: message('transport', { sequence_id: 'paused-alarm' }) });
+    return { ...route, finish: () => finish({ message: message('transport', { sequence_id: 'paused-alarm' }) }) };
+  }
+
+  async function takeBeforePause() {
+    const route = await pendingTapAtPause();
+    route.finish();
     await settle();
     expect(route.router.navigate).not.toHaveBeenCalled();
     return route;
   }
+
+  it.each(['status', 'tap', 'empty'] as const)(
+    'delivers a slow native tap only after the immediate return is verified and empty (reply during %s)', async phase => {
+      const { router, finish } = await pendingTapAtPause();
+      let connected!: (status: NtfyStatus) => void;
+      let empty!: (value: { message?: NtfyMessage }) => void;
+      vi.mocked(Ntfy.getStatus).mockReturnValueOnce(new Promise(resolve => { connected = resolve; }));
+      vi.mocked(Ntfy.consumeNotificationAction).mockReturnValueOnce(new Promise(resolve => { empty = resolve; }));
+      active.next(true);
+      if (phase === 'status') finish();
+      await settle();
+      expect(router.navigate).not.toHaveBeenCalled();
+      connected(running);
+      await settle();
+      expect(Ntfy.consumeNotificationAction).toHaveBeenCalledTimes(3);
+      if (phase === 'tap') finish();
+      await settle();
+      expect(router.navigate).not.toHaveBeenCalled();
+      empty({});
+      if (phase === 'empty') {
+        await settle();
+        expect(router.navigate).not.toHaveBeenCalled();
+        finish();
+      }
+      await settle();
+      expect(router.navigate).toHaveBeenCalledExactlyOnceWith(['/message'], {
+        queryParams: { messageId: 'paused-alarm' }, replaceUrl: true,
+      });
+      assertUntouched();
+    },
+  );
+
+  it.each(['on return', 'after return'] as const)('opens a newer tap %s without waiting for the old bridge reply', async when => {
+    const { router, finish, tap } = await pendingTapAtPause();
+    if (when === 'on return') {
+      vi.mocked(Ntfy.consumeNotificationAction).mockResolvedValueOnce({
+        message: message('new', { sequence_id: 'new-share' }),
+      });
+    }
+    active.next(true);
+    await settle();
+    if (when === 'after return') await tap('new-share');
+    expect(router.navigate).toHaveBeenCalledExactlyOnceWith(['/message'], {
+      queryParams: { messageId: 'new-share' }, replaceUrl: true,
+    });
+    finish();
+    await settle();
+    expect(router.navigate).toHaveBeenCalledOnce();
+    assertUntouched();
+  });
+
+  it.each(['second pause', 'disconnect', 'account', 'installation', 'denied', 'wrong topic', 'bad reply', 'timeout'] as const)(
+    'does not open a late native tap after %s', async change => {
+      vi.useFakeTimers();
+      const { router, finish } = await pendingTapAtPause();
+      if (change === 'denied') vi.mocked(Ntfy.getStatus).mockResolvedValueOnce({ ...running, notificationPermission: 'denied' });
+      if (change === 'wrong topic') vi.mocked(Ntfy.getStatus).mockResolvedValueOnce({ ...running, topics: ['other'] });
+      if (change === 'bad reply') vi.mocked(Ntfy.consumeNotificationAction).mockResolvedValueOnce([] as never);
+      active.next(true);
+      await settle();
+      if (change === 'second pause') { active.next(false); active.next(true); }
+      if (change === 'disconnect') { statusListener?.(disconnected); statusListener?.(running); }
+      if (change === 'account') {
+        dataService.sessionEpoch++;
+        dataService.auth = { accessToken: 'new', uuid: 'account-b' };
+      }
+      if (change === 'installation') {
+        const current = (service as unknown as { storedInstallation: ReturnType<typeof storedActiveInstallation> }).storedInstallation;
+        current.serverInstallationId = 'replaced';
+      }
+      if (change === 'timeout') await vi.advanceTimersByTimeAsync(10_001);
+      await settle();
+      finish();
+      await settle();
+      expect(router.navigate).not.toHaveBeenCalled();
+      assertUntouched();
+    },
+  );
 
   it('delivers a tap taken just before pause once, only after verifying the returning stream and checking for a newer tap', async () => {
     const { router } = await takeBeforePause();
