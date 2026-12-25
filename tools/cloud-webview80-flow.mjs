@@ -1,4 +1,5 @@
 // Offline smoke test for the unmodified cloud app in Chromium 80.
+// --switch-motion mounts the bundle's second, isolated original board with synthetic State inputs.
 // Usage: node tools/cloud-webview80-flow.mjs <managed build cache root> [relative browser directory] [--slow-start] [--original-history|--original-series|--widget-inputs|--paired-directory|--paired-ble-first|--first-device|--sharing-preview|--sharing-existing|--sharing-accepted|--sharing-paste|--sharing-paste-legacy|--sharing-paste-console|--sharing-pair|--sharing-pair-leave|--feedback-refresh|--feedback-recovery|--feedback-recovery-small|--catalog-offline|--sharing|--sharing-revoked|--alarm-repeat|--ai-preview|--ai-large|--ai-apply|--alarm-retry|--alarm|--alarm-shortcut|--alarm-scroll|--migration|--migration-gateway|--migration-blank|--migration-offline|--migration-blank-offline|--migration-background-offline]
 // Blank profiles only, no existing sessions or real devices. The --sharing-pair,
 // --sharing-pair-leave and --migration-gateway cases use a disposable loopback gateway.
@@ -11,6 +12,11 @@ import { setTimeout as sleep } from 'node:timers/promises';
 
 const require = createRequire(import.meta.url);
 const args = process.argv.slice(2);
+const testSwitch = args.at(-1) === '--switch-motion';
+if (args.includes('--switch-motion')) {
+  assert.ok(testSwitch && args.slice(0, -1).every(arg => !arg.startsWith('--')), 'Use --switch-motion on its own');
+  args.pop();
+}
 // Standalone owner-only, GET-only sharing fixture. Never combine it with the Rust pair.
 const testSharePermissions = args.at(-1) === '--sharing-permissions';
 if (args.includes('--sharing-permissions')) {
@@ -2107,6 +2113,10 @@ try {
       assert.ok(result.directoryReads >= 2);
     }
     result.sharing = 'paste-cancel-refreshed-notified-returned';
+  }
+  if (testSwitch) {
+    const { exerciseSwitch } = await import('./cloud-webview80-switch.mjs');
+    await exerciseSwitch({ page, result, bundle, cache, checked, digest, tap, waitVisible });
   }
   if (testInputs) {
     // Operate the actual preview cards. There is deliberately no live device.
