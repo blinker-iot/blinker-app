@@ -25,16 +25,26 @@ export class DeviceV2ShareInvitationService {
   private navigation?: object;
   private generation = 0;
   private previewEpoch = -1;
+  private deferredPreview?: { generation: number; epoch: number };
 
   constructor(private readonly data: DataService, private readonly sharing: DeviceV2SharingService) {
     let account = data.auth?.uuid;
     let epoch = data.sessionEpoch;
 
+    const resume = (committed: number) => {
+      if (this.deferredPreview?.epoch === committed && data.isAuthCommitted) void this.refresh();
+    };
+    data.authCommitCompleted?.subscribe(resume);
     data.authDataChanged.subscribe(() => {
       const next = data.auth?.uuid;
       // Token rotation and its storage rollback both emit without replacing
       // the session. Neither should retire an invitation already being handled.
-      if (next && account === next && epoch === data.sessionEpoch) return;
+      if (next && account === next && epoch === data.sessionEpoch) {
+        // A failed token write can restore the previous committed session.
+        resume(epoch);
+        return;
+      }
+      this.deferredPreview = undefined;
 
       // Preserve an anonymous invitation across initial login only. Account
       // switching/logout cannot carry an old member's confirmation forward.
@@ -137,6 +147,7 @@ export class DeviceV2ShareInvitationService {
 
   clear(): void {
     this.navigation = undefined;
+    this.deferredPreview = undefined;
     this.generation++;
 
     this.reference = null;
@@ -146,13 +157,28 @@ export class DeviceV2ShareInvitationService {
   }
 
   async refresh(): Promise<void> {
+    const pending = this.deferredPreview;
+    if (pending && this.current(pending.generation, pending.epoch) && this.data.isAuthCommitted) {
+      this.deferredPreview = undefined;
+      return this.loadPreview(pending.generation, pending.epoch);
+    }
     if (!this.reference || this.busy) return;
     if (!this.data.auth?.uuid) { this.state.set({ phase: 'login' }); return; }
 
-    const reference = this.reference, epoch = this.data.sessionEpoch, generation = ++this.generation;
-
+    const epoch = this.data.sessionEpoch, generation = ++this.generation;
     this.state.set({ phase: 'loading' });
+    // Page re-entry and old code routes may run before login storage settles.
+    // Resume only this read, never an accept or decline, for this exact visit.
+    if (!this.data.isAuthCommitted) {
+      this.deferredPreview = { generation, epoch };
+      return;
+    }
+    await this.loadPreview(generation, epoch);
+  }
 
+  private async loadPreview(generation: number, epoch: number): Promise<void> {
+    const reference = this.reference;
+    if (!reference || !this.current(generation, epoch)) return;
     try {
       const preview = await this.sharing.previewInvitation(reference);
 

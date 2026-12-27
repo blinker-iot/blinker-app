@@ -11,7 +11,7 @@ const previewFixture = {
 describe('one share invitation flow', () => {
   function fixture(loggedIn = true) {
     const data: any = { auth: loggedIn ? { uuid: 'reader' } : null, sessionEpoch: 1,
-      isAuthCommitted: true, authDataChanged: new Subject<void>() };
+      isAuthCommitted: true, authDataChanged: new Subject<void>(), authCommitCompleted: new Subject<number>() };
     const api = { previewInvitation: vi.fn().mockResolvedValue(previewFixture), acceptInvitation: vi.fn(), declineInvitation: vi.fn() };
     const flow = new DeviceV2ShareInvitationService(data, api as any);
     const changeAccount = (id: string | null) => {
@@ -165,6 +165,8 @@ describe('one share invitation flow', () => {
     expect(f.api.previewInvitation).not.toHaveBeenCalled();
     f.data.isAuthCommitted = false;
     f.changeAccount('reader'); await tick();
+    await f.flow.refresh();
+    expect(f.flow.hasPending).toBe(true);
     expect(f.api.previewInvitation).not.toHaveBeenCalled();
     f.data.isAuthCommitted = true;
     await f.flow.refresh();
@@ -177,6 +179,76 @@ describe('one share invitation flow', () => {
     expect(f.flow.preparePastedInvitation(code, 'manual')).toBeUndefined();
     expect(f.api.previewInvitation).toHaveBeenCalledOnce();
   });
+  it.each(['commit', 'clear', 'rollback', 'switch'] as const)('defers a returning preview until login settles: %s', async outcome => {
+    const f = fixture(false), code = 'A'.repeat(43);
+    f.flow.preparePastedInvitation(code, 'manual');
+    f.data.isAuthCommitted = false;
+    f.changeAccount('reader');
+    const epoch = f.data.sessionEpoch;
+    await f.flow.refresh();
+    await f.flow.refresh();
+    expect(f.api.previewInvitation).not.toHaveBeenCalled();
+    if (outcome === 'clear') f.flow.clear();
+    if (outcome === 'rollback') f.changeAccount(null);
+    if (outcome === 'switch') f.changeAccount('other');
+    f.data.isAuthCommitted = true;
+    f.data.authCommitCompleted.next(epoch - 1);
+    expect(f.api.previewInvitation).not.toHaveBeenCalled();
+    f.data.authCommitCompleted.next(epoch);
+    f.data.authCommitCompleted.next(f.data.sessionEpoch);
+    await tick();
+    expect(f.api.previewInvitation).toHaveBeenCalledTimes(outcome === 'commit' ? 1 : 0);
+    expect(f.flow.state().phase).toBe(outcome === 'commit' ? 'preview' : 'empty');
+    expect(f.api.acceptInvitation).not.toHaveBeenCalled();
+    expect(f.api.declineInvitation).not.toHaveBeenCalled();
+  });
+
+  it('previews a returning invitation only once after DataService saves the login', async () => {
+    const data = new DataService();
+    let save!: () => void;
+    vi.spyOn(data as any, 'persistAuthData').mockReturnValue(new Promise<void>(resolve => { save = resolve; }));
+    const api = { previewInvitation: vi.fn().mockResolvedValue(previewFixture) };
+    const flow = new DeviceV2ShareInvitationService(data, api as any);
+    flow.preparePastedInvitation(replacementLink, 'native');
+    await flow.refresh();
+    const login = data.setAuthData({
+      accessToken: 'test-a', refreshToken: 'test-r', tokenType: 'Bearer', uuid: 'reader'
+    });
+    await flow.refresh();
+    expect(flow.state().phase).toBe('loading');
+    expect(api.previewInvitation).not.toHaveBeenCalled();
+    save();
+    await expect(login).resolves.toBe(true);
+    await tick();
+    expect(api.previewInvitation).toHaveBeenCalledExactlyOnceWith(replacementCode);
+    expect(flow.state().phase).toBe('preview');
+  });
+
+  it.each([true, false])('waits for a token write or its rollback before previewing a code route (commit=%s)', async commit => {
+    const data = new DataService();
+    const pair = (n: number) => ({ accessToken: 'test-a-' + n, refreshToken: 'test-r-' + n, tokenType: 'Bearer' });
+    const write = vi.spyOn(data as any, 'persistAuthData').mockResolvedValue(undefined);
+    data.auth = { ...pair(1), uuid: 'reader' };
+    const api = { previewInvitation: vi.fn().mockResolvedValue(previewFixture) };
+    const flow = new DeviceV2ShareInvitationService(data, api as any);
+    let finish!: () => void;
+    write.mockImplementationOnce(() => new Promise<void>((resolve, reject) => {
+      finish = () => commit ? resolve() : reject(new Error('storage'));
+    }));
+    const rotating = data.replaceAuthData(pair(1), pair(2));
+    expect(data.isAuthCommitted).toBe(false);
+    flow.stage('A'.repeat(43));
+    flow.stage(replacementCode);
+    await flow.refresh();
+    expect(api.previewInvitation).not.toHaveBeenCalled();
+    finish();
+    if (commit) await expect(rotating).resolves.toBe(true);
+    else await expect(rotating).rejects.toThrow('storage');
+    await tick();
+    expect(api.previewInvitation).toHaveBeenCalledExactlyOnceWith(replacementCode);
+    expect(flow.state().phase).toBe('preview');
+  });
+
   it('preserves anonymous input across login without auto-accept and clears on logout/switch', async () => {
     const f = fixture(false); f.flow.stage('A'.repeat(43));
     expect(f.flow.state().phase).toBe('login'); expect(f.api.previewInvitation).not.toHaveBeenCalled();
