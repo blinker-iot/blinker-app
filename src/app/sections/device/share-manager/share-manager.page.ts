@@ -283,7 +283,8 @@ export class ShareManagerPage implements OnInit, OnDestroy {
     if (this.memberWatch) return;
     const current = this.scope();
     this.memberWatch = this.sharing.watchOwnerChanges((hint, active, reconnected) =>
-      this.refreshMembers(hint, () => current() && active(), reconnected));
+      this.refreshMembers(hint, () => current() && active(), reconnected),
+      () => current() && this.canRecoverReceived());
   }
 
   private stopMemberWatch(): void {
@@ -306,11 +307,15 @@ export class ShareManagerPage implements OnInit, OnDestroy {
     const current = this.scope();
     if (!current() || !active() || !this.authenticated || this.visibility?.active.value === false) return;
     const resumeId = reconnected && !hint ? this.pollRetries.resumeOnReconnect() : undefined;
-    if (reconnected && !hint && (!resumeId || this.tab !== 'sharing')) return;
+    if (reconnected && !hint && this.tab === 'received') {
+      if (this.canRecoverReceived()) await this.refreshReceived(active, 0);
+      return;
+    }
+    if (reconnected && !hint && !resumeId) return;
     if (this.tab === 'received' && !hint) {
       const retry = this.receivedRetry;
-      if (retry?.current() && !this.loading && !this.invitationsLoading && !this.busyDeviceId) {
-        await this.refreshReceived(active, retry.remaining);
+      if (retry && retry.remaining > 0 && retry.current() && !this.loading && !this.invitationsLoading && !this.busyDeviceId) {
+        await this.refreshReceived(active, retry.remaining - 1);
       } else if (this.receivedRead || !this.canCheckGrants() || !this.hasReceivedGrants()) {
         this.receivedTicks = 0;
       } else if (++this.receivedTicks >= 2 || this.receivedDevices.some(row => recentlyChangedGrant(row.share, Date.now()))) {
@@ -537,6 +542,12 @@ export class ShareManagerPage implements OnInit, OnDestroy {
       && !this.pasteOpening && !this.pasteAlert;
   }
 
+  private canRecoverReceived(): boolean {
+    const retry = this.receivedRetry;
+    return retry?.remaining === 0 && retry.current() && !this.receivedRead && this.canCheckGrants()
+      && !!(this.receivedError || this.invitationError);
+  }
+
   // A push refreshes both endpoints. The slower grants-only check never
   // queues work behind a user action or consumes the inbox retry budget.
   private async refreshReceived(active: () => boolean = () => true, retries: number | 'grants-only' = 2): Promise<void> {
@@ -550,7 +561,8 @@ export class ShareManagerPage implements OnInit, OnDestroy {
       this.receivedWake = ready;
       return;
     }
-    this.receivedRetry = undefined;
+    // A grants-only check cannot settle an outstanding inbox failure.
+    if (retries !== 'grants-only') this.receivedRetry = undefined;
     const request = this.receivedRead = {};
     const valid = () => this.receivedRead === request && ready();
     const invitations = retries === 'grants-only' ? undefined : this.loadPendingInvitations(false, valid);
@@ -570,8 +582,10 @@ export class ShareManagerPage implements OnInit, OnDestroy {
     } finally {
       await invitations;
       if (this.receivedRead === request) {
-        if (typeof retries === 'number' && ready() && retries > 0 && (failed || this.invitationError)) {
-          this.receivedRetry = { current: ready, remaining: retries - 1 };
+        if (typeof retries === 'number' && ready() && (failed || this.invitationError)) {
+          // Zero stops periodic retries. An empty directory has no grants to
+          // poll, so retain the failed visit for a subsequent online event.
+          this.receivedRetry = { current: ready, remaining: retries };
         }
         this.receivedRead = undefined;
         this.resumeReceivedRefresh();

@@ -67,6 +67,7 @@ export class DeviceSharePage implements OnInit, OnDestroy {
   private expiryTimer?: ReturnType<typeof setTimeout>;
   private visibilitySubscription?: Subscription;
   private invitationCopyAlert?: HTMLIonAlertElement;
+  private invitationCopyAttempt?: object;
   private readonly retiredInvitationIds = new Set<string>();
 
   get invitationDetails(): DeviceV2ShareInvitation | null { return this.displayedInvitation; }
@@ -381,6 +382,7 @@ export class DeviceSharePage implements OnInit, OnDestroy {
     clearTimeout(this.expiryTimer);
     this.expiryTimer = undefined;
     this.invitationCopyAlert = undefined;
+    this.invitationCopyAttempt = undefined;
     if (this.alert) void this.alert.dismiss().catch(() => undefined);
     this.alert = undefined;
   }
@@ -867,7 +869,15 @@ export class DeviceSharePage implements OnInit, OnDestroy {
 
   async copyInvitation(): Promise<void> {
     const link = this.invitationLink;
-    if (link && !this.busyId) await this.copyLink(link, '邀请链接已复制', this.invitationDetails);
+    if (!link || this.busyId || this.invitationCopyAttempt || this.invitationCopyAlert) return;
+    // Keep member refreshes running. Only one clipboard fallback may survive
+    // until the next owner read dismisses it on acceptance or revocation.
+    const attempt = this.invitationCopyAttempt = {};
+    try {
+      await this.copyLink(link, '邀请链接已复制', this.invitationDetails);
+    } finally {
+      if (this.invitationCopyAttempt === attempt) this.invitationCopyAttempt = undefined;
+    }
   }
 
   private async copyLink(link: string, message = '分享链接已复制', invitation?: DeviceV2ShareInvitation | null): Promise<void> {

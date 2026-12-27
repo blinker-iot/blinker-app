@@ -844,6 +844,36 @@ describe('MessagePage with MessageService', () => {
     expect(f.calls.filter(c => c.method !== 'GET')).toEqual([]);
   });
 
+  it('retires the pre-write count if list reconciliation fails after mark-all and only retries reads', async () => {
+    const f = inbox(), page = f.enter();
+    try {
+      await tick();
+      f.server.override = req => {
+        if (req.url !== api.MARK_ALL_READ) return;
+        f.server.items = [{ ...item('new'), category: 'device_alarm', type: 'device.alarm' },
+          { ...item('first'), unread: false, readAt: 1001 }];
+        f.server.online = false;
+        return of(response({ marked: 1, readAt: 1001 }));
+      };
+      await page.markAllRead();
+      expect(page.listError).toContain('网络');
+      expect(page.messages.map(row => row.id)).toEqual(['first']);
+      expect(f.service.unreadUnavailable).toBe(true);
+      const beforeRetry = f.calls.length;
+      f.server.online = true;
+      await page.markAllRead();
+      expect(f.calls).toHaveLength(beforeRetry);
+      await page.loadFirst('list');
+      expect(f.calls.slice(beforeRetry).map(c => [c.method, c.url])).toEqual([
+        ['GET', api.COLLECTION], ['GET', api.UNREAD_SUMMARY],
+      ]);
+      expect(f.service.unreadUnavailable).toBe(false);
+      expect(page.messages.map(row => [row.id, row.unread])).toEqual([['new', true], ['first', false]]);
+      expect(page.unreadTotal).toBe(1);
+      expect(f.calls.filter(c => c.method === 'POST')).toHaveLength(1);
+    } finally { page.ngOnDestroy(); f.service.reset(); }
+  });
+
   it('ties the snapshot and mark-all request to the same account even across microtasks', async () => {
     const f = inbox(), page = f.enter();
     await tick();
@@ -1193,6 +1223,38 @@ describe('MessagePage with MessageService', () => {
     expect(cursors).toEqual([null, 'again', null, null, null]);
     expect(page.detailItem).toBeNull();
     expect(f.calls.filter(call => call.method !== 'GET')).toEqual([]);
+  });
+
+  it.each(['success', 'missing', 'failure'])('keeps a newer alarm retry when an earlier delete settles with %s', async outcome => {
+    const f = inbox(), page = f.enter(), pending = new Subject<HttpEvent<unknown>>();
+    try {
+      await tick();
+      f.server.override = req => {
+        if (req.method === 'DELETE') return pending;
+        if (req.url === api.DETAIL('remote')) return throwError(() => new HttpErrorResponse({ status: 0 }));
+      };
+      const deleting = page.deleteMessage(page.messages[0]);
+      f.routeTo('remote');
+      await tick();
+      expect(f.service.retryTarget).toEqual({ detailId: 'remote' });
+      if (outcome !== 'failure') f.server.items = [];
+      if (outcome === 'success') pending.next(response({ id: 'first', deletedAt: 1001 }));
+      else if (outcome === 'missing') pending.error(new HttpErrorResponse({ status: 404, error: { errorCode: 'MESSAGE_NOT_FOUND' } }));
+      else pending.error(new HttpErrorResponse({ status: 503 }));
+      await deleting;
+      expect(f.service.retryTarget).toEqual({ detailId: 'remote' });
+      expect(page.pageError).toContain('网络');
+      expect(page.messages).toHaveLength(outcome === 'failure' ? 1 : 0);
+      expect(page.failedNotification?.id).toBe('remote');
+      f.server.override = () => undefined;
+      f.server.items.push({ ...item('remote'), type: 'device.alarm', category: 'device_alarm' });
+      f.calls.length = 0;
+      await page.loadFirst();
+      expect(page.detailItem).toMatchObject({ id: 'remote', unread: false });
+      expect(f.calls.map(c => [c.method, c.url])).toEqual([
+        ['GET', api.DETAIL('remote')], ['POST', api.READ('remote')], ['GET', api.UNREAD_SUMMARY],
+      ]);
+    } finally { page.ngOnDestroy(); f.service.reset(); }
   });
 
   it('keeps an explicit notification retry after a foreground refresh restores only the first page', async () => {

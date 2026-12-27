@@ -454,6 +454,9 @@ export class MessageService {
       const refreshList = this.loaded || (this.foregroundListId === this.listRequestId && this.canRefreshInBackground());
       const filters = this.pendingFilters ?? this.currentFilters;
       this.invalidateEarlierStateRequests();
+      // The receipt covers only beforeCursor. A failed reconciliation must not
+      // re-enable mark-all with the old count or assume newer alerts were read.
+      this.summaryUnavailable.set(true);
       try {
         if (refreshList) await this.loadFirstPage(filters, true);
         else await this.refreshUnreadSummary();
@@ -474,6 +477,7 @@ export class MessageService {
     this.syncSession();
     if (!this.available || !this.dataService.auth) return null;
     const context = this.requestContext();
+    const owner = this.detailRevision;
     this.currentError = null;
 
     try {
@@ -485,16 +489,16 @@ export class MessageService {
       const result = this.confirmReceipt(response, data =>
         data.id === messageId && validReceiptTime(data.deletedAt));
       this.removeLocalItem(messageId);
-      await this.bestEffortUnreadSummary();
+      await this.bestEffortUnreadSummary(owner);
       return this.isCurrent(context) ? result : null;
     } catch (error) {
       if (!this.isCurrent(context)) return null;
       if (this.messageMissing(error)) {
         this.removeLocalItem(messageId);
-        await this.bestEffortUnreadSummary();
+        await this.bestEffortUnreadSummary(owner);
         return null;
       }
-      this.currentError = { message: this.errorMessageFor(error) };
+      if (owner === this.detailRevision) this.currentError = { message: this.errorMessageFor(error) };
       throw error;
     }
   }

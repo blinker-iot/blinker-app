@@ -162,6 +162,40 @@ describe('DeviceSharePage sharing contract', () => {
     } finally { f.page.ngOnDestroy(); vi.useRealTimers(); }
   });
 
+  it.each(['revoked', 'leave', 'reopen'])('keeps only one clipboard fallback through rapid taps and %s', async mode => {
+    const f = fixture(), dismiss = vi.fn(async () => true);
+    let close!: () => void;
+    const closed = new Promise<void>(resolve => { close = resolve; });
+    f.host.copyText.mockRejectedValue(Error('clipboard unavailable'));
+    f.alerts.create.mockResolvedValue({ present: async () => {}, dismiss, onDidDismiss: () => closed });
+    f.data.share.byDevice = { 'device-one': ownerList(pending) };
+    f.page.invitationDetails = open;
+    f.page.ionViewDidEnter();
+    try {
+      await Promise.all([f.page.copyInvitation(), f.page.copyInvitation()]);
+      await f.page.copyInvitation();
+      expect(f.host.copyText).toHaveBeenCalledOnce();
+      expect(f.alerts.create).toHaveBeenCalledOnce();
+      if (mode === 'reopen') {
+        close();
+        await closed;
+        f.host.copyText.mockResolvedValueOnce(undefined);
+        await f.page.copyInvitation();
+        expect(f.host.copyText).toHaveBeenCalledTimes(2);
+        expect(f.notices.showToast).toHaveBeenCalledOnce();
+        return;
+      }
+      if (mode === 'leave') f.page.ionViewWillLeave();
+      else {
+        f.sharing.listDevice.mockResolvedValueOnce(ownerList({ ...pending, state: 'revoked' }));
+        await f.sharing.watchOwnerChanges.mock.calls[0][0](true, () => true);
+      }
+      expect(dismiss).toHaveBeenCalledOnce();
+      expect(f.page.invitationLink).toBe('');
+      expect(f.notices.showToast).not.toHaveBeenCalled();
+    } finally { f.page.ngOnDestroy(); }
+  });
+
   it.each(['accepted', 'revoked'])('retires a manually copied link once the owner confirms it is %s', async state => {
     vi.useFakeTimers();
     const f = fixture(), messageIds$ = new Subject<string>(), inboxRecovered$ = new Subject<() => boolean>();

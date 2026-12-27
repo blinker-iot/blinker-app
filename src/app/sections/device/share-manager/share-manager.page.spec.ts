@@ -1386,6 +1386,80 @@ describe('ShareManagerPage input and inventory', () => {
     } finally { f.page.ngOnDestroy(); vi.useRealTimers(); }
   });
 
+  it.each(['link', 'directed', 'still offline', 'leave', 'account', 'tab', 'pause', 'dialog'])(
+    'recovers an empty recipient tab on reconnect only after bounded reads fail (%s)', async mode => {
+      vi.useFakeTimers();
+      environment.deployment = mode === 'directed' ? localCapabilities : cloudBetaCapabilities;
+      const f = fixture(), push = new Subject<string>();
+      const service = new DeviceV2SharingService({} as any, { active: f.active } as any,
+        { messageIds$: push, inboxRecovered$: new Subject() } as any);
+      f.sharing.watchOwnerChanges.mockImplementation(service.watchOwnerChanges.bind(service));
+      f.sharing.listReceived.mockRejectedValue(Error('offline'));
+      f.sharing.listPendingInvitations.mockRejectedValue(Error('offline'));
+      const grant = { logicalDeviceId: 'first', share: { shareId: 'new', state: 'active' } };
+      const invite = { invitationId: 'fresh' };
+      try {
+        f.page.tab = 'received';
+        f.page.ngOnInit(); f.page.ionViewDidEnter();
+        push.next('share-changed');
+        await vi.advanceTimersByTimeAsync(30_300);
+        expect(f.sharing.listReceived).toHaveBeenCalledTimes(3);
+        expect(f.page.receivedDevices).toEqual([]);
+        expect(f.page.loadError).toBeTruthy();
+        if (mode !== 'still offline') {
+          f.sharing.listReceived.mockResolvedValue([grant]);
+          f.sharing.listPendingInvitations.mockResolvedValue({ items: [invite], nextCursor: null });
+        }
+        if (mode === 'dialog') await f.page.showAcceptInvitation();
+        window.dispatchEvent(new Event('online'));
+        window.dispatchEvent(new Event('online'));
+        if (mode === 'leave') f.page.ionViewWillLeave();
+        if (mode === 'account') f.data.sessionEpoch++;
+        if (mode === 'tab') f.page.changeTab('sharing');
+        if (mode === 'pause') f.active.next(false);
+        await vi.advanceTimersByTimeAsync(2100);
+        const recovered = mode === 'link' || mode === 'directed';
+        expect(f.page.receivedDevices).toEqual(recovered ? [grant] : []);
+        if (recovered) expect(f.page.loadError).toBe('');
+        expect(f.page.pendingInvitations).toEqual(mode === 'directed' ? [invite] : []);
+        if (mode === 'still offline') await vi.advanceTimersByTimeAsync(60_000);
+        expect(f.sharing.listReceived).toHaveBeenCalledTimes(recovered || mode === 'still offline' ? 4 : 3);
+        expect(f.sharing.listPendingInvitations).toHaveBeenCalledTimes(mode === 'directed' ? 4 : 0);
+        expect(f.sharing.listDevice).not.toHaveBeenCalled();
+        expect(f.sharing.acceptInvitation).not.toHaveBeenCalled();
+        expect(f.sharing.leaveShare).not.toHaveBeenCalled();
+      } finally { f.page.ngOnDestroy(); vi.useRealTimers(); }
+    });
+
+  it('keeps a failed inbox eligible for reconnect through successful grants-only checks', async () => {
+    vi.useFakeTimers();
+    const f = fixture(), push = new Subject<string>();
+    const service = new DeviceV2SharingService({} as any, { active: f.active } as any,
+      { messageIds$: push, inboxRecovered$: new Subject() } as any);
+    f.sharing.watchOwnerChanges.mockImplementation(service.watchOwnerChanges.bind(service));
+    const grant = { logicalDeviceId: 'lamp', share: { shareId: 'kept', state: 'active' } };
+    f.sharing.listReceived.mockResolvedValue([grant]);
+    f.sharing.listPendingInvitations.mockRejectedValue(Error('offline'));
+    try {
+      f.page.tab = 'received';
+      f.page.ngOnInit(); f.page.ionViewDidEnter();
+      push.next('invitation');
+      await vi.advanceTimersByTimeAsync(30_300);
+      expect(f.sharing.listReceived).toHaveBeenCalledTimes(5);
+      expect(f.sharing.listPendingInvitations).toHaveBeenCalledTimes(3);
+      expect(f.page.invitationError).toBeTruthy();
+      const invite = { invitationId: 'fresh' };
+      f.sharing.listPendingInvitations.mockResolvedValue({ items: [invite], nextCursor: null });
+      window.dispatchEvent(new Event('online'));
+      await vi.advanceTimersByTimeAsync(2100);
+      expect(f.sharing.listPendingInvitations).toHaveBeenCalledTimes(4);
+      expect(f.page.pendingInvitations).toEqual([invite]);
+      expect(f.page.invitationError).toBe('');
+      expect(f.page.receivedDevices).toEqual([grant]);
+      expect(f.sharing.listDevice).not.toHaveBeenCalled();
+    } finally { f.page.ngOnDestroy(); vi.useRealTimers(); }
+  });
+
   it.each(['offline', 'leave', 'account', 'paused'])('bounds recipient recovery and drops stale checks after %s', async reason => {
     const f = fixture();
     f.page.tab = 'received';

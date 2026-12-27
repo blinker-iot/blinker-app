@@ -76,6 +76,26 @@ describe('MessagePage', () => {
     expect(page.categoryTone(message({ type: 'future.event', category: 'future' }))).toBe('generic');
   });
 
+  it('distinguishes open and delete controls on simultaneous alarm cards with the same title', () => {
+    const alarm = message({ type: 'device.alarm', category: 'device_alarm', title: '设备报警', unread: true });
+    service.items = ['温室', '仓库', '温室'].map((name, index) => ({
+      ...alarm, id: 'alarm-' + index, body: name + '：温度过高',
+    }));
+    createFixture();
+    const root = fixture.nativeElement as HTMLElement;
+    for (const selector of ['.message-open', '.delete-action']) {
+      const labels = Array.from(root.querySelectorAll(selector), el => el.getAttribute('aria-label'));
+      expect(new Set(labels).size).toBe(3);
+      service.items.forEach((row, index) => {
+        expect(labels[index]).toContain(row.body);
+        expect(labels[index]).toContain(selector === '.message-open' ? '未读' : '删除消息');
+      });
+    }
+    expect(service.getMessage).not.toHaveBeenCalled();
+    expect(service.markRead).not.toHaveBeenCalled();
+    expect(service.deleteMessage).not.toHaveBeenCalled();
+  });
+
   it.each(['insert', 'remove', 'replace', 'switch', 'leave'])(
     'restores only the original inbox row or its successor on return (%s)', async change => {
       const viewed = message({ id: 'viewed', unread: false });
@@ -517,6 +537,25 @@ describe('MessagePage', () => {
     expect(
       fixture.nativeElement.querySelector('[data-testid="message-empty"]')
     ).not.toBeNull();
+  });
+
+  it.each([false, true])('keeps a counter retry beside an empty alarm page (hasMore=%s)', async hasMore => {
+    Object.assign(service, { categoryFilter: 'device_alarm', unreadUnavailable: true, hasMore });
+    createFixture();
+    const element = fixture.nativeElement as HTMLElement;
+    expect(element.querySelector(hasMore ? '[data-testid="message-older"]' : '[data-testid="message-empty"]')).not.toBeNull();
+    const alert = element.querySelector<HTMLElement>('[role="alert"]')!;
+    expect(alert.textContent).toContain('未读数暂不可用');
+    alert.querySelector('button')!.click();
+    await vi.waitFor(() => expect(service.loadFirst).toHaveBeenCalledOnce());
+    expect(service.getMessage).not.toHaveBeenCalled();
+    expect(service.markRead).not.toHaveBeenCalled();
+    expect(service.markAllRead).not.toHaveBeenCalled();
+
+    service.errorMessage = '列表加载失败';
+    fixture.detectChanges();
+    expect(element.querySelectorAll('[role="alert"]')).toHaveLength(1);
+    expect(element.querySelector('[data-testid="message-error"]')?.textContent).toContain('列表加载失败');
   });
 
   it.each([true, false])('offers one explicit retry for a notification outside the restored list (empty=%s)', async empty => {

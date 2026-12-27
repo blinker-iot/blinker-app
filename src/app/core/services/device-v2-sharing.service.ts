@@ -174,7 +174,10 @@ export class DeviceV2SharingService {
 
   // A push ID is only a hint. Only the authenticated owner list may change
   // membership. The caller selects pending invitations for the slower fallback.
-  watchOwnerChanges(read: (hint: boolean, current: () => boolean, reconnected?: boolean) => Promise<void>): Subscription {
+  watchOwnerChanges(
+    read: (hint: boolean, current: () => boolean, reconnected?: boolean) => Promise<void>,
+    needsRecovery?: () => boolean,
+  ): Subscription {
     const watch = new Subscription();
     let active = this.visibility?.active.value ?? true;
     let timer: ReturnType<typeof setTimeout> | undefined;
@@ -236,7 +239,9 @@ export class DeviceV2SharingService {
     // existing timer, but never turn it into a full inventory/push sweep.
     if (typeof window !== 'undefined') {
       const online = () => {
-        if (!active || reconnected || hinted || (!failedSinceReconnect && !reading)) return;
+        // Recipient reads handle their own errors and retry budget. Let that
+        // view opt into this same coalesced timer after its last retry fails.
+        if (!active || reconnected || hinted || (!failedSinceReconnect && !reading && !needsRecovery?.())) return;
         reconnected = true;
         if (reading) return;
         const now = Date.now();
