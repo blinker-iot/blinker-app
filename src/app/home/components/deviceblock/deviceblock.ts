@@ -20,6 +20,7 @@ import {
 import type { HomeCardBinding } from '../../device-card-preferences';
 import type { HomeCardControlIntent, HomeCardControlStatus } from '../../device-card-control.models';
 import { canWriteDeviceEndpoint, deviceUiRange, validateDeviceUiControlValue } from '../../../core/device-v2/endpoint-control';
+import { quantize } from '../../../device/v2/widgets/widget-kit';
 
 const classicArtwork = { image: 'img/legacy-import/devices/diyarduino.png' };
 
@@ -494,13 +495,30 @@ export class Deviceblock implements AfterViewInit {
   }
 
   private rangeNumber(metric: DeviceCardMetric): number | undefined {
-    if (metric.mode !== 'range' || !metric.field || !this.rangeLimits(metric)) return undefined;
+    if (metric.mode !== 'range' || !metric.field) return undefined;
+    const range = this.rangeLimits(metric);
+    if (!range) return undefined;
     const value = metric.field.value;
     if (typeof value === 'bigint' && (![1, 2].includes(metric.field.manifestType!)
       || value < BigInt(Number.MIN_SAFE_INTEGER) || value > BigInt(Number.MAX_SAFE_INTEGER))) return undefined;
     const number = typeof value === 'bigint' ? Number(value) : typeof value === 'number' ? value : undefined;
     if (number === undefined) return undefined;
-    try { validateDeviceUiControlValue(metric.field, number); return number; } catch { return undefined; }
+    let start = number;
+    if (metric.field.manifestType === 3 && Number.isFinite(number) && Math.fround(number) === number) {
+      // Even a reading exactly on the grid may encode multiple decimal steps.
+      const { minimum, maximum, step } = range;
+      if (number < minimum || number > maximum) return undefined;
+      const candidate = quantize(number, minimum, maximum, step);
+      if (candidate === undefined || Math.fround(candidate) !== number) return undefined;
+      for (const adjacent of [candidate - step, candidate + step]) {
+        if (adjacent === candidate) return undefined;
+        // At either end quantize returns the same step if there is no neighbour.
+        const neighbour = quantize(adjacent, minimum, maximum, step);
+        if (neighbour === undefined || neighbour !== candidate && Math.fround(neighbour) === number) return undefined;
+      }
+      start = candidate;
+    }
+    try { validateDeviceUiControlValue(metric.field, start); return start; } catch { return undefined; }
   }
 
   private inputValue(metric: DeviceCardMetric, event: Event): number | undefined {
