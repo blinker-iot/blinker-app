@@ -429,6 +429,26 @@ describe('normal Timer typed BLE stage2 actual composed source',()=>{
   }finally{await f.close();}
   expect(f.nativePortStats).toMatchObject({nativeOwnerCount:0,releases:1});
  },20000);
+ it('reuses the eight remaining nonces for a seventh warm four-slot snapshot',async()=>{
+  const f=await createNormalTimerBleFixture({normalNativeAcquisition:true,mtu:247,count:4,wideRecords:true,
+   pairedCard:true,offlineAnchor:'warm',att20Pacing:'esp32-nimble-paired-ack'});
+  try{
+   const prepare=vi.spyOn(f.service,'prepareAdminTaskConnection');
+   for(let i=0;i<7;i++){
+    if(i===0)await f.timer.open(f.deviceId);else await f.timer.refresh();
+    expect(f.timer.ready,f.timer.error).toBe(true);
+    expect(f.timer.records).toHaveLength(4);
+    expect(f.listPages).toBe(2*(i+1));
+    expect(f.trace.signatures).toBe(4*(i+1));
+   }
+   // Six complete snapshots consume 24. Reserve the full cold directory,
+   // four possible pages, both Catalog reads and a possible warm Metadata.
+   expect(prepare.mock.calls.map(call=>call[1])).toEqual(Array(7).fill(8));
+   expect(f.authCount).toBe(1);
+   expect(f.synchronizations).toEqual({manifestRequests:1,manifestAccepts:1,stateRequests:1});
+   expect(f.nativePortStats).toMatchObject({connects:1,releases:0,nativeOwnerCount:1});
+  }finally{await f.close();}
+ },30000);
  it('normal ensureReady uses actual discovery/RecordLink/Method2/Manifest/State and negotiated fragments',async()=>{
   const f=await createNormalTimerBleFixture({normalNativeAcquisition:true,mtu:247,count:4,wideRecords:true});
   try{

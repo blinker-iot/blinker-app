@@ -16,7 +16,7 @@ import {base64UrlEncode,base64UrlDecode} from '../base64url';
 import {encodeCanonicalArray as a,encodeCanonicalByteString as b,encodeCanonicalUnsigned as u} from '../../protocol/device-v2/codec';
 import {snapshotRequest,snapshotResponse,type TaskSnapshotRequest} from './snapshot-contract';
 import {constantTimeEqual} from '../ble-direct/crypto';
-import {BootstrapStatusPort,BOOTSTRAP_STATUS_CONTRACT} from '../ble-direct/http-admin-task-bootstrap-status';
+import {type BootstrapStatus,BootstrapStatusPort,BOOTSTRAP_STATUS_CONTRACT} from '../ble-direct/http-admin-task-bootstrap-status';
 
 function need(v:unknown,code='TASK_OUTCOME_UNKNOWN'):asserts v {if(!v)throw Error(code);}
 function assertBeginWindow(expiresAt: number): void {
@@ -133,7 +133,15 @@ export class TypedBleTaskApi implements TaskCarrierApi {
   if(expectedPeer)need(JSON.stringify(peer)===JSON.stringify(expectedPeer),'TASK_CONNECTION_CHANGED');
   if(!statusChecked){
    need(this.bootstrap,'TASK_BOOTSTRAP_STATUS_REQUIRED');
-   const status=await this.bootstrap.request(c.deviceId,{contract:BOOTSTRAP_STATUS_CONTRACT,requestId:base64UrlEncode(this.random()),peer},signal,c.deadline);
+   let status:Readonly<BootstrapStatus>;
+   try {
+    status=await this.bootstrap.request(c.deviceId,{contract:BOOTSTRAP_STATUS_CONTRACT,requestId:base64UrlEncode(this.random()),peer},signal,c.deadline);
+   } catch(error) {
+    // This signal applies only to this status call. Never infer non-dispatch
+    // from an error code returned by a later grant, device or receipt step.
+    checkpoint?.bootstrapRejected?.();
+    throw error;
+   }
    this.check(c,signal);connection.assertCurrent();need(status.scopeStatus!=='UNKNOWN','TASK_BOOTSTRAP_STATUS_UNKNOWN');
    // Status may prompt the owner, but cannot select a different authority operation.
    if(status.scopeStatus==='ABSENT'||status.scopeStatus==='NEEDS_REBIND'){

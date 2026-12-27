@@ -76,6 +76,39 @@ describe('HTTP Admin BLE task digest conflicts', () => {
     }
   });
 
+  it('recognizes only the correct endpoint rate code on a 429 and never replays the request', async () => {
+    const statusCode = 'BOOTSTRAP_STATUS_RATE', digestCode = 'ADMIN_BLE_DIGEST_RATE_LIMITED';
+    const limited = (errorCode: string) => ({ status: 429, errorCode, data: null });
+    const checkStatus = async (failure: unknown, expected = 'TASK_BOOTSTRAP_STATUS_UNAVAILABLE') => {
+      const delivery = vi.fn(() => failure);
+      const post = vi.fn((_url: string, _body: unknown, _options: { context: HttpContext }) => throwError(delivery));
+      const service = new HttpAdminTaskBootstrapStatus({ post } as unknown as HttpClient);
+      await expect(service.request('fixture_device', {
+        contract: BOOTSTRAP_STATUS_CONTRACT, peer: request.peer, requestId: token(6),
+      }, new AbortController().signal, taskOperationDeadline())).rejects.toMatchObject({ message: expected });
+      expect(post).toHaveBeenCalledOnce();
+      expect(delivery).toHaveBeenCalledOnce();
+      expect(post.mock.calls[0][2].context.get(GATEWAY_NO_AUTH_REPLAY)).toBe(true);
+    };
+    for (const failure of [gateway(statusCode, 429), raw(limited(statusCode), 429)]) {
+      await checkStatus(failure, 'TASK_BOOTSTRAP_RATE_LIMITED');
+      await checkFailure(failure);
+    }
+    for (const failure of [gateway(digestCode, 429), raw(limited(digestCode), 429)]) {
+      await checkFailure(failure, 'TASK_BLE_RATE_LIMITED');
+      await checkStatus(failure);
+    }
+    for (const code of [statusCode, digestCode, 'ADMIN_BLE_DIGEST_JOURNAL_CAPACITY']) {
+      for (const failure of [gateway(code, 409), gateway(code, 429, {}), raw(envelope(code), 429),
+        raw(limited(code), 503), raw({ ...limited(code), extra: 'private' }, 429)]) {
+        await checkFailure(failure);
+        await checkStatus(failure);
+      }
+    }
+    await checkFailure(gateway('ADMIN_BLE_DIGEST_JOURNAL_CAPACITY', 429));
+    await checkFailure(raw(limited('ADMIN_BLE_DIGEST_JOURNAL_CAPACITY'), 429));
+  });
+
   it('keeps network failures, unauthorized requests and status lookalikes distinct from an unsupported endpoint', async () => {
     for (const failure of [raw({}, 0), gateway('FORBIDDEN', 403), { httpStatus: 404 }, raw({}, 500)]) {
       await checkFailure(failure);

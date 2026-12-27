@@ -743,14 +743,18 @@ export class DeviceTaskClient {
       return this.storage.compareAndSet!(key,text,next);
     });
     const owner=this;
-    let checkpointStarted=false,dispatched=false;
-    const checkpoint:TaskCarrierCheckpoint={get original(){return record;},async update(next){
-      checkpointStarted=true;
-      owner.assertAccount(account);selected.assertCurrent();assertTaskOperation(selected.deadline,signal);
-      const checked=parseTaskCarrierJournal(JSON.stringify(next));if(!same(checked.pending,record.pending)||!same(checked.authority,record.authority))throw Error('TASK_JOURNAL_CHANGED');
-      const encoded=JSON.stringify(checked);if(!await persist(encoded))throw Error('TASK_JOURNAL_CHANGED');
-      text=encoded;record=checked;owner.assertAccount(account);selected.assertCurrent();assertTaskOperation(selected.deadline,signal);
-    }};
+    let checkpointStarted=false,dispatched=false,statusFailed=false;
+    const checkpoint:TaskCarrierCheckpoint={
+      get original(){return record;},
+      bootstrapRejected(){statusFailed=true;},
+      async update(next){
+        checkpointStarted=true;
+        owner.assertAccount(account);selected.assertCurrent();assertTaskOperation(selected.deadline,signal);
+        const checked=parseTaskCarrierJournal(JSON.stringify(next));if(!same(checked.pending,record.pending)||!same(checked.authority,record.authority))throw Error('TASK_JOURNAL_CHANGED');
+        const encoded=JSON.stringify(checked);if(!await persist(encoded))throw Error('TASK_JOURNAL_CHANGED');
+        text=encoded;record=checked;owner.assertAccount(account);selected.assertCurrent();assertTaskOperation(selected.deadline,signal);
+      },
+    };
     if(request.operation==='initialize')this.clearCatalogs();
     assertTaskOperation(selected.deadline, signal);
     let response:TaskResponse;
@@ -758,9 +762,10 @@ export class DeviceTaskClient {
       response=taskResponse(await (recovery?api.recoverCarrier(selected,record,signal,lane==='authority'):
         api.executeCarrier(selected,request,signal,()=>{dispatched=true;notifyDispatch(onDispatch);},onTiming,checkpoint,lane==='authority')),id,request);
     } catch (error) {
-      // Only this call's brand-new authority intent can be rolled back when
-      // preflight failed before the first reservation or issuer dispatch.
-      if (!recovery && beforeNewIntent !== undefined && request.operation==='initialize'
+      // Roll back a new mutation only on explicit read-only bootstrap failure.
+      // The existing authority path can also restore its previous pending intent.
+      const freshMutation = lane==='pending' && beforeNewIntent===null && statusFailed;
+      if (!recovery && beforeNewIntent !== undefined && (request.operation==='initialize' || freshMutation)
         && !checkpointStarted && !dispatched && record.checkpoints[lane]===null && text===JSON.stringify(expected)) {
         if (!await persist(beforeNewIntent)) throw Error('TASK_JOURNAL_CHANGED');
       }

@@ -4,7 +4,7 @@ import {API} from '../../../configs/api.config';
 import {GATEWAY_NO_AUTH_REPLAY} from '../../injectable/server.interceptor';
 import {DigestPeer,snapshotDigestPeer,digestBytes} from './admin-task-digest-contract';
 import {TaskOperationDeadline,assertTaskOperation} from '../tasks/task-carrier-context';
-import {adminTaskEndpointUnavailable} from './admin-task-http-error';
+import {adminTaskEndpointUnavailable,adminTaskHttpCode} from './admin-task-http-error';
 export const BOOTSTRAP_STATUS_CONTRACT='admin-ble-bootstrap-status/1';
 export interface BootstrapStatusRequest {readonly contract:typeof BOOTSTRAP_STATUS_CONTRACT;readonly requestId:string;readonly peer:Readonly<DigestPeer>;}
 export interface BootstrapStatus {readonly scopeStatus:'ABSENT'|'ACTIVE'|'NEEDS_REBIND'|'UNKNOWN';readonly proofStatus:'CURRENT_SESSION'|'MATCHED_ANCHOR'|'METADATA_REQUIRED'|'UNKNOWN';}
@@ -34,6 +34,7 @@ export class HttpAdminTaskBootstrapStatus implements BootstrapStatusPort{
   }catch(error){
    assertTaskOperation(deadline,signal);
    if(adminTaskEndpointUnavailable(error))throw Error('TASK_BLE_AUTH_SERVICE_UNAVAILABLE');
+   if(adminTaskHttpCode(error,429)==='BOOTSTRAP_STATUS_RATE')throw Error('TASK_BOOTSTRAP_RATE_LIMITED');
    throw Error(error instanceof Error&&error.message==='TASK_BOOTSTRAP_STATUS_INVALID'?error.message:'TASK_BOOTSTRAP_STATUS_UNAVAILABLE');
   }
  }

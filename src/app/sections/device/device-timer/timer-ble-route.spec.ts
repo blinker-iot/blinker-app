@@ -171,12 +171,16 @@ function deadlineRoute() {
 }
 
 describe('Timer route BLE deadline before delayed timer delivery', () => {
-  it.each(['table', 'create'] as const)('keeps a healthy BLE owner on manual %s retry after a phone network error', async view => {
+  it.each([
+    ['table', 'TASK_BOOTSTRAP_STATUS_UNAVAILABLE', '手机联网'],
+    ['create', 'TASK_BOOTSTRAP_STATUS_UNAVAILABLE', '手机联网'],
+    ['table', 'TASK_BOOTSTRAP_RATE_LIMITED', '查询过于频繁'],
+  ] as const)('keeps a healthy BLE owner on manual %s retry after %s', async (view, code, message) => {
     const f = deadlineRoute();
     try {
-      f.bootstrap.mockRejectedValue(Error('TASK_BOOTSTRAP_STATUS_UNAVAILABLE'));
+      f.bootstrap.mockRejectedValue(Error(code));
       await f.timer.open(id, view);
-      expect(f.timer.error).toContain('手机联网');
+      expect(f.timer.error).toContain(message);
       expect(f.bootstrap).toHaveBeenCalledOnce();
       expect(f.timer.canWrite).toBe(false);
       const owner = f.route.open.mock.results[0].value;
@@ -306,6 +310,81 @@ describe('Timer route BLE deadline before delayed timer delivery', () => {
       expect(f.timer.timingText).not.toContain('蓝牙授权请求开始');
       expect(f.client.submit).not.toHaveBeenCalled();
     } finally { f.timer.ngOnDestroy(); }
+  });
+
+  it.each(['TASK_BOOTSTRAP_STATUS_UNAVAILABLE', 'TASK_BOOTSTRAP_RATE_LIMITED'])(
+    'releases only the new unsent mutation after a read-only status failure (%s)', async code => {
+      const f = deadlineRoute();
+      try {
+        await f.openForWrite();
+        f.bootstrap.mockRejectedValueOnce(Error(code));
+        expect(await f.timer.write(f.intent, false)).toBe(false);
+        expect(f.timer.error).toContain(code === 'TASK_BOOTSTRAP_RATE_LIMITED' ? '查询过于频繁' : '手机联网');
+        expect(f.bootstrap).toHaveBeenCalledOnce();
+        expect(f.prepareTask).not.toHaveBeenCalled();
+        expect(f.issuer).not.toHaveBeenCalled();
+        expect(f.cloud).not.toHaveBeenCalled();
+        const writes = f.storage.compareAndSet.mock.calls;
+        expect(writes).toHaveLength(2);
+        expect(writes[0][1]).toBeNull();
+        expect(JSON.parse(writes[0][2]!)).toMatchObject({ pending: f.intent, checkpoints: { pending: null } });
+        expect(writes[1]).toEqual([writes[0][0], writes[0][2], null]);
+        expect(f.stored()).toBeNull();
+        expect(f.timer.pending).toBeUndefined();
+        expect(f.timer.canWrite).toBe(false); // A fresh read is still required.
+      } finally { f.close(); }
+    });
+
+  it('keeps a replacement journal if the original bootstrap failure loses its CAS', async () => {
+    const f = deadlineRoute();
+    try {
+      await f.openForWrite();
+      let replacement = '';
+      f.bootstrap.mockImplementationOnce(async () => {
+        replacement = f.seed(false);
+        throw Error('TASK_BOOTSTRAP_RATE_LIMITED');
+      });
+      await expect(f.client.submit(id, f.intent)).rejects.toThrow('TASK_JOURNAL_CHANGED');
+      expect(f.storage.compareAndSet).toHaveBeenCalledTimes(2);
+      expect(f.stored()).toBe(replacement);
+      expect(f.prepareTask).not.toHaveBeenCalled();
+      expect(f.issuer).not.toHaveBeenCalled();
+    } finally { f.close(); }
+  });
+
+  it('never clears the original draft after the bootstrap failure arrives past the deadline', async () => {
+    const f = deadlineRoute();
+    try {
+      await f.openForWrite();
+      f.bootstrap.mockImplementationOnce(async () => {
+        f.advance(3000);
+        throw Error('TASK_BOOTSTRAP_STATUS_UNAVAILABLE');
+      });
+      await expect(f.client.submit(id, f.intent, undefined, undefined, undefined, f.now() + 3000))
+        .rejects.toThrow('TASK_DEADLINE_EXPIRED');
+      expect(f.storage.compareAndSet).toHaveBeenCalledOnce();
+      expect(JSON.parse(f.stored()!).pending).toMatchObject(f.intent);
+      expect(f.prepareTask).not.toHaveBeenCalled();
+      expect(f.issuer).not.toHaveBeenCalled();
+    } finally { f.close(); }
+  });
+
+  it('retains the checkpoint when the issuer rate limits a mutation after BLE Prepare', async () => {
+    const f = deadlineRoute();
+    try {
+      await f.openForWrite();
+      f.prepareTask.mockResolvedValueOnce({
+        operationClass: 7, operationDigest: base64UrlEncode(new Uint8Array(32).fill(1)), challenge: new Uint8Array(32),
+      });
+      f.issuer.mockRejectedValueOnce(Error('TASK_BLE_RATE_LIMITED'));
+      expect(await f.timer.write(f.intent, false)).toBe(false);
+      expect(f.timer.error).toContain('勿重复下发');
+      expect(f.prepareTask).toHaveBeenCalledOnce();
+      expect(f.issuer).toHaveBeenCalledOnce();
+      expect(JSON.parse(f.stored()!)).toMatchObject({ pending: f.intent, checkpoints: { pending: { operationClass: 7 } } });
+      expect(f.timer.canWrite).toBe(false);
+      expect(f.cloud).not.toHaveBeenCalled();
+    } finally { f.close(); }
   });
 
   it('times issuer begin after BLE Prepare and retains the original intent on issuer failure', async () => {
