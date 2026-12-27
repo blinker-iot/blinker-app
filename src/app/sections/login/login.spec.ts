@@ -1165,6 +1165,52 @@ describe('Login code production template and lifecycle', () => {
     }
   });
 
+  it.each(['resume', 'expired', 'number', 'region', 'session', 'leave', 'form', 'ordinary'] as const)(
+    'only reminds the original form of a still-active daily SMS limit on resume (%s)', async action => {
+      TestBed.configureTestingModule({ providers: [
+        { provide: HTTP_INTERCEPTORS, useClass: ServerInterceptor, multi: true },
+      ] });
+      const f = await render('China');
+      f.enter('phone', '13800000000');
+      f.enter('code', '012345'); await f.settle();
+      f.button.click(); await f.settle();
+      f.http.expectOne(API.AUTH.ALTCHA_CHALLENGE).flush({
+        algorithm: 'SHA-256', challenge: 'challenge', maxnumber: 100, salt: 'salt', signature: 'signature',
+      });
+      await f.settle();
+      const post = f.http.expectOne(API.AUTH.PHONE_CODE);
+      f.active.next(false);
+      post.flush({
+        errorCode: 'COMMON_RATE_LIMITED', ...(action === 'ordinary' ? {} : { scope: 'sms_install_day' }),
+      }, { status: 429, statusText: 'Too Many Requests', headers: { 'Retry-After': '125' } });
+      await f.settle();
+      expect(f.notice.showToast).not.toHaveBeenCalled();
+
+      if (action === 'number') {
+        f.enter('phone', '13800000001');
+        f.enter('phone', '13800000000');
+      }
+      if (action === 'region') { setServiceRegion('Global'); f.page.ionViewWillEnter(); }
+      if (action === 'session') {
+        await TestBed.inject(DataService).setAuthData({ accessToken: 'test', refreshToken: 'test-refresh', tokenType: 'bearer' });
+      }
+      if (action === 'leave') { f.page.ionViewWillLeave(); f.page.ionViewWillEnter(); }
+      if (action === 'form') f.page.setRegistration(true);
+      vi.setSystemTime(Date.now() + (action === 'expired' ? 125_000 : 10_000));
+      f.active.next(true); await f.settle();
+      if (action === 'resume') {
+        expect(f.notice.showToast).toHaveBeenCalledExactlyOnceWith('smsDailyLimit');
+        expect(f.page.code).toBe('012345');
+        expect(f.button.textContent?.trim()).toBe('01:55');
+      }
+      if (action === 'expired') expect(f.button.disabled).toBe(false);
+      if (action === 'ordinary' || action === 'number') expect(f.page.countdown).toBe(115);
+      f.active.next(false); f.active.next(true); await f.settle();
+      expect(f.notice.showToast).toHaveBeenCalledTimes(action === 'resume' ? 1 : 0);
+      f.http.expectNone(API.AUTH.ALTCHA_CHALLENGE);
+      f.http.expectNone(API.AUTH.PHONE_CODE);
+    });
+
   it('shares a daily SMS deadline across numbers without blocking email or invalidating an issued code', async () => {
     TestBed.configureTestingModule({ providers: [
       { provide: HTTP_INTERCEPTORS, useClass: ServerInterceptor, multi: true },

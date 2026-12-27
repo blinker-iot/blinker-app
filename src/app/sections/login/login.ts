@@ -211,7 +211,7 @@ export class LoginPage implements OnDestroy {
   private readonly visibilitySubscription: Subscription;
   private viewSubscriptions?: Subscription;
   private codePreparation?: AbortController;
-  private pendingCodeFailure?: () => boolean;
+  private pendingCodeFailure?: () => 'sendCodeFailed' | 'smsDailyLimit' | undefined;
   get preparingCode(): boolean { return !!this.codePreparation; }
   sendingCode = false;
   private destroyed = false;
@@ -256,7 +256,10 @@ export class LoginPage implements OnDestroy {
         this.showExpiryIfNeeded();
         const failed = this.pendingCodeFailure;
         this.pendingCodeFailure = undefined;
-        if (this.canPresent && !this.socialPending && failed?.()) void this.noticeService.showToast('sendCodeFailed');
+        if (this.canPresent && !this.socialPending) {
+          const message = failed?.();
+          if (message) void this.noticeService.showToast(message);
+        }
         this.loginRequest?.resume?.();
       }
     });
@@ -546,10 +549,16 @@ export class LoginPage implements OnDestroy {
         const sent = method === 'phone' ? 'smsCodeSent' : 'codeSent';
         const limited = installationLimit ? 'smsDailyLimit' : 'codeRateLimited';
         void this.noticeService.showToast(result === true ? sent : retryAfterSeconds ? limited : 'sendCodeFailed');
-      } else if (this.sendingCode && result !== true && !retryAfterSeconds && !this.loginRequest
+      } else if (this.sendingCode && result !== true && !this.loginRequest
         && this.pageVisible && this.viewSubscriptions === visit && !this.visibility.active.value) {
         // Only the original form may explain a failed POST after resume. Never replay it.
-        this.pendingCodeFailure = current;
+        if (!retryAfterSeconds) {
+          this.pendingCodeFailure = () => current() ? 'sendCodeFailed' : undefined;
+        } else if (installationLimit) {
+          const until = this.countdownUntil.get('sms-installation') ?? 0;
+          this.pendingCodeFailure = () => current() && until > Date.now()
+            && this.countdownUntil.get('sms-installation') === until ? 'smsDailyLimit' : undefined;
+        }
       }
     } finally {
       if (this.codePreparation === task) this.codePreparation = undefined;
