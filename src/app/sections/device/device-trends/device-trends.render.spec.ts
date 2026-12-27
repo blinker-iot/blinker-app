@@ -324,6 +324,45 @@ describe('Online trends production template', () => {
     expect(f.history.save).not.toHaveBeenCalled();
     f.page.ionViewWillLeave();
   });
+  it('distinguishes historical types of one retired key in charts and rows but queries only by key', async () => {
+    const f = await render();
+    const original = f.page.state().rows[0];
+    const old = { ...original, key: 'retired', manifestFingerprint: 'b'.repeat(64) };
+    const older = { ...old, id: '99', type: 1, manifestFingerprint: 'c'.repeat(64),
+      segmentId: '00000000-1234-4234-9234-123456789abc', receivedAt: old.receivedAt - 60000,
+      state: { type: 1, cbor: 'AQ', value: 1 } };
+    f.page.state.update(s => ({ ...s, rows: [old, older, { ...original, id: '98' }] }));
+    await f.fixture.whenStable();
+    const titles = ['retired · 无符号整数', 'retired · 有符号整数', '数值别名'];
+    for (const selector of ['.chart-card h2', '.history-main strong']) {
+      expect([...f.element.querySelectorAll(selector)].map(el => el.textContent)).toEqual(titles);
+    }
+    expect([...f.element.querySelectorAll('.chart-card svg')].map(el => el.getAttribute('aria-label')))
+      .toEqual(titles.map(title => title + '服务器接收时间趋势'));
+    const filter = f.element.querySelector<HTMLSelectElement>('.query-form select:not(.window-width)')!;
+    expect([...filter.options].filter(option => option.value === 'retired').map(option => option.textContent)).toEqual(['retired']);
+    filter.value = 'retired'; filter.dispatchEvent(new Event('change', { bubbles: true }));
+    await f.fixture.whenStable();
+    expect(f.history.read.mock.calls.at(-1)![1].key).toBe('retired');
+    expect(f.history.save).not.toHaveBeenCalled();
+  });
+  it('includes table-only types in conflicts and drops suffixes after a single-type refresh', async () => {
+    const f = await render();
+    const sample = f.page.state().rows[0];
+    const exact = { ...sample, state: { type: 2, cbor: 'G___________', encoding: 'uint64' as const, value: '18446744073709551615' } };
+    const prior = { ...sample, id: '99', type: 3, manifestFingerprint: 'c'.repeat(64), receivedAt: sample.receivedAt - 60000,
+      state: { type: 3, cbor: '-j_AAAA', value: 1.5 } };
+    f.page.state.update(s => ({ ...s, rows: [exact, prior] }));
+    await f.fixture.whenStable();
+    expect([...f.element.querySelectorAll('.history-main strong')].map(el => el.textContent))
+      .toEqual(['数值别名 · 无符号整数', 'reading · 单精度']);
+    expect(f.element.querySelector('.history-main span')?.textContent).toBe(exact.state.value);
+    expect(f.element.querySelectorAll('.chart-card')).toHaveLength(1);
+    expect(f.element.querySelector('.chart-card h2')?.textContent).toBe('reading · 单精度');
+    await f.page.refresh(); await f.fixture.whenStable();
+    expect(f.element.querySelector('.chart-card h2')?.textContent).toBe('数值别名');
+    expect(f.history.save).not.toHaveBeenCalled();
+  });
   it('matches same-name sampling controls, filters and chart labels while preserving original keys', async () => {
     const f = await render({ secondField: true });
     const fields = f.data.device.dict[id].displayMetadata.capabilities;

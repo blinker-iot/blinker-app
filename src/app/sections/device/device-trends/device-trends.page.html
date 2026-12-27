@@ -104,13 +104,15 @@
       </p>
     }
     @let series = curves;
+    @let sampleLabel = sampleLabelsFor(display);
     @if (state().rows.length && !series.length) {
       <p class="surface-card exact-only" role="status">已有归档样本。当前读数均为超出安全精度的大整数，以下仅显示原值，不绘制曲线。</p>
     }
     @for (curve of series; track curve.key + ':' + curve.type) {
       <section class="surface-card chart-card" aria-label="有界接收时间曲线">
-        <h2>{{ display(curve) }}</h2><small>{{ reading(curve.type, curve.min) }} ～ {{ reading(curve.type, curve.max) }} · 已读取 {{ curve.dots.length }} 个点</small>
-        <svg viewBox="0 0 300 100" role="img" [attr.aria-label]="display(curve) + '服务器接收时间趋势'">
+        @let title = sampleLabel(curve);
+        <h2>{{ title }}</h2><small>{{ reading(curve.type, curve.min) }} ～ {{ reading(curve.type, curve.max) }} · 已读取 {{ curve.dots.length }} 个点</small>
+        <svg viewBox="0 0 300 100" role="img" [attr.aria-label]="title + '服务器接收时间趋势'">
           @for (path of curve.paths; track $index) { <path [attr.d]="path" /> }
           @for (dot of curve.dots; track $index) { <circle [attr.cx]="dot.x" [attr.cy]="dot.y" r="1.8" /> }
         </svg>
@@ -123,7 +125,7 @@
       </p>
       <section class="surface-card history-list" aria-label="真实归档样本">
         @for (row of state().rows; track row.id) {
-          <article class="history-row"><div class="history-main"><strong>{{ display(row) }}</strong><span>{{ reading(row.type, row.state.value) }}</span></div>
+          <article class="history-row"><div class="history-main"><strong>{{ sampleLabel(row) }}</strong><span>{{ reading(row.type, row.state.value) }}</span></div>
             <time [attr.datetime]="utcDate(row.receivedAt)">{{ localText(row.receivedAt) }}</time>
             <small>服务器接收时间 · 来源：云端实时采样</small>
           </article>

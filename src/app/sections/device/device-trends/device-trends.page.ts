@@ -20,6 +20,7 @@ import { historyFieldLabeler, selectedHistoryField } from '../device-storage/his
 import { historyLinkInfo, StorageFilter, takeHistoryVisit } from '../device-storage/history-navigation';
 
 const DAY = 86400000;
+const SAMPLE_TYPES = ['', '有符号整数', '无符号整数', '单精度', '双精度'];
 const DEFAULT_QUERY = { rangeMs: DAY, key: '', from: 0, to: 0, endInput: '' };
 function accessDenied(error: unknown): boolean {
   return error instanceof GatewayHttpError && [403, 404].includes(error.httpStatus);
@@ -149,6 +150,17 @@ export class DeviceTrendsPage implements OnDestroy {
   labelsFor(options: { key: string; type: number }[]) {
     const label = historyFieldLabeler(options.map(field => ({ key: field.key, label: this.fieldLabel(field) })));
     return (field: { key: string; type: number }) => label(field.key, this.fieldLabel(field));
+  }
+  sampleLabelsFor(display: (field: { key: string; type: number }) => string) {
+    // Filters identify a key. Recorded series also include type, even for
+    // exact integers which only appear in the table and produce no curve.
+    const types = new Map<string, number | 'mixed'>();
+    for (const { key, type } of this.state().rows) {
+      if (!types.has(key)) types.set(key, type);
+      else if (types.get(key) !== type) types.set(key, 'mixed');
+    }
+    return (field: { key: string; type: number }) => types.get(field.key) === 'mixed'
+      ? `${display(field)} · ${SAMPLE_TYPES[field.type]}` : display(field);
   }
   utcDate(at: number): string { return new Date(at).toISOString(); }
   readonly reading = historyReading;
