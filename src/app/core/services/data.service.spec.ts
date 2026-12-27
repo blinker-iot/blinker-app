@@ -1139,6 +1139,44 @@ describe('DataService', () => {
     expect(service.getDevice('device_a')).toBeUndefined();
   });
 
+  it('refreshes a shared card name without replacing live State or restoring command rights', async () => {
+    await service.setAuthData(auth);
+    const id = item.device.logicalDeviceId;
+    const shared = (name: string, revision: number, shareId = item.access.shareId, createdAt = 10) => ({
+      ...item.device, name, tenantId: 'tenant', cloudReachable: false, cloudLastSeenAt: 10,
+      displayMetadata: { logicalDeviceId: id, name, revision, capabilities: [] },
+      share: { shareId, role: 'operator' as const, state: 'active' as const, version: 1, createdAt,
+        commandEndpointKeys: ['power'] },
+    });
+    service.loadGatewayData({ id: auth.uuid } as any, [], [shared('Old', 1)] as any);
+    const card = service.getDevice(id)!;
+    card.data.canCommand = false;
+    service.updateDeviceV2Presence(id, true, 50);
+    const changed = vi.fn();
+    const reloaded = vi.spyOn(service.deviceDataLoader, 'next');
+    const sub = card.subject.subscribe(changed);
+    try {
+      const renamed = shared('New', 2);
+      service.updateReceivedShareCards([renamed] as any);
+      expect(service.getDevice(id)).toBe(card);
+      expect(card.config.customName).toBe('New');
+      expect(card.data).toMatchObject({ canCommand: false, cloudReachable: true, cloudLastSeenAt: 50 });
+      expect(changed).toHaveBeenCalledExactlyOnceWith({ displayMetadata: renamed.displayMetadata });
+      service.updateReceivedShareCards([shared('Older', 1)] as any);
+      service.updateReceivedShareCards([shared('Conflict', 2)] as any);
+      service.updateReceivedShareCards([shared('Retired', 8, 'old-share', 5)] as any);
+      service.updateReceivedShareCards([], [shared('Unconfirmed', 9)] as any);
+      expect(changed).toHaveBeenCalledOnce();
+      expect(reloaded).not.toHaveBeenCalled();
+      expect(card.displayMetadata).toEqual(renamed.displayMetadata);
+      expect(loadDeviceCatalog(scope())?.[0].device.name).toBe('New');
+      const cold = new DataService();
+      await cold.setAuthData(auth);
+      expect(cold.getDevice(id)?.config.customName).toBe('New');
+      expect(cold.getDevice(id)?.data.canCommand).toBe(false);
+    } finally { sub.unsubscribe(); reloaded.mockRestore(); }
+  });
+
   it('keeps the displayed shared name on cold restore when only the older received directory arrives', async () => {
     await service.setAuthData(auth);
     const id = item.device.logicalDeviceId;

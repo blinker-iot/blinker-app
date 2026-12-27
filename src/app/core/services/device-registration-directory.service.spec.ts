@@ -292,6 +292,8 @@ describe('foreground Android lab registration directory', () => {
       cardEditor: { active: () => true, begin, editing, isEditingView: () => true, order: (_: unknown, order: string[]) => order },
     });
     expect(view.deviceDataList).toEqual([cloud]);
+    view.onContextMenu(ble, { preventDefault() {} }, h.data.device.dict[ble]);
+    expect(begin).not.toHaveBeenCalled();
     const route = view.registeredBle(cloud), event = { stopPropagation: vi.fn() };
     view.openRegisteredBle(route, event);
     expect(navigate).toHaveBeenCalledExactlyOnceWith(['/device', ble]);
@@ -302,7 +304,7 @@ describe('foreground Android lab registration directory', () => {
     expect(view.deviceDataList).toEqual(ids);
     expect(view.registeredBle(cloud)).toBeUndefined();
     h.data.device.dict[ble].config.isShared = false;
-    view.onContextMenu(cloud, { preventDefault() {} });
+    view.onContextMenu(cloud, { preventDefault() {} }, h.data.device.dict[cloud]);
     expect(begin).toHaveBeenCalledWith(undefined, ids, cloud);
     editing.mockReturnValue(true);
     expect(view.deviceDataList).toEqual(ids);

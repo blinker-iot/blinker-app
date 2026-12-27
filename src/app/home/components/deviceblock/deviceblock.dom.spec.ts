@@ -682,11 +682,12 @@ describe('device card production template (state/connectivity/image doubles)', (
       fixture.componentRef.setInput('linkedArtwork', { name: '旧灯', image: 'img/legacy-import/devices/ownlight.png' });
       fixture.detectChanges();
       const power = fixture.componentInstance.linkedPower!;
+      const frame = fixture.componentInstance.controlFrame;
       expect(power).toBeDefined();
       const emit = vi.fn();
       fixture.componentInstance.control.subscribe(emit);
       saveHomeCardStyle('classic');
-      fixture.componentInstance.activateControl(power, new Event('click'));
+      fixture.componentInstance.activateControl(power, new Event('click'), frame);
       expect(emit).not.toHaveBeenCalled();
       state.next({ ...state.value, stateFresh: false, fromCache: true });
       fixture.detectChanges();
@@ -924,6 +925,44 @@ describe('device card production template (state/connectivity/image doubles)', (
     expect(emitted).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ value: 35, stateFresh: true }));
   });
 
+  it('releases the gesture as soon as a fitting slider moves into More on resize', () => {
+    let resize!: ResizeObserverCallback;
+    vi.stubGlobal('ResizeObserver', class {
+      constructor(listener: ResizeObserverCallback) { resize = listener; }
+      observe() {}
+      disconnect() {}
+    });
+    fixture.destroy();
+    fixture = TestBed.createComponent(Deviceblock);
+    fixture.componentRef.setInput('device', source());
+    fixture.componentRef.setInput('wide', false);
+    controlFixture();
+    const emitted = vi.fn(), interaction = vi.fn();
+    fixture.componentInstance.control.subscribe(emitted);
+    fixture.componentInstance.interactionChange.subscribe(interaction);
+    const slider = card().querySelector<HTMLInputElement>('input[type=range]')!;
+    pointer(slider, 'pointerdown'); input(30);
+    const target = card();
+    const rect = vi.spyOn(target, 'getBoundingClientRect').mockReturnValue({ width: 168 } as DOMRect);
+    const entry: ResizeObserverEntry = { target, contentRect: target.getBoundingClientRect(),
+      borderBoxSize: [], contentBoxSize: [], devicePixelContentBoxSize: [] };
+    resize([entry], {} as ResizeObserver);
+    expect(fixture.componentInstance.columns).toBe(2);
+    expect(fixture.componentInstance.rangeFits).toBe(true);
+    expect(interaction.mock.calls).toEqual([[true], [false]]);
+    input(35); pointer(slider, 'pointerup');
+    slider.dispatchEvent(new Event('change', { bubbles: true }));
+    expect(emitted).not.toHaveBeenCalled();
+    expect(interaction.mock.calls).toEqual([[true], [false]]);
+    fixture.detectChanges();
+    expect(card().querySelector('input[type=range]')).toBeNull();
+    expect(card().querySelector('.device-metric-more')).not.toBeNull();
+    rect.mockReturnValue({ width: 360 } as DOMRect);
+    resize([entry], {} as ResizeObserver);
+    fixture.detectChanges();
+    expect(card().querySelector<HTMLInputElement>('input[type=range]')?.value).toBe('0');
+  });
+
   it('retains two-column ranges and uses actual visible spans for a mixed row and its More fallback', () => {
     controlFixture();
     fixture.componentRef.setInput('bindings', [controls[0], controls[2]]); fixture.detectChanges();
@@ -962,6 +1001,52 @@ describe('device card production template (state/connectivity/image doubles)', (
     expect(navigate).not.toHaveBeenCalled(); expect(state.value.endpoints[0].value).toBe(false);
     expect((buttons[1] as HTMLButtonElement).textContent?.trim()).toBe('');
     expect((buttons[1] as HTMLButtonElement).getAttribute('aria-label')).toContain('button：执行');
+  });
+
+  it.each(['state', 'route', 'reconnected'] as const)(
+    'does not let an old switch acquire a new witness before repaint on %s', cause => {
+      controlFixture();
+      const emitted = vi.fn();
+      fixture.componentInstance.control.subscribe(emitted);
+      if (cause === 'reconnected') {
+        connectivity.next({ ...connectivity.value, cloudSessionState: 'retrying' });
+        fixture.detectChanges();
+      }
+      const old = card().querySelector<HTMLButtonElement>('button.device-control')!;
+      expect(old.getAttribute('aria-checked')).toBe('false');
+      if (cause === 'state') {
+        state.next({ ...state.value, stateRevision: 2, endpoints: state.value.endpoints.map(field =>
+          field.key === 'power' ? { ...field, value: true } : field) });
+      } else if (cause === 'route') {
+        connectivity.next({ ...connectivity.value, activeTransport: 'lan' });
+      } else {
+        connectivity.next({ ...connectivity.value, cloudSessionState: 'ready' });
+      }
+      old.click();
+      expect(emitted).not.toHaveBeenCalled();
+      fixture.detectChanges();
+      const current = card().querySelector<HTMLButtonElement>('button.device-control')!;
+      expect(current.getAttribute('aria-checked')).toBe(String(cause === 'state'));
+      current.click();
+      expect(emitted).toHaveBeenCalledExactlyOnceWith({ binding: controls[0], manifestFingerprint: 'ab',
+        stateRevision: cause === 'state' ? 2 : 1, stateFresh: true });
+    });
+
+  it('does not begin a range gesture on a replaced reading before the slider repaints', () => {
+    controlFixture();
+    const emitted = vi.fn();
+    fixture.componentInstance.control.subscribe(emitted);
+    const old = card().querySelector<HTMLInputElement>('input[type=range]')!;
+    state.next({ ...state.value, stateRevision: 2, endpoints: state.value.endpoints.map(field =>
+      field.key === 'level' ? { ...field, value: 10 } : field) });
+    pointer(old, 'pointerdown'); input(35); pointer(old, 'pointerup');
+    old.dispatchEvent(new Event('change', { bubbles: true }));
+    expect(emitted).not.toHaveBeenCalled();
+    fixture.detectChanges();
+    const current = card().querySelector<HTMLInputElement>('input[type=range]')!;
+    expect(current.value).toBe('10');
+    pointer(current, 'pointerdown'); input(35); pointer(current, 'pointerup');
+    expect(emitted).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ value: 35, stateRevision: 2 }));
   });
 
   it('renders a visible switch whose accessible state follows actual State rather than a click or ACK', () => {

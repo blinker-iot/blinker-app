@@ -24,6 +24,11 @@ import { canWriteDeviceEndpoint, deviceUiRange, validateDeviceUiControlValue } f
 const classicArtwork = { image: 'img/legacy-import/devices/diyarduino.png' };
 
 type DeviceCardStatus = 'offline' | 'unknown' | 'reachable' | 'ready';
+interface ControlFrame {
+  snapshot?: DeviceUiSnapshot;
+  route: DeviceUiConnectivitySnapshot['activeTransport'];
+  fresh: boolean;
+}
 interface RangeInteraction {
   binding: HomeCardBinding;
   fingerprint: string | null;
@@ -407,14 +412,21 @@ export class Deviceblock implements AfterViewInit {
 
   stopControlEvent(event: Event): void { event.preventDefault(); event.stopPropagation(); }
 
-  activateControl(metric: DeviceCardMetric, event: Event): void {
+  get controlFrame(): ControlFrame {
+    return { snapshot: this.snapshot, route: this.connectivity.activeTransport, fresh: this.canControl };
+  }
+
+  activateControl(metric: DeviceCardMetric, event: Event, frame: ControlFrame): void {
     this.stopControlEvent(event);
-    if (this.classicHome) return;
+    // Never give a button from the previous render a newer State witness.
+    // For toggles that could invert the opposite of what was visible.
+    if (this.destroyed || this.classicHome || frame.snapshot !== this.snapshot
+      || frame.route !== this.connectivity.activeTransport || frame.fresh !== this.canControl) return;
     if (this.editing) { this.configure.emit(metric.key); return; }
     if (!this.canInteract(metric)) return;
-    this.control.emit({ binding: { ...metric.binding }, manifestFingerprint: this.snapshot?.manifestFingerprint ?? null,
-      stateRevision: this.snapshot?.stateRevision ?? null,
-      stateFresh: this.canControl && (metric.mode !== 'toggle' || this.hasToggleValue(metric)) });
+    this.control.emit({ binding: { ...metric.binding }, manifestFingerprint: frame.snapshot?.manifestFingerprint ?? null,
+      stateRevision: frame.snapshot?.stateRevision ?? null,
+      stateFresh: frame.fresh && (metric.mode !== 'toggle' || this.hasToggleValue(metric)) });
   }
 
   rangeLimits(metric: DeviceCardMetric) { return metric.field ? deviceUiRange(metric.field) : undefined; }
@@ -499,7 +511,9 @@ export class Deviceblock implements AfterViewInit {
   }
 
   private startRange(metric: DeviceCardMetric, source: RangeInteraction['source'], event: Event): boolean {
-    if (!this.canInteract(metric) || !this.rangeReady(metric) || !this.rangeFits) return false;
+    if (this.destroyed || !this.canInteract(metric) || !this.rangeReady(metric) || !this.rangeFits
+      || homeCardBindingField(this.snapshot, metric.binding) !== metric.field
+      || !this.visibleMetrics.some(item => item.key === metric.key && item.mode === 'range')) return false;
     if (this.rangeInteraction) return this.rangeInteraction.binding.key === metric.key;
     const value = this.rangeNumber(metric)!;
     const element = event.currentTarget as HTMLInputElement | null;
@@ -553,7 +567,12 @@ export class Deviceblock implements AfterViewInit {
     if (width === this.measuredWidth && minimum === this.tileMinimum) return false;
     this.measuredWidth = width;
     this.tileMinimum = minimum;
-    if (!this.rangeFits) this.cancelRange();
+    // A range can fit on its own but get pushed into More by preceding
+    // controls. Release the parent gesture before its input leaves the DOM.
+    const drag = this.rangeInteraction;
+    if (drag && !this.visibleMetrics.some(item => item.key === drag.binding.key && item.mode === 'range')) {
+      this.cancelRange();
+    }
     return true;
   }
 

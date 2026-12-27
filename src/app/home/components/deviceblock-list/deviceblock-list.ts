@@ -344,7 +344,7 @@ export class DeviceblockListComponent implements AfterViewInit, OnDestroy {
     else this.cardEditor.openSettings(deviceId, key);
   }
 
-  onPress(deviceId: string, event: PointerEvent): void {
+  onPress(deviceId: string, event: PointerEvent, renderedDevice: object): void {
     this.cancelPress();
     if (this.editing || !this.appActive || !this.cardEditor.active()
       || event.isPrimary === false || event.button > 0
@@ -353,6 +353,9 @@ export class DeviceblockListComponent implements AfterViewInit, OnDestroy {
     const timer = setTimeout(() => {
       this.press = undefined;
       if (epoch !== this.dataService.sessionEpoch || account !== this.dataService.auth?.uuid || authority !== API.BASE_URL) return;
+      // Editing deliberately unfolds all cards. Verify the pressed row in the
+      // current projection before exposing that unprojected edit list.
+      if (!this.controlsEnabled || !this.currentCard(deviceId, renderedDevice)) return;
       if (this.cardEditor.begin(this.roomName, this.unprojectedList, deviceId)) {
         this.suppressEditorClickUntil = Date.now() + 350;
         this.suppressNavigationUntil = Number.POSITIVE_INFINITY;
@@ -373,10 +376,12 @@ export class DeviceblockListComponent implements AfterViewInit, OnDestroy {
     this.press = undefined;
   }
 
-  onContextMenu(deviceId: string, event: Event): void {
+  onContextMenu(deviceId: string, event: Event, renderedDevice: object): void {
     event.preventDefault();
     this.cancelPress();
-    if (this.appActive && this.cardEditor.active()) this.cardEditor.begin(this.roomName, this.unprojectedList, deviceId);
+    if ((this.controlsEnabled || this.interactiveEditor) && this.currentCard(deviceId, renderedDevice)) {
+      this.cardEditor.begin(this.roomName, this.unprojectedList, deviceId);
+    }
   }
 
   moveDevice(deviceId: string, delta: number, event: Event): void {

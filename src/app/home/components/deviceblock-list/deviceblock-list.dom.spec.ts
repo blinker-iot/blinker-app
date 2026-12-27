@@ -140,6 +140,33 @@ describe('device list edit interactions (production list template and editor; So
     expect(writes).not.toHaveBeenCalled();
   });
 
+  it.each(['folded', 'replaced'] as const)('does not edit a %s card after pointerdown', async change => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const row = first();
+    const projection = change === 'folded'
+      ? vi.spyOn(fixture.componentInstance, 'deviceDataList', 'get').mockReturnValue(['b']) : undefined;
+    if (change === 'replaced') data.device.dict.a = { ...data.device.dict.a };
+    try {
+      row.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true }));
+      expect(editor.editing()).toBe(false);
+      projection?.mockReturnValue(['a', 'b']);
+      data.deviceDataLoader.next(true);
+      fixture.detectChanges();
+      pointer(first(), 'pointerdown');
+      projection?.mockReturnValue(['b']);
+      if (change === 'replaced') data.device.dict.a = { ...data.device.dict.a };
+      await vi.advanceTimersByTimeAsync(450);
+      expect(editor.editing()).toBe(false);
+      expect(navigate).not.toHaveBeenCalled();
+      expect(writes).not.toHaveBeenCalled();
+    } finally { projection?.mockRestore(); }
+    data.deviceDataLoader.next(true);
+    fixture.detectChanges();
+    first().dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true }));
+    expect(editor.editing()).toBe(true);
+    expect(editor.selectedId()).toBe('a');
+  });
+
   it('opens the shared settings from an edit click and locks drag while the panel is open', () => {
     editor.begin(undefined, ['a', 'b'], 'a'); fixture.detectChanges();
     first().click(); fixture.detectChanges();

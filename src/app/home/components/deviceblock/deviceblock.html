@@ -96,6 +96,7 @@
     </aside>
   } @else if (!classic && !compact && (!cardFace || editing || visibleMetrics.length || hasMore)) {
   @let hint = dataHint;
+  @let frame = controlFrame;
   @if (cardFace && !power && hint?.cached) { <span class="linked-cache">缓存</span> }
   <footer class="device-metrics" [class.stale]="stale"
     [style.grid-template-columns]="'repeat(' + rowColumns + ', minmax(max(44px, 3rem), 1fr))'"
@@ -149,7 +150,7 @@
             (change)="rangeChange(metric, $event)" />
         } @else {
           <button type="button" class="device-range-prepare" [disabled]="!canInteract(metric)"
-            [attr.aria-label]="controlDescription(metric)" (click)="activateControl(metric, $event)">
+          [attr.aria-label]="controlDescription(metric)" (click)="activateControl(metric, $event, frame)">
             <strong>{{ controlFeedback(metric) || '连接调节' }}</strong>
           </button>
         }
@@ -160,7 +161,7 @@
         [attr.aria-checked]="hasToggleValue(metric) && !(power && stale) ? metric.field?.value === true : null"
         [attr.title]="controlDescription(metric)"
         [attr.aria-label]="(power && stale && hasToggleValue(metric) ? '缓存，' : '') + controlDescription(metric)"
-        (click)="activateControl(metric, $event)">
+        (click)="activateControl(metric, $event, frame)">
         <span class="device-control-body device-metric-visual" [class.show-feedback]="!!power && !!controlFeedback(metric)" aria-hidden="true">
           @if (controlFeedback(metric)) {
             <strong class="device-control-feedback">{{ controlFeedback(metric) }}</strong>

@@ -687,7 +687,8 @@ export class DataService {
     const observations = this.latestReceivedGrants([...first, ...rows]);
     this.share = { ...this.share, received: observations.slice(first.length) };
     const replacements = new Map<string, DeviceCatalogItem>();
-    const confirmed = new Set(rows.map(row => row.logicalDeviceId));
+    const confirmed = new Map(rows.map(row => [row.logicalDeviceId, row]));
+    const displays = new Map<string, DeviceDisplayMetadata>();
     const byId = new Map(observations.map(row => [row.logicalDeviceId, row]));
     for (const [id, row] of byId) {
       const card = this.device.dict[id];
@@ -700,6 +701,21 @@ export class DataService {
         !!old.canEditConsole === !!grant.canEditConsole &&
         JSON.stringify(old.commandEndpointKeys) === JSON.stringify(grant.commandEndpointKeys)) {
         card.share = grant;
+        // Display revisions advance independently of grant versions. Only the
+        // confirmed row may rename a card: merging grants can retain a newer
+        // grant while the rest of the row belongs to an earlier share.
+        const source = confirmed.get(id);
+        if (source?.share.shareId === grant.shareId && source.share.role === grant.role
+          && source.share.state === 'active' && 'displayMetadata' in source) {
+          try {
+            const display = parseDeviceDisplayMetadata(source.displayMetadata, id);
+            if (display.name === source.name && (!card.displayMetadata || display.revision > card.displayMetadata.revision)) {
+              card.name = card.config.customName = display.name;
+              card.displayMetadata = display;
+              displays.set(id, display);
+            }
+          } catch { /* Ignore a malformed optional label, as in the full inventory. */ }
+        }
         continue;
       }
       // A first-read-only downgrade to read-only can safely take effect.
@@ -707,17 +723,28 @@ export class DataService {
       if (!confirmed.has(id) && (grant.role === 'operator' || grant.canEditConsole)) continue;
       replacements.set(id, { device: row, state: 'active', shared: true, access: grant });
     }
-    if (!replacements.size) return;
+    if (!replacements.size && !displays.size) return;
     // Keep unrelated shared cards, including those still awaiting confirmation.
     // Only a full inventory can establish ownership for a previously unseen ID.
-    this.applyDeviceInventory([...replacements.values()], false, 'all');
+    if (replacements.size) this.applyDeviceInventory([...replacements.values()], false, 'all');
     const scope = deviceV2AccountCacheScope(this, API.BASE_URL);
     const cached = scope && loadDeviceCatalog(scope);
     if (scope && cached) saveDeviceCatalog(scope, cached.map(row => {
-      const newer = row.shared && replacements.get(row.device.logicalDeviceId);
-      return newer ? this.catalogEntry(newer) : row;
+      if (!row.shared) return row;
+      const id = row.device.logicalDeviceId;
+      const newer = replacements.get(id);
+      if (newer) return this.catalogEntry(newer);
+      const grant = confirmed.get(id)?.share;
+      return displays.has(id) && grant && row.access?.shareId === grant.shareId && row.access.role === grant.role
+        ? this.catalogEntry(row) : row;
     }));
-    this.publishDeviceInventory();
+    const inventory = this.device;
+    for (const [id, displayMetadata] of displays) {
+      if (this.device !== inventory) return;
+      inventory.dict[id]?.subject?.next({ displayMetadata });
+    }
+    // A label refresh is not a new demand for presence subscriptions.
+    if (replacements.size && this.device === inventory) this.publishDeviceInventory();
   }
 
   // The two directories have independent failure modes. A verified revocation
