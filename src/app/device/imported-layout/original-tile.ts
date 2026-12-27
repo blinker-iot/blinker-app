@@ -10,6 +10,8 @@ import { WidgetRangeComponent } from '../layouter2/widgets/widget-range/widget-r
 import { WidgetTextComponent } from '../layouter2/widgets/widget-text/widget-text';
 import { originalSkin, type OriginalWidget } from './imported-document';
 import type { DeviceUiEndpoint } from '../../core/device-v2/device-ui.port';
+import { deviceUiRange } from '../../core/device-v2/endpoint-control';
+import { quantize } from '../v2/widgets/widget-kit';
 import { acceptsOriginalCommand } from './original-binding';
 import { adjacentValue, originalRange } from './original-range';
 import { defaultColor, numeric, rgb, seriesColors, textSize, displayWidgetValue as widgetValue } from './original-widget-values';
@@ -363,8 +365,32 @@ export class OriginalTileComponent implements DoCheck, OnDestroy {
   }
 
   adjust(direction: 1 | -1): void {
-    const next = adjacentValue(Number(this.display.val), this.min, this.step, direction);
+    const next = adjacentValue(this.adjustmentStart(), this.min, this.step, direction);
     this.changeRange(next, true);
+  }
+
+  private adjustmentStart(): number {
+    const current = Number(this.display.val);
+    const field = this.endpoint;
+    if (!this.enabled || this.awaiting || this.binding.draft !== undefined
+      || field?.manifestType !== 3 || field.valueType !== 'number' || field.key !== this.widget.key
+      || current !== this.value || current !== field.value || !Number.isFinite(current)
+      || Math.fround(current) !== current) return current;
+
+    // A coarser imported step can hide multiple device ticks with the same
+    // Float32 encoding. Prove uniqueness on the live grid first.
+    const range = deviceUiRange(field);
+    if (!range || current < range.minimum || current > range.maximum) return current;
+    const { minimum, maximum, step } = range;
+    const candidate = quantize(current, minimum, maximum, step);
+    if (candidate === undefined || Math.fround(candidate) !== current) return current;
+    for (const adjacent of [candidate - step, candidate + step]) {
+      if (adjacent === candidate) return current;
+      const neighbour = quantize(adjacent, minimum, maximum, step);
+      if (neighbour === undefined || neighbour !== candidate && Math.fround(neighbour) === current) return current;
+    }
+    // Real off-grid samples still move to the next tick in the requested direction.
+    return quantize(candidate, this.min, this.max, this.step) === candidate ? candidate : current;
   }
 
   enterNumber(input: HTMLInputElement): void {

@@ -1,6 +1,7 @@
 import { TestBed } from '@angular/core/testing';
 import type { DeviceUiEndpoint } from '../../core/device-v2/device-ui.port';
 import { DeviceV2EndpointKind as Kind, DeviceV2ValueType as Type } from '../../core/protocol/device-v2/types';
+import { decodeStatePageBody, encodeCommandBody } from '../../core/protocol/device-v2/codec';
 import type { OriginalWidget } from './imported-document';
 import { OriginalTileComponent } from './original-tile';
 
@@ -26,9 +27,78 @@ describe('original numeric controls bound to a device', () => {
     const host = fixture.nativeElement as HTMLElement;
     return { fixture, tile, endpoint, command, widget,
       input: () => host.querySelector<HTMLInputElement>('input[type=range],input[type=number]')!,
+      minus: () => host.querySelector<HTMLButtonElement>(
+        '.slider-controls button[aria-label="减小数值"], .number-stepper button[aria-label="减小数值"]')!.click(),
       plus: () => host.querySelector<HTMLButtonElement>(
         '.slider-controls button[aria-label="增大数值"], .number-stepper button[aria-label="增大数值"]')!.click() };
   }
+
+  function liveFloat(sample: number, step = 0.1, type: Type.Float32 | Type.Float64 = Type.Float32): Partial<DeviceUiEndpoint> {
+    const field = { id: 1, key: 'speed', kind: Kind.Property, type, access: 3,
+      constraints: { minimum: 0, maximum: 30, step } };
+    const body = Uint8Array.of(0xa5, 0, 1, 1, 0, 2, 1, 3, 1, 4, ...encodeCommandBody(field, sample));
+    const value = decodeStatePageBody(body, [field]).values['speed'].value;
+    expect(value).toBe(type === Type.Float32 ? Math.fround(sample) : sample);
+    return { ...field.constraints, manifestType: type, valueType: 'number', value };
+  }
+
+  for (const [type, lstyle] of [['ran', 2], ['ran', 3], ['inp', 0]] as const) {
+    it(type + lstyle + ' decrements from a decoded Float32 just above its decimal step', () => {
+      const t = render(type, { lstyle, step: 0.1 }, liveFloat(23.7));
+      t.minus();
+      expect(t.command).toHaveBeenCalledExactlyOnceWith(23.6);
+      expect(t.tile.display.val).toBe(Math.fround(23.7));
+      expect(t.endpoint.value).toBe(Math.fround(23.7));
+    });
+
+    it(type + lstyle + ' increments from a decoded Float32 just below its decimal step', () => {
+      const t = render(type, { lstyle, step: 0.1 }, liveFloat(23.9));
+      t.plus();
+      expect(t.command).toHaveBeenCalledExactlyOnceWith(24);
+      expect(t.tile.display.val).toBe(Math.fround(23.9));
+    });
+  }
+
+  it('keeps real off-grid neighbours and does not reinterpret Float64 or ambiguous device steps', () => {
+    const offGrid = render('ran', { step: 0.1 }, liveFloat(23.75));
+    offGrid.minus(); offGrid.plus();
+    expect(offGrid.command.mock.calls).toEqual([[23.7], [23.8]]);
+    for (const field of [liveFloat(Math.fround(23.7), 0.1, Type.Float64), liveFloat(23.7, 1e-7)]) {
+      const t = render('inp', { step: 0.1 }, field);
+      expect(t.tile.step).toBe(0.1);
+      t.minus();
+      expect(t.command).toHaveBeenCalledExactlyOnceWith(23.7);
+    }
+  });
+
+  it('does not replace a drag draft with the reported Float32 or infer a step from a different source', () => {
+    const t = render('ran', { step: 0.1 }, liveFloat(23.7));
+    t.tile.changeRange(25.2, false);
+    t.minus();
+    expect(t.command).toHaveBeenCalledExactlyOnceWith(25.1);
+    // A drag may return to the same value. It is still a local draft.
+    t.tile.changeRange(Math.fround(23.7), false);
+    t.minus();
+    expect(t.command.mock.calls).toEqual([[25.1], [23.7]]);
+    t.fixture.componentRef.setInput('value', Math.fround(23.9));
+    t.fixture.detectChanges();
+    t.plus();
+    expect(t.command.mock.calls).toEqual([[25.1], [23.7], [23.9]]);
+  });
+
+  it('retains explicit numeric input, custom steps and write restrictions for Float32 controls', () => {
+    const t = render('inp', { step: 0.5 }, liveFloat(23.7));
+    t.minus();
+    expect(t.command).toHaveBeenCalledExactlyOnceWith(23.5);
+    const input = t.input();
+    input.value = '25.5'; input.dispatchEvent(new Event('input'));
+    expect(t.command).toHaveBeenCalledTimes(1);
+    input.dispatchEvent(new Event('change'));
+    expect(t.command.mock.calls).toEqual([[23.5], [25.5]]);
+    const readOnly = render('ran', { step: 0.1 }, { ...liveFloat(23.7), writable: false });
+    readOnly.minus();
+    expect(readOnly.command).not.toHaveBeenCalled();
+  });
 
   for (const type of ['ran', 'inp'] as const) {
     it(type + ' steps once on the live grid and waits for a reading', () => {
