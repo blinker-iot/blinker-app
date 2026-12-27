@@ -33,6 +33,41 @@ describe('QA5 confirmation ownership', () => {
     };
   }
 
+  it.each(['Enter', ' '])('requires two distinct tile activations for %j', key => {
+    const t = create();
+    const press = (repeat: boolean) => t.fixture.nativeElement.dispatchEvent(
+      new KeyboardEvent('keydown', { key, repeat, cancelable: true, bubbles: true }));
+    press(false); press(true);
+    expect(t.fixture.componentInstance.armed()).toBe(true);
+    expect(t.action).not.toHaveBeenCalled();
+    t.fixture.nativeElement.dispatchEvent(new KeyboardEvent('keyup', { key }));
+    press(false);
+    expect(t.action).toHaveBeenCalledExactlyOnceWith({ kind: 'toggle', value: true });
+  });
+
+  it('keeps native button activation but prevents Enter auto-repeat from confirming a toggle', () => {
+    const t = create('toggle');
+    const button = t.fixture.nativeElement.querySelector('button.sw') as HTMLButtonElement;
+    const press = (repeat: boolean) => {
+      // The DOM test host does not synthesize the browser default click.
+      if (button.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', repeat, cancelable: true }))) button.click();
+    };
+    press(false); press(true);
+    expect(t.action).not.toHaveBeenCalled();
+    expect(button.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab', cancelable: true }))).toBe(true);
+    press(false);
+    expect(t.action).toHaveBeenCalledExactlyOnceWith({ kind: 'toggle', value: true });
+  });
+
+  it('executes the slide keyboard shortcut only once per key press', () => {
+    const fixture = TestBed.createComponent(SlideWidgetComponent), action = vi.fn();
+    fixture.componentRef.setInput('card', card('slide')); fixture.detectChanges();
+    fixture.componentInstance.act.subscribe(action);
+    const knob = fixture.nativeElement.querySelector('.slide-knob') as HTMLElement;
+    for (const repeat of [false, true]) knob.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', repeat }));
+    expect(action).toHaveBeenCalledExactlyOnceWith({ kind: 'toggle', value: true });
+  });
+
   it.each(['tile', 'toggle'] as const)('requires fresh %s confirmation when a new State reverses the intended operation', variant => {
     const t = create(variant), original = structuredClone(t.model);
     t.click(); expect(t.fixture.componentInstance.armed()).toBe(true); expect(t.action).not.toHaveBeenCalled();

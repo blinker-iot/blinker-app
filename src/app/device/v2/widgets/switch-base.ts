@@ -34,6 +34,12 @@ export abstract class SwitchWidgetBase extends WidgetBase implements OnChanges, 
     this.syncConfirmation();
   }
 
+  // A held key is one activation, never the second confirmation.
+  keyToggle(event: Event, confirmed = false): void {
+    event.preventDefault();
+    if (!(event as KeyboardEvent).repeat) this.toggle(!this.on, confirmed);
+  }
+
   // With `confirm`, the first tap arms the switch and a second one within the window sends.
   toggle(next = !this.on, confirmed = false): void {
     this.syncConfirmation();

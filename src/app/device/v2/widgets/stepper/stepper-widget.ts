@@ -65,8 +65,11 @@ export class StepperWidgetComponent extends RangeWidgetBase implements OnDestroy
     // A pending command can briefly disable the card. Keep its feedback,
     // but stop active gestures and discard input when control is revoked.
     if (rebound || this.inputBlocked) this.cancelNumber();
-    if (rebound || this.readOnly || !this.card.field.writable || this.card.controlAvailable === false || (this.dragging && this.card.disabled)) {
-      this.resetInput();
+    const retire = rebound || this.readOnly || !this.card.field.writable || this.card.controlAvailable === false
+      || (this.dragging && this.card.disabled);
+    if (retire) this.resetInput();
+    // A rejected or unconfirmed send retires its feedback, not the user's draft.
+    if (retire || this.card.error) {
       clearTimeout(this.sentTimer);
       this.sentTimer = undefined;
       this.sent.set(false);
@@ -197,10 +200,10 @@ export class StepperWidgetComponent extends RangeWidgetBase implements OnDestroy
     }
     const value = this.value;
     if (quantize(value, this.min, this.max, this.step) !== value) return;
-    this.act.emit({ kind: 'range', value });
     this.sent.set(true);
     clearTimeout(this.sentTimer);
     this.sentTimer = setTimeout(() => this.sent.set(false), SENT_MS);
+    this.act.emit({ kind: 'range', value });
   }
 
   protected override settle(startValue: number): void {

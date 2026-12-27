@@ -721,7 +721,17 @@ export class DeviceV2Page implements OnInit, OnChanges, OnDestroy {
 
   onPanelAction(action: PanelAction): void {
     if (this.panelEditSession) return;
-    const { field, value } = action;
+    const { field, value, rendered } = action;
+    // The port can publish a new reading or reconnect before the panel repaints.
+    // Never reinterpret the old button in the new session, or queue a second tap.
+    if (rendered) {
+      if (rendered.scope !== this.controlScope) return;
+      if ((action.kind === 'toggle' || action.kind === 'invoke') && this.pending.has(field.key)) return;
+      if (action.kind === 'toggle') {
+        const current = this.endpointsByKey.get(field.key);
+        if (!current || rendered.on !== (this.value(current) === true)) return;
+      }
+    }
 
     // A Hold release belongs to the original command lifetime, not just a key
     // which a newly selected device or carrier happens to expose as well.
@@ -730,17 +740,18 @@ export class DeviceV2Page implements OnInit, OnChanges, OnDestroy {
 
     if (!this.allowedEndpoint(field)) return;
 
-    if (action.kind === 'invoke') void this.execute(field);
+    const scope = action.hold?.target.scope ?? rendered?.scope;
+    if (action.kind === 'invoke') void this.execute(field, action.widgetId, scope);
 
-    else if (action.kind === 'commit') void this.commit(field, action.widgetId);
-    else if (action.kind === 'toggle' && typeof value === 'boolean') void this.send(field, value, action.hold?.target.scope, action.widgetId);
-    else if (action.kind === 'range' && typeof value === 'number' && Number.isFinite(value)) void this.send(field, value, undefined, action.widgetId);
+    else if (action.kind === 'commit') void this.commit(field, action.widgetId, scope);
+    else if (action.kind === 'toggle' && typeof value === 'boolean') void this.send(field, value, scope, action.widgetId);
+    else if (action.kind === 'range' && typeof value === 'number' && Number.isFinite(value)) void this.send(field, value, scope, action.widgetId);
     else if (action.kind === 'select' && typeof value === 'string') {
       const current = this.endpointsByKey.get(field.key);
       if (!this.canControl || !current || current.id !== field.id || current.role !== field.role
         || current.valueType !== 'text' || field.valueType !== 'text' || !this.allowedEndpoint(current)
         || !current.choices?.includes(value)) return;
-      void this.send(current, value, undefined, action.widgetId);
+      void this.send(current, value, scope, action.widgetId);
     }
     else if (action.kind === 'draft' && typeof value === 'string') {
       const current = this.endpointsByKey.get(field.key);
@@ -914,11 +925,11 @@ export class DeviceV2Page implements OnInit, OnChanges, OnDestroy {
       && this.value(current) === current.value ? MATCHED_STATE : error;
   }
 
-  async execute(field: DeviceUiEndpoint): Promise<void> {
-    await this.send(field, field.valueType === 'null' ? null : true);
+  async execute(field: DeviceUiEndpoint, widgetId?: string, scope?: string): Promise<void> {
+    await this.send(field, field.valueType === 'null' ? null : true, scope, widgetId);
   }
 
-  async commit(field: DeviceUiEndpoint, widgetId?: string): Promise<void> {
+  async commit(field: DeviceUiEndpoint, widgetId?: string, scope?: string): Promise<void> {
     const current = this.endpointsByKey.get(field.key);
     if (!this.canControl || !current || current.id !== field.id || current.role !== field.role
       || current.valueType !== field.valueType || !this.allowedEndpoint(current)) return;
@@ -932,7 +943,7 @@ export class DeviceV2Page implements OnInit, OnChanges, OnDestroy {
       this.setFieldError(field.key, '请选择设备支持的选项');
       return;
     }
-    await this.send(current, value, undefined, widgetId);
+    await this.send(current, value, scope, widgetId);
   }
 
   retry(): void {
@@ -1914,7 +1925,8 @@ export class DeviceV2Page implements OnInit, OnChanges, OnDestroy {
     const current = this.endpointsByKey.get(field.key);
     if (this.panelEditSession || controlScope !== undefined && controlScope !== this.controlScope
       || !this.allowedEndpoint(field) || !this.logicalDeviceId || !this.canControl
-      || !current || current.id !== field.id || current.valueType !== field.valueType || current.role !== field.role) {
+      || !current || !this.allowedEndpoint(current) || current.id !== field.id
+      || current.valueType !== field.valueType || current.role !== field.role) {
       queuedTiming?.finish('cancelled', { queueMs: queuedTiming.elapsed() });
       if (queuedTiming) this.commandTimings.delete(queuedTiming);
       return;

@@ -19,6 +19,7 @@ import { EndpointHistory } from '../../core/device-v2/endpoint-history';
 import { DeviceUiConnectionScope } from '../../core/device-v2/connection-scope';
 import { EndpointCommandGate } from '../../core/device-v2/endpoint-control';
 import { DeviceV2Page } from './device-v2.page';
+import { PageLayoutPanelComponent } from './panel/page-layout-panel';
 import { SessionLayoutPreviews } from './session-layout-previews';
 import { installConsole, installedConsoleRevision } from '../../core/services/device-console.service';
 import { clientTimings } from '../../core/device-v2/client-timings';
@@ -206,6 +207,115 @@ function harness(
 }
 
 describe('DeviceV2Page UI port lifecycle', () => {
+  function bindPanel(page: DeviceV2Page): PageLayoutPanelComponent {
+    const panel = new PageLayoutPanelComponent();
+    panel.interactive = true;
+    panel.action.subscribe(action => page.onPanelAction(action));
+    return panel;
+  }
+
+  it('rejects the old switch value before repaint and ignores a second tap before pending paints', async () => {
+    const { page, state, port } = harness();
+    try {
+      await vi.waitFor(() => expect(page.canControl).toBe(true));
+      const panel = bindPanel(page);
+      const old = page.panelCards.find(c => c.field.key === 'power')!;
+      expect(old.value).toBe(false);
+      state.next({ ...snapshot(true), stateRevision: 8 });
+      panel.emit(old, { kind: 'toggle', value: true });
+      expect(port.sendCommand).not.toHaveBeenCalled();
+      const fresh = page.panelCards.find(c => c.field.key === 'power')!;
+      panel.emit(fresh, { kind: 'toggle', value: false });
+      panel.emit(fresh, { kind: 'toggle', value: false });
+      await vi.waitFor(() => expect(page.pending.size).toBe(0));
+      expect(port.sendCommand).toHaveBeenCalledExactlyOnceWith(logicalDeviceId, 'power', false);
+    } finally { page.ngOnDestroy(); }
+  });
+
+  it.each(['carrier', 'reconnect', 'freshness'] as const)(
+    'never carries a rendered control across a %s round trip before repaint', async boundary => {
+      const { page, state, port, connectivity } = harness();
+      try {
+        await vi.waitFor(() => expect(page.canControl).toBe(true));
+        const panel = bindPanel(page);
+        const previous = page.panelCards;
+        if (boundary === 'carrier') {
+          connectivity.next({ ...connectivity.value, activeTransport: 'cloud' });
+          connectivity.next({ ...connectivity.value, activeTransport: 'ble' });
+        } else if (boundary === 'reconnect') {
+          port.connectionState.next('retrying'); port.connectionState.next('ready');
+        } else {
+          state.next({ ...state.value, stateFresh: false }); state.next({ ...state.value, stateFresh: true });
+        }
+        expect(page.canControl).toBe(true);
+        panel.emit(previous.find(c => c.field.key === 'level')!, { kind: 'range', value: 40 });
+        panel.emit(previous.find(c => c.field.key === 'restart')!, { kind: 'invoke' });
+        panel.emit(previous.find(c => c.field.key === 'power')!, { kind: 'toggle', value: true });
+        expect(port.sendCommand).not.toHaveBeenCalled();
+        panel.emit(page.panelCards.find(c => c.field.key === 'level')!, { kind: 'range', value: 45 });
+        expect(port.sendCommand).toHaveBeenCalledExactlyOnceWith(logicalDeviceId, 'level', 45);
+      } finally { page.ngOnDestroy(); }
+    });
+
+  it('drops a queued slider release after a freshness round trip even if the first command is confirmed', async () => {
+    const { page, state, port } = harness();
+    try {
+      await vi.waitFor(() => expect(page.canControl).toBe(true));
+      const panel = bindPanel(page);
+      const card = page.panelCards.find(c => c.field.key === 'level')!;
+      let finish!: () => void;
+      port.sendCommand.mockImplementationOnce(() => new Promise<void>(resolve => { finish = resolve; }));
+      const first = page.send(card.field, 25);
+      panel.emit(card, { kind: 'range', value: 40 });
+      state.next({ ...state.value, stateFresh: false });
+      state.next({ ...state.value, stateFresh: true });
+      expect(page.canControl).toBe(true);
+      finish(); await first;
+      expect(page.pending.size).toBe(0);
+      expect(port.sendCommand).toHaveBeenCalledExactlyOnceWith(logicalDeviceId, 'level', 25);
+    } finally { page.ngOnDestroy(); }
+  });
+
+  it('attaches an unknown action outcome only to the button that was pressed', async () => {
+    const { page, state, port } = harness();
+    try {
+      await vi.waitFor(() => expect(page.canControl).toBe(true));
+      const panel = bindPanel(page);
+      page.layout = { ...generateDefaultPageLayout(state.value), widgets: [
+        { widgetId: 'first', type: 'button', endpointKey: 'restart', grid: { x: 0, y: 0, width: 4, height: 2 } },
+        { widgetId: 'second', type: 'button', endpointKey: 'restart', grid: { x: 4, y: 0, width: 4, height: 2 } },
+      ] };
+      port.sendCommand.mockRejectedValueOnce({ code: 'DEVICE_V2_COMMAND_OUTCOME_UNKNOWN' });
+      panel.emit(page.panelCards[1], { kind: 'invoke' });
+      await vi.waitFor(() => expect(page.pending.size).toBe(0));
+      expect(port.sendCommand).toHaveBeenCalledExactlyOnceWith(logicalDeviceId, 'restart', null);
+      expect(page.panelCards[0].error).toBe('');
+      expect(page.panelCards[1].error).toContain('勿重复操作');
+    } finally { page.ngOnDestroy(); }
+  });
+
+  it('rechecks the current endpoint on dispatch and when a confirmed command drains its queue', async () => {
+    const { page, state, port } = harness();
+    try {
+      await vi.waitFor(() => expect(page.canControl).toBe(true));
+      const panel = bindPanel(page);
+      const old = page.panelCards.find(c => c.field.key === 'level')!;
+      let finish!: () => void;
+      port.sendCommand.mockImplementationOnce(() => new Promise<void>(resolve => { finish = resolve; }));
+      const first = page.send(old.field, 25);
+      panel.emit(old, { kind: 'range', value: 40 });
+      const next = snapshot();
+      next.endpoints[1].writable = false;
+      state.next(next);
+      expect(old.field.writable).toBe(true);
+      expect(page.canControl).toBe(true);
+      finish(); await first;
+      expect(page.pending.size).toBe(0);
+      panel.emit(old, { kind: 'range', value: 50 });
+      expect(port.sendCommand).toHaveBeenCalledExactlyOnceWith(logicalDeviceId, 'level', 25);
+    } finally { page.ngOnDestroy(); }
+  });
+
   it('projects only unique readable numeric series on the active device and current account', () => {
     const context = previewContext();
     const snap = snapshot();

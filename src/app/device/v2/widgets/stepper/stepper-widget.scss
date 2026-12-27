@@ -152,7 +152,7 @@
   small { color: var(--ui-muted); font-size: 12px; }
 }
 
-// Send key of an action stepper: a round accent key, a check once sent.
+// The local press has no execution receipt. Keep the arrow even after pending clears.
 .ns-go {
   flex: none;
   display: grid;
@@ -166,6 +166,7 @@
   color: var(--ui-on-accent);
   transition: transform 0.15s, background-color 0.25s;
 
+  &.sent:not(:disabled) { transform: scale(0.96); }
   &:active { transform: scale(0.92); }
   &:disabled { opacity: 0.5; cursor: default; }
 

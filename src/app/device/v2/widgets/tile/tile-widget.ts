@@ -20,8 +20,8 @@ import { SwitchWidgetBase } from '../switch-base';
     '[class.on]': 'on',
     '[class.wide]': 'rows === 1',
     '(click)': 'toggle()',
-    '(keydown.enter)': 'toggle()',
-    '(keydown.space)': '$event.preventDefault(); toggle()',
+    '(keydown.enter)': 'keyToggle($event)',
+    '(keydown.space)': 'keyToggle($event)',
   },
 })
 export class TileWidgetComponent extends SwitchWidgetBase {

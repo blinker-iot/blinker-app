@@ -52,6 +52,34 @@ describe('UI3 Keys and Levels touch presentation preserves existing actions', ()
     expect(card).toEqual(saved);
   });
 
+  it.each(['error', 'scope', 'choices', 'permission'] as const)(
+    'shows only the local key press until a change in %s', boundary => {
+      const fixture = TestBed.createComponent(KeysWidgetComponent);
+      const card = { ...keysCard(2), controlScope: 'A', controlAvailable: true };
+      const update = (next: PanelCard) => { fixture.componentRef.setInput('card', next); fixture.detectChanges(); };
+      const action = vi.fn();
+      fixture.componentInstance.act.subscribe(action);
+      update(card);
+      fixture.nativeElement.querySelector('button').click();
+      update({ ...card, disabled: true });
+      expect(fixture.nativeElement.textContent).toContain('刚按下 开灯');
+      expect(fixture.nativeElement.textContent).not.toContain('已发送');
+      if (boundary === 'error') update({ ...card, error: '操作结果尚未确认' });
+      if (boundary === 'scope') update({ ...card, controlScope: 'B' });
+      if (boundary === 'choices') {
+        update({ ...card, field: { ...card.field, choices: ['关灯'] } });
+        fixture.componentInstance.press('开灯');
+      }
+      if (boundary === 'permission') {
+        update({ ...card, controlAvailable: false });
+        expect(fixture.nativeElement.querySelector('button').disabled).toBe(true);
+        fixture.componentInstance.press('开灯');
+      }
+      expect(fixture.componentInstance.sent()).toBeNull();
+      expect(fixture.nativeElement.querySelector('.hd-v')).toBeNull();
+      expect(action).toHaveBeenCalledExactlyOnceWith({ kind: 'select', value: '开灯' });
+    });
+
   it('preserves Keys row distribution without changing saved coordinates', () => {
     const fixture = TestBed.createComponent(KeysWidgetComponent);
     const card = keysCard(3);

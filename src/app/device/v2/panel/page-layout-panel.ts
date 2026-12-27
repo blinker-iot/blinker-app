@@ -30,8 +30,14 @@ export class PageLayoutPanelComponent {
   }
 
   emit(card: PanelCard, act: WidgetAct): void {
+    if (!this.interactive) return;
     const target = act.hold?.target;
-    if (this.interactive) this.action.emit({ ...act, field: target?.field ?? card.field,
-      widgetId: target?.widgetId ?? card.widget.widgetId });
+    const action: PanelAction = { ...act, field: target?.field ?? card.field,
+      widgetId: target?.widgetId ?? card.widget.widgetId };
+    if (!target && card.controlScope !== undefined) {
+      action.rendered = { scope: card.controlScope };
+      if (act.kind === 'toggle') action.rendered.on = card.value === true;
+    }
+    this.action.emit(action);
   }
 }

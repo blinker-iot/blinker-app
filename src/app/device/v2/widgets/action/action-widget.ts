@@ -10,6 +10,8 @@ const COOLDOWN_MS = 650;
 
 interface PendingHold {
   binding: string;
+  key?: string;
+  pointerId?: number;
   timer?: ReturnType<typeof setTimeout>;
 }
 
@@ -75,7 +77,23 @@ export class ActionWidgetComponent extends WidgetBase implements OnChanges, OnDe
       return;
     }
     event.preventDefault();
-    const hold: PendingHold = { binding: this.controlBinding };
+    this.beginHold({ binding: this.controlBinding, pointerId: event.pointerId });
+  }
+
+  keyDown(event: KeyboardEvent): void {
+    if (event.key === 'Escape') { this.cancelPress(); return; }
+    if (event.key !== 'Enter' && event.key !== ' ') return;
+    if (!this.options.hold && !event.repeat) return;
+    event.preventDefault();
+    if (event.repeat || event.isComposing || this.hold || this.blocked || this.cooling()) return;
+    this.beginHold({ binding: this.controlBinding, key: event.key });
+  }
+
+  keyUp(event: KeyboardEvent): void {
+    if (this.hold?.key === event.key) this.holdEnd();
+  }
+
+  private beginHold(hold: PendingHold): void {
     this.hold = hold;
     this.holding.set(true);
     hold.timer = setTimeout(() => {
@@ -85,15 +103,16 @@ export class ActionWidgetComponent extends WidgetBase implements OnChanges, OnDe
     }, HOLD_MS);
   }
 
-  holdEnd(): void {
+  holdEnd(event?: PointerEvent): void {
+    if (event && this.hold && (this.hold.key !== undefined || event.pointerId !== this.hold.pointerId)) return;
     clearTimeout(this.hold?.timer);
     this.hold = undefined;
     this.holding.set(false);
   }
 
-  cancelPress(): void {
+  cancelPress(event?: PointerEvent): void {
     this.tapBinding = undefined;
-    this.holdEnd();
+    this.holdEnd(event);
   }
 
   private run(): void {

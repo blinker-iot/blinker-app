@@ -64,7 +64,10 @@ export abstract class RangeWidgetBase extends WidgetBase implements OnChanges, O
 
     if (reported !== this.reported) {
       this.reported = reported;
-
+      // A new report supersedes the previous submitted preview, even when
+      // another drag currently owns the thumb.
+      clearTimeout(this.timer);
+      this.timer = undefined;
       if (!this.dragging) this.local.set(null);
     }
 
@@ -88,7 +91,10 @@ export abstract class RangeWidgetBase extends WidgetBase implements OnChanges, O
 
     clearTimeout(this.timer);
 
-    this.timer = setTimeout(() => this.setLocal(null), SETTLE_MS);
+    this.timer = setTimeout(() => {
+      this.timer = undefined;
+      if (!this.dragging) this.setLocal(null);
+    }, SETTLE_MS);
 
     this.act.emit({ kind: 'range', value });
   }
@@ -124,7 +130,8 @@ export abstract class RangeWidgetBase extends WidgetBase implements OnChanges, O
 
     const element = event.currentTarget as HTMLElement;
 
-    element.setPointerCapture(event.pointerId);
+    try { element.setPointerCapture(event.pointerId); }
+    catch { return; }
 
     this.dragging = true;
 
@@ -250,7 +257,9 @@ export abstract class RangeWidgetBase extends WidgetBase implements OnChanges, O
   protected discardInteraction(local: number | null): void {
     if (!this.dragging) return;
     this.dragging = false;
-    this.setLocal(local);
+    // Never restore an expired or superseded optimistic value. Action
+    // steppers instead have an unsent draft with no settlement deadline.
+    this.setLocal(this.card.field.role === 'action' || this.timer !== undefined ? local : null);
   }
 
   private setLocal(value: number | null): void {

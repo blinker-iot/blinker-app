@@ -1,7 +1,8 @@
 @if (shape === 'card') {
   <button type="button" class="op" [class.run]="active" [class.holding]="holding()"
     [attr.aria-label]="title + '，' + caption" [disabled]="blocked" [attr.data-press]="options.hold ? '' : null" (click)="tap($event)"
-    (pointerdown)="holdStart($event)" (pointerup)="holdEnd()" (pointerleave)="holdEnd()" (pointercancel)="cancelPress()"
+    (pointerdown)="holdStart($event)" (pointerup)="holdEnd($event)" (pointerleave)="holdEnd($event)" (pointercancel)="cancelPress($event)"
+    (keydown)="keyDown($event)" (keyup)="keyUp($event)" (blur)="cancelPress()"
     (contextmenu)="$event.preventDefault()">
     <span class="op-chip"><app-ui-icon [name]="icon" /></span>
     <span class="op-copy">
@@ -13,8 +14,9 @@
   </button>
 } @else {
   <button type="button" class="act" [class.run]="active" [class.holding]="holding()"
-    [attr.aria-label]="title" [disabled]="blocked" [attr.data-press]="options.hold ? '' : null" (click)="tap($event)"
-    (pointerdown)="holdStart($event)" (pointerup)="holdEnd()" (pointerleave)="holdEnd()" (pointercancel)="cancelPress()"
+    [attr.aria-label]="options.hold ? title + '，' + caption : title" [disabled]="blocked" [attr.data-press]="options.hold ? '' : null" (click)="tap($event)"
+    (pointerdown)="holdStart($event)" (pointerup)="holdEnd($event)" (pointerleave)="holdEnd($event)" (pointercancel)="cancelPress($event)"
+    (keydown)="keyDown($event)" (keyup)="keyUp($event)" (blur)="cancelPress()"
     (contextmenu)="$event.preventDefault()">
     <app-ui-icon [name]="icon" />
   </button>

@@ -13,7 +13,7 @@
   <span class="slide-knob" role="switch" [attr.tabindex]="inputBlocked ? -1 : 0" [attr.aria-disabled]="inputBlocked"
     [attr.aria-checked]="on" [attr.aria-label]="title"
     (pointerdown)="start($event)" (pointermove)="move($event)" (pointerup)="end($event)" (pointercancel)="cancel($event)" (lostpointercapture)="cancel($event)"
-    (keydown.enter)="toggle(!on, true)" (keydown.space)="$event.preventDefault(); toggle(!on, true)">
+    (keydown.enter)="keyToggle($event, true)" (keydown.space)="keyToggle($event, true)">
     <app-ui-icon name="chevron" [class.flip]="on" />
   </span>
 </div>

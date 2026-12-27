@@ -153,6 +153,20 @@ describe('QA5 stepper draft binding', () => {
     vi.advanceTimersByTime(1600); expect(t.component.value).toBe(55); expect(t.action).not.toHaveBeenCalled();
   });
 
+  it.each(['指令发送失败', '操作结果尚未确认'])('retires the check on %s without losing the draft', error => {
+    const t = create();
+    t.nudge(); t.send();
+    expect(t.component.sent()).toBe(true);
+    expect(t.fixture.nativeElement.querySelector('.ns-go app-ui-icon').getAttribute('name')).toBe('arrow');
+    t.update({ ...t.model, error });
+    expect(t.component.sent()).toBe(false);
+    expect(t.fixture.nativeElement.querySelector('.ns-go.sent')).toBeNull();
+    t.update({ ...t.model, error: '' });
+    expect(t.component.sent()).toBe(false);
+    expect(t.component.value).toBe(41);
+    expect(t.action).toHaveBeenCalledExactlyOnceWith({ kind: 'range', value: 41 });
+  });
+
   it('clears sent feedback on rebinding without leaking its old timeout', () => {
     const t = create(); t.send(); expect(t.component.sent()).toBe(true); vi.advanceTimersByTime(400);
     t.update(rebound(t.model)); expect(t.component.sent()).toBe(false); expect(t.action).toHaveBeenCalledTimes(1);

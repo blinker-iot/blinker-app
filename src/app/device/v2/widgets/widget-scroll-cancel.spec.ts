@@ -140,6 +140,45 @@ describe('QA5 scroll cancellation preserves explicit control actions', () => {
     expect(action).toHaveBeenCalledExactlyOnceWith({ kind: 'range', value: 80 });
   });
 
+  it.each(['release', 'cancel', 'report-cancel'] as const)(
+    'keeps the second drag independent of the previous preview on %s', end => {
+      vi.useFakeTimers();
+      const { fixture, action, card } = setup('gradient');
+      const component = fixture.componentInstance as GradientWidgetComponent;
+      const track = target(fixture.nativeElement.querySelector('.gs-track'));
+      pointer(track, 'pointerdown', 75); pointer(track, 'pointerup', 75);
+      vi.advanceTimersByTime(1000);
+      pointer(track, 'pointerdown', 60, 50, 8);
+      if (end === 'report-cancel') {
+        fixture.componentRef.setInput('card', { ...card, value: 74 });
+        fixture.detectChanges();
+      } else vi.advanceTimersByTime(500);
+      expect(component.value).toBe(60);
+      if (end !== 'release') pointer(track, 'pointercancel', 60, 50, 8);
+      pointer(track, 'pointerup', 60, 50, 8);
+      expect(action.mock.calls.map(([act]) => act.value)).toEqual(end === 'release' ? [75, 60] : [75]);
+      expect(component.value).toBe(end === 'release' ? 60 : end === 'report-cancel' ? 74 : 40);
+      vi.advanceTimersByTime(1500);
+      expect(component.value).toBe(end === 'report-cancel' ? 74 : 40);
+    });
+
+  it.each([['gradient', '.gs-track'], ['level', '.lvl-track']] as const)(
+    'retires the %s drag if capture fails or is lost, without swallowing the next drag', (kind, selector) => {
+      const { fixture, action } = setup(kind);
+      const track = target(fixture.nativeElement.querySelector(selector));
+      vi.mocked(track.setPointerCapture).mockImplementationOnce(() => { throw new Error('cancelled'); });
+      pointer(track, 'pointerdown', 80, 20);
+      pointer(track, 'pointerup', 80, 20);
+      pointer(track, 'pointerdown', 80, 20, 8);
+      pointer(track, 'lostpointercapture', 80, 20, 8);
+      pointer(track, 'pointerup', 80, 20, 8);
+      expect(action).not.toHaveBeenCalled();
+      expect((fixture.componentInstance as GradientWidgetComponent).local()).toBeNull();
+      pointer(track, 'pointerdown', 65, 35, 9);
+      pointer(track, 'pointerup', 65, 35, 9);
+      expect(action).toHaveBeenCalledExactlyOnceWith({ kind: 'range', value: 65 });
+    });
+
   it('retains submitted feedback while pending but clears the preview if control is lost', () => {
     const { fixture, action, card } = setup('gradient');
     const component = fixture.componentInstance as GradientWidgetComponent;
