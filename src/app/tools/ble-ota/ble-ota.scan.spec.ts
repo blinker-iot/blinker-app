@@ -7,7 +7,8 @@ import { bleScanner } from '../../core/bluetooth/scan';
 import { BleOtaPage } from './ble-ota.page';
 import {
   BLE_OTA_COMMAND_CHARACTERISTIC_UUID, BLE_OTA_FIRMWARE_CHARACTERISTIC_UUID, BLE_OTA_SERVICE_UUID,
-  OTA_ACK_SIGNATURE_ERROR, OTA_COMMAND_ACK, OTA_COMMAND_START_FLASH, OTA_COMMAND_STOP,
+  OTA_ACK_CRC_ERROR, OTA_ACK_INDEX_ERROR, OTA_ACK_SIGNATURE_ERROR, OTA_COMMAND_ACK,
+  OTA_COMMAND_START_FLASH, OTA_COMMAND_STOP, OTA_SECTOR_SIZE,
   buildCommandFrame, bytesToDataView,
 } from '../ota/ota-protocol';
 
@@ -271,7 +272,13 @@ describe('BLE OTA transfer outcome on the real page', () => {
     vi.restoreAllMocks();
   });
 
-  async function transfer() {
+  type Respond = (status?: number, expected?: number) => void;
+  async function transfer(options: {
+    packet?: (value: DataView, respond: Respond) => void | Promise<void>;
+    size?: number;
+    mtu?: number;
+    stopWrite?: Promise<void>;
+  } = {}) {
     const commands: number[] = [];
     const stopped = deferred<void>();
     const notify = new Map<string, (value: DataView) => void>();
@@ -283,7 +290,7 @@ describe('BLE OTA transfer outcome on the real page', () => {
     vi.spyOn(BleClient, 'isEnabled').mockResolvedValue(true);
     vi.spyOn(BleClient, 'connect').mockImplementation(async (_id, onDisconnect) => { disconnected = onDisconnect!; });
     vi.spyOn(BleClient, 'requestConnectionPriority').mockResolvedValue(undefined);
-    vi.spyOn(BleClient, 'getMtu').mockResolvedValue(23);
+    vi.spyOn(BleClient, 'getMtu').mockResolvedValue(options.mtu ?? 23);
     vi.spyOn(BleClient, 'startNotifications').mockImplementation(async (_id, _service, uuid, fn) => {
       notify.set(uuid, fn);
     });
@@ -291,20 +298,213 @@ describe('BLE OTA transfer outcome on the real page', () => {
     vi.spyOn(BleClient, 'disconnect').mockResolvedValue(undefined);
     vi.spyOn(BleClient, 'writeWithoutResponse').mockImplementation(async (_id, _service, uuid, value) => {
       if (uuid === BLE_OTA_FIRMWARE_CHARACTERISTIC_UUID) {
-        notify.get(uuid)!(bytesToDataView(buildCommandFrame(0, 0)));
+        const index = value.getUint16(0, true);
+        const respond: Respond = (status = 0, expected = 0) =>
+          notify.get(uuid)!(bytesToDataView(buildCommandFrame(index, status + (expected << 16))));
+        if (options.packet) return options.packet(value, respond);
+        if (value.getUint8(2) === 0xff) respond();
         return;
       }
       const id = value.getUint16(0, true);
       commands.push(id);
-      if (id === OTA_COMMAND_STOP) stopped.resolve();
-      else reply(id);
+      if (id === OTA_COMMAND_STOP) {
+        stopped.resolve();
+        return options.stopWrite;
+      }
+      reply(id);
     });
     const f = await render();
     f.page.selectDevice({ deviceId: 'board', lastSeen: 0 });
-    f.page.firmwareFile = new File([new Uint8Array([1, 2])], 'demo.bin');
+    f.page.firmwareFile = new File([new Uint8Array(options.size ?? 2)], 'demo.bin');
+    // Assigning fields directly does not dirty a zoneless fixture as the
+    // real file-input change handler does. Render the new @if branch first.
+    f.fixture.changeDetectorRef.markForCheck();
+    f.paint();
+    await f.fixture.whenStable();
     return { ...f, commands, stopSent: stopped.promise,
       reply: (status = 0) => reply(OTA_COMMAND_STOP, status), drop: () => disconnected('board') };
   }
+
+  function expectSending(f: Awaited<ReturnType<typeof transfer>>, progress: number, sector: string) {
+    // Do not call detectChanges here: the page must already have published
+    // its progress while the native write or sector acknowledgement is pending.
+    f.fixture.checkNoChanges();
+    expect(f.element.querySelector('.status-copy strong')?.textContent).toBe(`正在发送固件 ${progress}%`);
+    expect(f.element.querySelector('.status-copy small')?.textContent).toBe(`分片 ${sector}`);
+    expect(f.element.querySelector('[role="progressbar"]')?.getAttribute('aria-valuenow')).toBe(String(progress));
+  }
+
+  it.each([false, true])('bounds sector requests even when the device revisits an index (cycle=%s)', async cycle => {
+    const sent: number[] = [];
+    const finalWrite = deferred<void>(), release = deferred<void>();
+    const f = await transfer({
+      size: cycle ? OTA_SECTOR_SIZE + 1 : 2, mtu: 513,
+      packet: async (value, respond) => {
+        if (value.getUint8(2) !== 0xff) return;
+        const index = value.getUint16(0, true);
+        sent.push(index);
+        if (cycle && sent.length === 1) {
+          finalWrite.resolve();
+          await release.promise;
+        }
+        // Keep the test finite even if an implementation resets its retry counter.
+        if (sent.length > 8) return respond(OTA_ACK_SIGNATURE_ERROR);
+        respond(OTA_ACK_INDEX_ERROR, cycle ? 1 - index : index);
+      },
+    });
+    const work = f.page.upload();
+    try {
+      if (cycle) {
+        await Promise.race([finalWrite.promise, work]);
+        // Eight 507-byte writes have yielded to the event loop before packet nine.
+        expectSending(f, 97, '1 / 2');
+      }
+    } finally {
+      release.resolve();
+      await work;
+    }
+    expect(sent).toEqual(cycle ? [0, 1, 0, 1, 0, 1, 0, 1] : [0, 0, 0, 0]);
+    expect(f.page.state).toBe('error');
+    expect(f.page.statusDetail).toContain('多次发送失败');
+    expect(f.commands).toEqual([OTA_COMMAND_START_FLASH]);
+    expect(BleClient.disconnect).toHaveBeenCalledOnce();
+  });
+
+  it('retries an explicit sector CRC rejection and accepts a synchronous final ACK', async () => {
+    let sends = 0;
+    const f = await transfer({ packet: (_, respond) => respond(++sends === 1 ? OTA_ACK_CRC_ERROR : 0) });
+    const work = f.page.upload();
+    await f.stopSent;
+    expect(sends).toBe(2);
+    expect(f.page.progress).toBe(99);
+    f.reply();
+    await work;
+    expect(f.page.state).toBe('success');
+    expect(f.commands).toEqual([OTA_COMMAND_START_FLASH, OTA_COMMAND_STOP]);
+  });
+
+  it('gives the device a full ACK window after two slow packet writes', async () => {
+    const first = deferred<void>(), last = deferred<void>();
+    const firstWrite = deferred<void>(), lastWrite = deferred<void>();
+    let reply!: Respond;
+    let packets = 0;
+    const f = await transfer({ size: 20, packet: (value, respond) => {
+      packets++;
+      if (value.getUint8(2) !== 0xff) {
+        first.resolve();
+        return firstWrite.promise;
+      }
+      reply = respond;
+      last.resolve();
+      return lastWrite.promise;
+    } });
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const work = f.page.upload();
+    await first.promise;
+    const hidden = vi.spyOn(document, 'hidden', 'get').mockReturnValue(true);
+    document.dispatchEvent(new Event('visibilitychange'));
+    await vi.advanceTimersByTimeAsync(9000);
+    hidden.mockReturnValue(false);
+    document.dispatchEvent(new Event('visibilitychange'));
+    expect(packets).toBe(1);
+    firstWrite.resolve();
+    await last.promise;
+    await vi.advanceTimersByTimeAsync(9000);
+    lastWrite.resolve();
+    await vi.advanceTimersByTimeAsync(0);
+    await vi.advanceTimersByTimeAsync(14999);
+    expect(packets).toBe(2);
+    expect(f.page.statusMessage).not.toContain('100%');
+    expect(f.commands).toEqual([OTA_COMMAND_START_FLASH]);
+    reply();
+    await f.stopSent;
+    f.reply();
+    await work;
+    expect(f.page.state).toBe('success');
+    expect(packets).toBe(2);
+  });
+
+  it('does not replay a sector on a missing ACK or a late response', async () => {
+    const written = deferred<void>();
+    let late!: Respond;
+    let packets = 0;
+    const f = await transfer({ packet: (_, respond) => { packets++; late = respond; written.resolve(); } });
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const work = f.page.upload();
+    await written.promise;
+    // Drain the write continuation before advancing the ACK clock.
+    await vi.advanceTimersByTimeAsync(0);
+    let remaining = 15001;
+    try {
+      expectSending(f, 98, '1 / 1');
+      await vi.advanceTimersByTimeAsync(14999);
+      remaining = 2;
+      expectSending(f, 98, '1 / 1');
+      expect(f.page.isBusy).toBe(true);
+    } finally {
+      await vi.advanceTimersByTimeAsync(remaining);
+      await work;
+    }
+    late();
+    await turn();
+    expect(f.page.state).toBe('error');
+    expect(f.page.statusDetail).toContain('响应超时');
+    expect(f.commands).toEqual([OTA_COMMAND_START_FLASH]);
+    expect(packets).toBe(1);
+  });
+
+  it.each(['timeout', 'resume', 'late', 'rejection', 'disconnect', 'leave', 'cancel'])(
+    'retires a stalled write on %s without late progress or another packet', async cause => {
+      const started = deferred<void>(), write = deferred<void>();
+      let packets = 0;
+      const f = await transfer({ size: 20, packet: () => { packets++; started.resolve(); return write.promise; } });
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+      const work = f.page.upload();
+      await started.promise;
+      if (cause === 'timeout') await vi.advanceTimersByTimeAsync(15001);
+      if (cause === 'rejection') write.reject(new Error('write failed'));
+      if (cause === 'late') {
+        // The bridge continuation can run before either the timer or resume listener.
+        vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 16000);
+        write.resolve();
+      }
+      if (cause === 'resume') {
+        const hidden = vi.spyOn(document, 'hidden', 'get').mockReturnValue(true);
+        document.dispatchEvent(new Event('visibilitychange'));
+        vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 16000);
+        hidden.mockReturnValue(false);
+        document.dispatchEvent(new Event('visibilitychange'));
+      }
+      if (cause === 'disconnect') f.drop();
+      if (cause === 'leave') f.page.ionViewWillLeave();
+      if (cause === 'cancel') await f.page.cancelUpload();
+      await work;
+      if (cause === 'leave') f.page.ionViewDidEnter();
+      const progress = f.page.progress;
+      expect(f.page.isBusy).toBe(false);
+      write.resolve();
+      await turn();
+      expect(f.page.state).toBe(cause === 'leave' || cause === 'cancel' ? 'cancelled' : 'error');
+      expect(f.page.progress).toBe(progress);
+      expect(f.page.bytesSent).toBe(0);
+      expect(packets).toBe(1);
+      expect(f.commands).toEqual([OTA_COMMAND_START_FLASH]);
+    });
+
+  it('keeps STOP unconfirmed if the write itself stalls beyond its deadline', async () => {
+    const write = deferred<void>();
+    const f = await transfer({ stopWrite: write.promise });
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const work = f.page.upload();
+    await f.stopSent;
+    await vi.advanceTimersByTimeAsync(45001);
+    await work;
+    write.resolve();
+    f.reply();
+    await turn();
+    expect(f.page.state).toBe('unconfirmed');
+    expect(f.commands).toEqual([OTA_COMMAND_START_FLASH, OTA_COMMAND_STOP]);
+  });
 
   it.each(['cancel', 'disconnect', 'timeout'])('keeps an unconfirmed STOP on %s even after late ACK', async cause => {
     const f = await transfer();

@@ -330,7 +330,13 @@ export class WifiOtaPage implements OnInit, OnDestroy {
       return;
     }
 
-    this.saveTarget();
+    try {
+      this.saveTarget();
+    } catch {
+      // No request has started. Keep any warning from an earlier transfer.
+      this.resetStatus('本次固件未发送', '无法保存 OTA 目标，请检查本机存储后重试。', 'error');
+      return;
+    }
     const attempt: HttpUpload = { awaitingResponse: false };
     this.activeUpload = attempt;
     this.unconfirmedUpload = false;

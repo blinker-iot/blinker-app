@@ -57,6 +57,38 @@ describe('HTTP OTA upload lifecycle', () => {
   });
   afterEach(() => { vi.restoreAllMocks(); vi.unstubAllGlobals(); });
 
+  it.each(['QuotaExceededError', 'SecurityError'])('reports %s before sending and allows an explicit retry', async name => {
+    const { page } = fixture();
+    const previous = ControlledRequest.last;
+    const file = page.firmwareFile;
+    vi.mocked(localStorage.setItem).mockImplementationOnce(() => { throw new DOMException('', name); });
+    await page.upload();
+    expect(page.state).toBe('error');
+    expect(page.statusMessage).toContain('未发送');
+    expect(page.statusDetail).toContain('存储');
+    expect(page.isBusy).toBe(false);
+    expect(page.firmwareFile).toBe(file);
+    expect(ControlledRequest.last).toBe(previous);
+    const retry = page.upload();
+    expect(ControlledRequest.last).not.toBe(previous);
+    ControlledRequest.last.complete();
+    await retry;
+    expect(page.state).toBe('success');
+  });
+
+  it('keeps a previous unconfirmed upload visible when saving the next target fails', async () => {
+    const { page } = fixture();
+    const first = page.upload();
+    const prior = ControlledRequest.last;
+    prior.ontimeout!();
+    await first;
+    vi.mocked(localStorage.setItem).mockImplementationOnce(() => { throw new Error('storage'); });
+    await page.upload();
+    expect(page.statusMessage).toContain('未发送');
+    expect(page.statusDetail).toMatch(/核对.*上次目标设备.*版本/);
+    expect(ControlledRequest.last).toBe(prior);
+  });
+
   it('normal HTTP 200 completes once and shows full progress', async () => {
     const { page } = fixture();
     const done = page.upload();
