@@ -70,7 +70,7 @@ interface LoadedDeviceComponent {
   readonly canLinkHomeTheme?: boolean;
   readonly editingOriginal?: boolean;
   themePickerRequested?: Observable<void>;
-  selectOriginalTheme?: () => boolean;
+  selectOriginalTheme?: (scope?: 'picker' | 'guide') => boolean;
   selectModernTheme?: (syncHome?: boolean) => boolean;
   device?: BlinkerDevice;
   customizerUrl?: string;
@@ -145,7 +145,13 @@ export class DevicePage implements OnInit, OnDestroy {
     this.guideGuard = undefined;
     if (!allowed || !choice) return;
     if (choice.panel === 'legacy' && !this.originalThemeAvailable) return;
-    if (choice.panel === 'legacy') this.selectOriginalTheme();
+    if (choice.panel === 'legacy') {
+      this.selectOriginalTheme('guide');
+      if (!this.originalThemeSelected) {
+        void this.notice.showToast('未能切换旧版界面，请从设备主题重试。');
+        return;
+      }
+    }
     const homeSaved = choice.home ? saveHomeCardStyle(choice.home) : true;
     if (!homeSaved || (choice.panel === 'legacy' && !this.themeSaved)) {
       void this.notice.showToast('本次已切换，部分偏好无法保存在本机。');
@@ -163,9 +169,9 @@ export class DevicePage implements OnInit, OnDestroy {
   selectedDeviceTheme?: UiTheme;
   get originalThemeAvailable(): boolean { return !!this.editablePanel?.originalThemeAvailable; }
   get originalThemeSelected(): boolean { return !!this.editablePanel?.originalThemeSelected; }
-  selectOriginalTheme(): void {
+  selectOriginalTheme(scope: 'picker' | 'guide' = 'picker'): void {
     if (!this.originalThemeAvailable || this.panelEditing || this.editablePanel?.editingOriginal) return;
-    this.themeSaved = this.editablePanel?.selectOriginalTheme?.() ?? false;
+    this.themeSaved = this.editablePanel?.selectOriginalTheme?.(scope) ?? false;
     this.deviceComponentRef?.changeDetectorRef.detectChanges(); this.cd.markForCheck();
   }
 

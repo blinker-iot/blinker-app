@@ -334,19 +334,19 @@ export class DeviceV2Page implements OnInit, OnChanges, OnDestroy {
     if (this.legacyRecord && (this.linkedSession !== this.host.sessionVersion || !this.mayEditLinkedDevice)) return false;
     return this.device.config.canEditConsole !== false && !!this.themeLink?.enabled();
   }
-  selectOriginalTheme(): boolean {
-    return this.chooseTheme('legacy', true);
+  selectOriginalTheme(scope: 'picker' | 'guide' = 'picker'): boolean {
+    return this.chooseTheme('legacy', scope);
   }
   selectModernTheme(syncHome = true): boolean {
     // The outer device picker supplies the exact modern palette itself.
-    return this.chooseTheme('modern', syncHome);
+    return this.chooseTheme('modern', syncHome ? 'picker' : 'palette-applied');
   }
-  private chooseTheme(mode: 'legacy' | 'modern', syncHome: boolean): boolean {
+  private chooseTheme(mode: 'legacy' | 'modern', scope: 'picker' | 'guide' | 'palette-applied'): boolean {
     if (!this.originalThemeAvailable || this.panelEditSession || this.editingOriginal
       || this.historySession !== this.host.sessionVersion) return false;
     const linked = this.canLinkHomeTheme;
-    const saved = linked
-      ? !syncHome || this.themeLink!.selectDevice(mode === 'legacy' ? 'legacy' : this.layoutTheme ?? 'natural')
+    const saved = linked && scope !== 'guide'
+      ? scope === 'palette-applied' || this.themeLink!.selectDevice(mode === 'legacy' ? 'legacy' : this.layoutTheme ?? 'natural')
       : this.legacyRecord ? this.legacyThemes?.save(this.legacyRecord, mode) ?? false
         : this.legacyThemes?.saveNative(this.logicalDeviceId, mode) ?? false;
     if (linked && !saved) return false;

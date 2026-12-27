@@ -4,6 +4,8 @@ import type { BlinkerDevice } from '../../../core/model/device.model';
 import type { LegacyImportRecord } from '../../../core/model/legacy-import.model';
 import type { DataService } from '../../../core/services/data.service';
 import { LegacyDeviceThemeService } from '../../../core/services/legacy-device-theme.service';
+import { ThemeLinkService } from '../../../core/services/theme-link';
+import { homeCardStyle, saveHomeCardStyle } from '../../../core/services/home-card-style';
 import type { LegacyImportService } from '../../../core/services/legacy-import.service';
 import { originalSkin, readOriginalDocument } from '../../../device/imported-layout/imported-document';
 import { originalAiArrangement, originalAiTiles } from '../../../device/imported-layout/original-ai-layout';
@@ -266,6 +268,35 @@ describe('OriginalLayoutApplyService', () => {
     expect(await service.selectModern(device, () => true)).toBe(true);
     expect(read()).toBe('modern');
     expect(localStorage.getItem(key)).toBe(original);
+  });
+
+  it.each([true, false])('opens the confirmed AI layout over an opposite linked palette without changing other devices (migrated %s)', async migrated => {
+    const { service, device, data } = setup(migrated ? [linked] : []);
+    const owner = data as unknown as DataService;
+    const link = new ThemeLinkService(owner, { get: () => ({ theme: 'light' }) } as never);
+    const read = () => {
+      const reopened = new LegacyDeviceThemeService(owner);
+      return migrated ? reopened.read(linked) : reopened.readNative(id);
+    };
+    const previous = homeCardStyle();
+    try {
+      expect(link.selectDevice('natural')).toBe(true);
+      const preview = await service.prepare(device);
+      expect(read()).toBe('modern');
+      expect(preview!.confirm(entries, fields)).toBe(true);
+      expect(read()).toBe('legacy');
+      expect(link.deviceDefault()).toBe('natural');
+      expect(homeCardStyle()).toBe('modern');
+      expect(new LegacyDeviceThemeService(owner).readNative('other')).toBe('modern');
+      expect(link.selectDevice('legacy')).toBe(true);
+      expect(await service.selectModern(device, () => true)).toBe(true);
+      expect(read()).toBe('modern');
+      expect(link.deviceDefault()).toBe('legacy');
+      expect(homeCardStyle()).toBe('classic');
+      expect(new LegacyDeviceThemeService(owner).readNative('other')).toBe('legacy');
+      expect(link.selectDevice('legacy')).toBe(true);
+      expect(read()).toBe('legacy');
+    } finally { saveHomeCardStyle(previous); }
   });
 
   it('does not switch the preference when an account changes while resolving the device', async () => {

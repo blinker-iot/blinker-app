@@ -69,6 +69,47 @@ describe('local home and device theme linking', () => {
     expect(link.deviceDefault()).toBeUndefined();
   });
 
+  it('retains independently confirmed panels until the next linked choice without changing the palette or other accounts', () => {
+    const { auth, data, link } = setup();
+    const choices = new LegacyDeviceThemeService(data);
+    const source = { sourceCollection: 'devices' as const, sourceId: 'a'.repeat(24) };
+    expect(choices.save(source, 'modern')).toBe(true);
+    expect(link.selectDevice('electronic')).toBe(true);
+    expect(choices.saveNative('strip', 'legacy')).toBe(true);
+    expect(choices.save(source, 'legacy')).toBe(true);
+    expect(choices.readNative('strip')).toBe('legacy');
+    expect(choices.readNative('other')).toBe('modern');
+    expect(choices.read(source)).toBe('legacy');
+    expect(link.deviceDefault()).toBe('electronic');
+    expect(homeCardStyle()).toBe('modern');
+    auth.uuid = 'another-owner';
+    expect(choices.readNative('strip')).toBe('modern');
+    auth.uuid = 'owner-a';
+    expect(choices.saveNative('strip', 'modern')).toBe(true);
+    expect(choices.readNative('strip')).toBe('modern');
+    expect(choices.read(source)).toBe('legacy');
+    expect(link.selectDevice('electronic')).toBe(true);
+    expect(choices.read(source)).toBe('modern');
+    expect(link.setEnabled(false)).toBe(true);
+    expect(choices.read(source)).toBe('modern');
+    expect(choices.readNative('strip')).toBe('modern');
+  });
+
+  it('preserves the linked palette and other panel choices when an individual save runs out of space', () => {
+    const { data, link } = setup();
+    const choices = new LegacyDeviceThemeService(data);
+    expect(link.selectDevice('legacy')).toBe(true);
+    expect(choices.saveNative('kept', 'modern')).toBe(true);
+    const before = new Map(values);
+    storage.setItem.mockImplementationOnce(() => { throw new Error('quota'); });
+    expect(choices.saveNative('second', 'modern')).toBe(false);
+    expect(values).toEqual(before);
+    expect(choices.readNative('kept')).toBe('modern');
+    expect(choices.readNative('second')).toBe('legacy');
+    expect(homeCardStyle()).toBe('classic');
+    expect(link.deviceDefault()).toBe('legacy');
+  });
+
   it('uses the actual panel luminance and preserves the current brightness for a classic home', () => {
     const { link, view } = setup();
     for (const [device, style, theme] of [

@@ -1,4 +1,4 @@
-import { linkedDeviceDefault } from './theme-link';
+import { linkedPanelMode, savePanelMode } from './theme-link';
 import { Injectable } from '@angular/core';
 import { API } from '../../configs/api.config';
 import { getServiceRegion } from '../../configs/service-region.config';
@@ -37,8 +37,8 @@ export class LegacyDeviceThemeService {
   read(source: LegacySource): LegacyDeviceTheme {
     try {
       const key = this.key(source);
-      const linked = key && linkedDeviceDefault(this.data);
-      if (linked) return linked === 'legacy' ? 'legacy' : 'modern';
+      const linked = key && linkedPanelMode(this.data, key);
+      if (linked) return linked;
       return key && localStorage.getItem(key) === 'modern' ? 'modern' : 'legacy';
     } catch {
       return 'legacy';
@@ -50,8 +50,7 @@ export class LegacyDeviceThemeService {
     try {
       const key = this.key(source);
       if (!key) return false;
-      localStorage.setItem(key, theme);
-      return localStorage.getItem(key) === theme;
+      return savePanelMode(this.data, key, theme);
     } catch {
       return false;
     }
@@ -96,8 +95,8 @@ export class LegacyDeviceThemeService {
   readNative(logicalDeviceId: string): LegacyDeviceTheme {
     try {
       const key = this.nativeKey(logicalDeviceId);
-      const linked = key && linkedDeviceDefault(this.data);
-      if (linked) return linked === 'legacy' ? 'legacy' : 'modern';
+      const linked = key && linkedPanelMode(this.data, key);
+      if (linked) return linked;
       return key && localStorage.getItem(key) === 'legacy' ? 'legacy' : 'modern';
     }
     catch { return 'modern'; }
@@ -106,7 +105,7 @@ export class LegacyDeviceThemeService {
     if (theme !== 'legacy' && theme !== 'modern') return false;
     try {
       const key = this.nativeKey(logicalDeviceId); if (!key) return false;
-      localStorage.setItem(key, theme); return localStorage.getItem(key) === theme;
+      return savePanelMode(this.data, key, theme);
     } catch { return false; }
   }
 }
