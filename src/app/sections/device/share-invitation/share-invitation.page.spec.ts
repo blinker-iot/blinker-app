@@ -24,6 +24,50 @@ describe('ShareInvitationPage opens only current accepted devices', () => {
       { active } as any, cd as any);
     return { page, flow, result, data, users, nav, route, router, active, cd };
   }
+  it('dispatches only one return for a double cancel', async () => {
+    const f = fixture();
+    let finish!: (value: boolean) => void;
+    f.nav.navigateBack.mockReturnValueOnce(new Promise(resolve => { finish = resolve; }));
+    const first = f.page.cancel();
+    await f.page.cancel();
+    expect(f.flow.clear).toHaveBeenCalledOnce();
+    expect(f.nav.navigateBack).toHaveBeenCalledExactlyOnceWith('/share-manager');
+    finish(true); await first;
+  });
+
+  it('does not clear a newer invitation from an outgoing cancelled page', async () => {
+    const f = fixture();
+    f.nav.navigateBack.mockResolvedValueOnce(true);
+    await f.page.cancel();
+    const newer = { phase: 'preview', preview: { state: 'pending' } };
+    f.flow.state.set(newer);
+    f.page.ionViewDidLeave();
+    await f.page.cancel();
+    expect(f.flow.clear).toHaveBeenCalledOnce();
+    expect(f.flow.state()).toBe(newer);
+    expect(f.nav.navigateBack).toHaveBeenCalledOnce();
+  });
+
+  it('allows a manual cancel retry after return navigation fails', async () => {
+    const f = fixture();
+    f.nav.navigateBack.mockRejectedValueOnce(Error('navigation')).mockResolvedValueOnce(true);
+    await f.page.cancel(); await f.page.cancel();
+    expect(f.nav.navigateBack).toHaveBeenCalledTimes(2);
+  });
+
+  it('does not reopen a destroyed visit when back navigation resolves late', async () => {
+    const f = fixture();
+    let finish!: (value: boolean) => void;
+    f.nav.navigateBack.mockReturnValueOnce(new Promise(resolve => { finish = resolve; }));
+    const first = f.page.cancel();
+    f.page.ngOnDestroy();
+    finish(false);
+    await first;
+    await f.page.cancel();
+    expect(f.flow.clear).toHaveBeenCalledOnce();
+    expect(f.nav.navigateBack).toHaveBeenCalledOnce();
+  });
+
   it.each([true, false])('retires an expired pending preview before either action (targeted=%s)', async targeted => {
     vi.useFakeTimers();
     const f = fixture(), preview = { state: 'pending', targeted, expiresAt: Date.now() + 1000 };

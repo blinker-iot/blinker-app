@@ -43,6 +43,7 @@ import { UserService } from 'src/app/core/services/user.service';
 export class ShareInvitationPage implements OnInit, DoCheck, OnDestroy {
   private readonly entry = signal<{ view: ReturnType<DeviceV2ShareInvitationService['state']>; error?: string } | null>(null);
   private leavingForLogin = false;
+  private cancelling?: object;
   private visit: object | null = {};
   private watching?: DeviceV2SharePreview;
   private expiryTimer?: ReturnType<typeof setTimeout>;
@@ -117,12 +118,14 @@ export class ShareInvitationPage implements OnInit, DoCheck, OnDestroy {
   }
 
   ngOnDestroy(): void {
+    this.cancelling = undefined;
     this.visibilitySubscription?.unsubscribe();
     this.ionViewWillLeave();
   }
 
   ionViewWillEnter(): void {
     this.visit = {};
+    this.cancelling = undefined;
     this.leavingForLogin = false;
 
     const code = this.route.snapshot.paramMap.get('code');
@@ -142,7 +145,7 @@ export class ShareInvitationPage implements OnInit, DoCheck, OnDestroy {
   ionViewDidLeave(): void {
     this.ionViewWillLeave();
     // An outgoing Ionic page must not clear a new invitation opened during its transition.
-    if (!this.leavingForLogin && !/^\/share-invitation(?:\/|\?|$)/.test(this.router.url)) this.invitation.clear();
+    if (!this.cancelling && !this.leavingForLogin && !/^\/share-invitation(?:\/|\?|$)/.test(this.router.url)) this.invitation.clear();
   }
 
   async login(): Promise<void> {
@@ -162,9 +165,21 @@ export class ShareInvitationPage implements OnInit, DoCheck, OnDestroy {
     }
   }
 
-  cancel(): void {
+  async cancel(): Promise<void> {
+    const visit = this.visit;
+    if (!visit || this.cancelling || this.leavingForLogin) return;
+    this.cancelling = visit;
+    this.ionViewWillLeave();
     this.invitation.clear();
-    void this.nav.navigateBack('/share-manager');
+    const cleared = this.invitation.state();
+    try {
+      if (await this.nav.navigateBack('/share-manager')) return;
+    } catch { /* A failed return leaves the manual back action available. */ }
+    // Never revive an outgoing view over a newer invitation or page visit.
+    if (this.cancelling === visit && this.visit === null && this.invitation.state() === cleared) {
+      this.cancelling = undefined;
+      this.visit = visit;
+    }
   }
 
   async decline(): Promise<void> {
