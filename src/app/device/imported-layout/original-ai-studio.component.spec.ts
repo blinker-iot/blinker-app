@@ -3,6 +3,7 @@ import { HttpTestingController, provideHttpClientTesting } from '@angular/common
 import { TestBed } from '@angular/core/testing';
 import { Subject } from 'rxjs';
 import { API } from '../../configs/api.config';
+import { GatewayHttpError } from '../../core/model/response.model';
 import { DEVICE_CONSOLE_HOST } from '../../core/device-v2/console-host';
 import type { DeviceUiEndpoint } from '../../core/device-v2/device-ui.port';
 import { DeviceV2EndpointKind as Kind, DeviceV2ValueType as Type } from '../../core/protocol/device-v2/types';
@@ -585,6 +586,43 @@ describe('original layout generation from visible capabilities', () => {
     t.http.expectNone(API.INTERFACE_GENERATE);
     expect(t.page.entries).toBe(previous);
     expect(t.page.message).toContain('超出上限');
+  });
+
+  it.each([17, undefined, 0, 61])('distinguishes admission throttling from an active task (delay %s)', async retryAfterSeconds => {
+    const t = await mount();
+    await generateOnce(t);
+    const previous = t.page.entries;
+    const send = vi.spyOn(TestBed.inject(InterfaceGenerationService), 'generate').mockRejectedValueOnce(
+      new GatewayHttpError({ httpStatus: 429, code: 'INTERFACE_AI_RATE_LIMIT', message: 'upstream', retryAfterSeconds }));
+    await t.page.generate();
+    expect(send).toHaveBeenCalledOnce();
+    expect(t.page.entries).toBe(previous);
+    expect(t.page.message).toContain(retryAfterSeconds === 17 ? '17 秒' : '稍后');
+    expect(t.page.message).toContain('上一次生成的布局');
+    expect(t.page.message).not.toMatch(/当前任务|额度|upstream/);
+  });
+
+  it.each([
+    ['INTERFACE_AI_RATE_LIMIT', '过于频繁'],
+    ['INTERFACE_AI_UNAVAILABLE', '服务暂不可用'],
+    ['INTERFACE_AI_ACCESS_DENIED', '使用权限'],
+  ])('keeps the prior layout and usage warning on a streamed %s after a partial preview', async (code, reason) => {
+    const t = await mount();
+    await generateOnce(t);
+    const previous = t.page.entries;
+    const pending = t.page.generate();
+    t.http.expectOne(API.INTERFACE_GENERATE).flush([
+      { type: 'start' },
+      { type: 'preview', data: { summary: '', widgets: [proposed.data.widgets[1]] } },
+      { type: 'error', code },
+    ].map(event => JSON.stringify(event)).join('\n') + '\n');
+    await pending;
+    expect(t.page.entries).toBe(previous);
+    expect(t.page.message).toContain(reason);
+    expect(t.page.message).toContain('请勿重复生成');
+    expect(t.page.message).toContain('上一次生成的布局');
+    expect(t.adopt).not.toHaveBeenCalled();
+    t.http.expectNone(API.INTERFACE_GENERATE);
   });
 
   it.each([400, 413])('keeps the previous proposal if a deployment rejects the request with %i', async httpStatus => {

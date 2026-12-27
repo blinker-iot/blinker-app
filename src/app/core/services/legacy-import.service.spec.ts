@@ -638,6 +638,34 @@ describe('legacy source inventory', () => {
     expect(localStorage.getItem(previewKey(data.auth, API.ACCOUNT.LEGACY_IMPORTS)!)).not.toContain('private');
   });
 
+  it.each([425, 429])('keeps a read-only layout through a temporary identity response (%i), never as an enrollment', async httpStatus => {
+    const warm = harness(vi.fn().mockReturnValueOnce(page([summary])).mockReturnValueOnce(of({ status: 200, data: full })));
+    await warm.service.load();
+    await warm.service.detail(source);
+    // The gateway uses the same code for all upstream 4xx, including a later denial.
+    const failure = (status: number) => throwError(() => new GatewayHttpError({
+      httpStatus: status, code: 'AUTH_TOKEN_INVALID', message: 'test',
+    }));
+    const { service, get } = harness(vi.fn().mockImplementation(() => failure(httpStatus)));
+    const invalidated = vi.fn();
+    service.displayInvalidated.subscribe(invalidated);
+    await expect(service.load()).rejects.toMatchObject({ httpStatus });
+    expect(service.directoryIncomplete).toBe(true);
+    expect(service.records.value).toMatchObject([{ previewOnly: true, logicalDeviceId: summary.logicalDeviceId }]);
+    const preview = await service.detail(source, true);
+    expect(preview).toMatchObject({ previewOnly: true, snapshot: { disabled: true } });
+    expect(readOriginalDocument(preview.snapshot.layout)?.dashboard[0]).toMatchObject({ key: 'lamp', t0: '客厅' });
+    await expect(service.enrollmentSource({ get: (key: keyof typeof source) => source[key] } as any, 'key'))
+      .rejects.toMatchObject({ httpStatus });
+    expect(invalidated).not.toHaveBeenCalled();
+    expect(service.cachedLayout(source)).toBeDefined();
+    get.mockReturnValueOnce(failure(403));
+    await expect(service.detail(source, true)).rejects.toMatchObject({ httpStatus: 403 });
+    expect(service.cachedLayout(source)).toBeUndefined();
+    expect(service.records.value).toEqual([]);
+    expect(invalidated).toHaveBeenCalledOnce();
+  });
+
   it('does not reuse a preview across a target change, account, server or access denial', async () => {
     const { service, get, data } = harness(vi.fn().mockImplementation(offline));
     const seed = async () => {

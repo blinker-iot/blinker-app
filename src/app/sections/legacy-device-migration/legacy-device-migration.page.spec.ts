@@ -543,9 +543,9 @@ describe('legacy device automatic import', () => {
       if (change !== 'destroy') page.ngOnDestroy();
     });
 
-  it('explains when only a card exists, then retries the detail without granting access from the card', async () => {
+  it.each([0, 425, 429])('explains when only a card exists (%i), then retries without granting access from the card', async status => {
     const { data, nav, router } = harness();
-    const detail = vi.fn().mockRejectedValueOnce(new HttpErrorResponse({ status: 0 }))
+    const detail = vi.fn().mockRejectedValueOnce(new HttpErrorResponse({ status }))
       .mockResolvedValueOnce(item);
     const route = { snapshot: { paramMap: convertToParamMap({ collection: item.sourceCollection, sourceId: item.sourceId }) } };
     const page = new LegacyDeviceMigrationPage({ detail } as any, data as any, route as any, nav as any, router as any);

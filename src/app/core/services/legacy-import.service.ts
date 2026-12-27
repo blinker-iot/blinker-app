@@ -33,7 +33,9 @@ function responseStatus(error: unknown): number | undefined {
 
 function interrupted(error: unknown): boolean {
   const status = responseStatus(error);
-  return status !== undefined && [0, 408, 502, 503, 504].includes(status);
+  // Identity checks also return AUTH_TOKEN_INVALID for 425/429. Neither
+  // withdraws a binding. Only display reads may use a cached projection.
+  return status !== undefined && [0, 408, 425, 429, 502, 503, 504].includes(status);
 }
 
 @Injectable({ providedIn: 'root' })

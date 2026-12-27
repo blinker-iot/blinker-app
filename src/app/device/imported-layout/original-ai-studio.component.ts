@@ -22,6 +22,22 @@ const maxComponentRequestBytes = 32 * 1024;
 
 const interrupted = '已停止等待，保留当前预览。已发出的请求仍可能消耗额度。';
 
+function originalGenerationMessage(error: unknown): string {
+  const failure = error as { httpStatus?: number; status?: number; code?: string; retryAfterSeconds?: number } | undefined;
+  const status = failure?.httpStatus ?? failure?.status;
+  // Only admission throttles carry HTTP 429. A rate limit in the stream
+  // can follow a partial result and must retain the usage warning.
+  if (status === 429 && failure?.code === 'INTERFACE_AI_RATE_LIMIT') {
+    const seconds = failure.retryAfterSeconds;
+    return seconds !== undefined && Number.isInteger(seconds) && seconds >= 1 && seconds <= 60
+      ? `生成请求过于频繁，请在 ${seconds} 秒后再试。` : '生成请求过于频繁，请稍后再试。';
+  }
+  if (status === 413) return '生成请求过大，请缩短描述或减少可见功能。';
+  // INVALID_REQUEST can mean a configured body limit or invalid fields.
+  if (status === 400 && failure?.code === 'INVALID_REQUEST') return '生成请求未通过校验，请检查组件或缩短描述。';
+  return interfaceGenerationErrorMessage(error);
+}
+
 @Component({
   selector: 'app-original-ai-studio',
   standalone: true,
@@ -238,15 +254,7 @@ export class OriginalAiStudioComponent implements OnChanges, OnDestroy {
       this.entries = originalAiArrangement(this.endpoints, result.tiles, this.capabilityNames);
     } catch (error) {
       if (this.request === controller && this.owner === this.identity()) {
-        const failure = error as { httpStatus?: number; status?: number; code?: string } | undefined;
-        const status = failure?.httpStatus ?? failure?.status;
-        // The gateway uses INVALID_REQUEST both for a configured body limit
-        // and for invalid component fields. Don't assume a particular cause.
-        const message = status === 413 ? '生成请求过大，请缩短描述或减少可见功能。'
-          : status === 400 && failure?.code === 'INVALID_REQUEST'
-            ? '生成请求未通过校验，请检查组件或缩短描述。'
-            : interfaceGenerationErrorMessage(error);
-        this.message = message + (this.generated ? '当前显示上一次生成的布局。' : '');
+        this.message = originalGenerationMessage(error) + (this.generated ? '当前显示上一次生成的布局。' : '');
       }
     } finally {
       if (this.request === controller) {

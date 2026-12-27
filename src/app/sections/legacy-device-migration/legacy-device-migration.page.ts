@@ -768,6 +768,9 @@ export class LegacyDeviceMigrationPage implements OnDestroy {
       return inactiveOwnerHint;
     }
     if (status === 401 || status === 403) this.preview = undefined;
+    if (this.detail && (status === 425 || status === 429)) {
+      return '暂时无法读取旧设备资料，本机还没有可预览的设备界面。请稍后重新读取。';
+    }
     if (status === 429) return '验证尝试过于频繁，请稍后重试';
     if (code === 'LEGACY_AUTH_EXPIRED' || code === 'LEGACY_AUTH_INVALID') {
       this.preview = undefined;
