@@ -16,9 +16,9 @@ export function displayWidgetValue(w: OriginalWidget, key: string): unknown {
   // Both old button factories stored a text-widget placeholder. It wasn't
   // an on-caption. Normalize only the view (including the editor), never
   // rewrite imported documents or remove the second line of a text widget.
-  if (w?.type === 'btn' && key === 't1') {
+  if (key === 't1' && typeof w?.type === 'string' && w.type.trim() === 'btn') {
     const onLabel = value ?? w['tex1'];
-    return typeof onLabel === 'string' && /^[\s\u200b]*文本[\s\u200b]*[2２][\s\u200b]*$/.test(onLabel)
+    return typeof onLabel === 'string' && /^[\s\u200b\u200c]*文本[\s\u200b]*[2２][\s\u200b\u200c]*$/.test(onLabel)
       ? '' : onLabel;
   }
   return widgetValue(w, key);

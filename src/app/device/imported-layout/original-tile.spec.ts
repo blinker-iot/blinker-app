@@ -5,8 +5,8 @@ import { NativeService } from '../../core/services/native.service';
 import { DeviceV2EndpointKind, DeviceV2ValueType } from '../../core/protocol/device-v2';
 import { LayouterService } from '../layouter.service';
 import { WidgetButtonComponent } from '../layouter2/widgets/widget-button/widget-button';
-import type { OriginalWidget } from './imported-document';
-import { pastedDraftEntry } from './original-draft';
+import { readOriginalDocument, type OriginalWidget } from './imported-document';
+import { entriesOf, pastedDraftEntry } from './original-draft';
 import { parseOriginalLayoutPaste } from './original-layout-paste';
 import { acceptsOriginalCommand, canUseOriginalControl, originalField } from './original-binding';
 import { OriginalTileComponent } from './original-tile';
@@ -284,6 +284,31 @@ describe('imported original Blinker tiles', () => {
     expect(caption()).toBe('点我开关灯');
     t.set('widget', { ...t.widget, type: 'tex', lstyle: 2 });
     expect(t.host.querySelector('.subtitle')?.textContent).toBe('文本2');
+    expect(t.command).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { type: 'btn ', t1: '文本2', swi: 'on', bound: false },
+    { type: 'btn', t1: '文本2\u200c', swi: 'off', bound: true },
+  ])('hides the imported switch placeholder without changing its binding (bound=$bound)', ({ type, t1, swi, bound }) => {
+    // Direct imports retain swi. A pasted draft deliberately discards it.
+    const row = { type, key: 'lamp', mode: 1, swi, t0: '温室灯', t1, x: 0, y: 0, cols: 2, rows: 2, lstyle: 0 };
+    const doc = readOriginalDocument({ format: 'layouter', data: JSON.stringify({ dashboard: [row] }) })!;
+    const [{ widget }] = entriesOf(doc);
+    const lamp = { id: 1, key: 'lamp', role: 'property', valueType: 'boolean', value: true,
+      readable: true, writable: true, notifies: true,
+      manifestKind: DeviceV2EndpointKind.Property, manifestType: DeviceV2ValueType.Boolean } as const;
+    const field = originalField(widget, [lamp]);
+    expect(field).toBe(bound ? lamp : undefined);
+    const t = render(widget.type, widget, field?.value, !!field && canUseOriginalControl(widget, field));
+    t.set('endpoint', field);
+    const face = t.host.querySelector<HTMLButtonElement>('button.face')!;
+    expect(face.disabled).toBe(!bound);
+    expect(face.getAttribute('aria-pressed')).toBe('true');
+    expect(t.host.querySelector('widget-button .content')?.textContent).toBe('温室灯');
+    expect(face.getAttribute('aria-label')).toBe('温室灯');
+    expect(doc.dashboard[0]).toEqual(row);
+    expect(t.widget['t1']).toBe(t1);
     expect(t.command).not.toHaveBeenCalled();
   });
 
