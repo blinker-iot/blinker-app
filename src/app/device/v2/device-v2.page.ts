@@ -1103,7 +1103,8 @@ export class DeviceV2Page implements OnInit, OnChanges, OnDestroy {
       this.linkedSession = session;
       this.deviceSubscriptions.add(this.legacyImports.linkedLayout(nextId, summary => {
         // The directory can supply a title but never an editable board.
-        if (session !== this.host.sessionVersion || this.snapshot.accessInvalidated) return;
+        if (!this.host.authenticated || session !== this.host.sessionVersion || this.snapshot.accessInvalidated
+            || summary.logicalDeviceId !== this.logicalDeviceId || this.editingOriginal || this.panelEditSession) return;
         this.openingLayout = { title: summary.snapshot.displayName || this.device.config.customName || '旧设备',
           modern: this.legacyThemes?.read(summary) === 'modern' };
         this.requestRender();

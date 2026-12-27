@@ -34,10 +34,11 @@ const board = (key: string, title = '照明') => ({ ...source, snapshot: { ...su
 
 // Reproduce the home card route with the real dynamic shell and a completed
 // inventory. Hold both the detail response and the device connection open.
-async function open(cached: boolean, modern = false) {
+async function open(cached: boolean, modern = false, tail?: Subject<unknown>) {
   const detail = new Subject<unknown>();
-  const get = vi.fn().mockReturnValueOnce(of({ status: 200, data: { items: [summary], nextCursor: null } }))
-    .mockReturnValueOnce(detail);
+  const get = vi.fn().mockReturnValueOnce(of({ status: 200, data: { items: [summary], nextCursor: tail ? 'next' : null } }));
+  if (tail) get.mockReturnValueOnce(tail);
+  get.mockReturnValueOnce(detail);
   const device = { id, deviceName: id, data: {}, subject: new Subject(),
     config: { mode: 'bbp2', customName: '设备', component: 'DeviceV2' } };
   const data = { auth: { uuid: 'opening-owner', accessToken: 'fixture' }, sessionEpoch: 1,
@@ -65,13 +66,15 @@ async function open(cached: boolean, modern = false) {
     expect(themes.saveNative(id, 'legacy')).toBe(true);
     expect(themes.save(source, 'modern')).toBe(true);
   }
-  await TestBed.inject(LegacyImportService).load();
+  const directory = TestBed.inject(LegacyImportService).load();
+  if (tail) await vi.waitFor(() => expect(get).toHaveBeenCalledTimes(2));
+  else await directory;
   const harness = await RouterTestingHarness.create();
   const shell = await harness.navigateByUrl(getDeviceRoute(id).join('/'), DevicePage);
   const root = harness.routeNativeElement!;
   const child: DeviceV2Page = harness.routeDebugElement!.query(By.directive(DeviceV2Page)).componentInstance;
   expect(get).toHaveBeenCalledTimes(2);
-  return { detail, root, shell, child, sendCommand, save, data, get, state };
+  return { detail, root, shell, child, sendCommand, save, data, get, state, directory };
 }
 
 async function editLiveBoard() {
@@ -95,6 +98,36 @@ async function editLiveBoard() {
 
 describe('opening a linked 2.0 device from the home list', () => {
   afterEach(() => { TestBed.resetTestingModule(); localStorage.clear(); });
+
+  it('opens the confirmed card title during pagination without showing native controls or requesting detail early', async () => {
+    const tail = new Subject<unknown>();
+    const { root, shell, child, get, directory, detail, sendCommand } = await open(false, false, tail);
+    expect(root.querySelector('.original-opening strong')?.textContent).toBe(summary.snapshot.displayName);
+    expect(shell.originalDeviceHeader).toBe(true);
+    expect(root.querySelector('ion-header, .connection-empty, app-imported-layout, app-page-layout-panel')).toBeNull();
+    expect(child.beginPanelEdit()).toBe(false);
+    expect(child.legacyRecord).toBeUndefined();
+    expect(TestBed.inject(LegacyImportService).records.value).toEqual([]);
+    expect(get).toHaveBeenCalledTimes(2);
+    tail.next({ status: 200, data: { items: [], nextCursor: null } });
+    await directory;
+    expect(get).toHaveBeenCalledTimes(3);
+    expect(root.querySelector('.original-opening strong')?.textContent).toBe(summary.snapshot.displayName);
+    detail.next({ status: 200, data: board('current') });
+    await vi.waitFor(() => expect(root.querySelector('app-imported-layout [data-key="current"]')).toBeTruthy());
+    expect(sendCommand).not.toHaveBeenCalled();
+  });
+
+  it('withdraws a provisional title if a later page makes the link ambiguous', async () => {
+    const tail = new Subject<unknown>();
+    const { root, shell, get, directory } = await open(false, false, tail);
+    expect(shell.originalDeviceHeader).toBe(true);
+    tail.next({ status: 200, data: { items: [{ ...summary, sourceId: 'd'.repeat(24) }], nextCursor: null } });
+    await directory;
+    await vi.waitFor(() => expect(root.querySelector('ion-header')).toBeTruthy());
+    expect(root.querySelector('.original-opening, app-imported-layout')).toBeNull();
+    expect(get).toHaveBeenCalledTimes(2);
+  });
 
   it('mounts the saved read-only board on entry and updates the same view once the live detail arrives', { timeout: 20000 }, async () => {
     const { detail, root, shell, child, sendCommand, save, get } = await open(true);

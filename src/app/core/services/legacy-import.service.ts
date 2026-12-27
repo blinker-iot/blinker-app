@@ -1,7 +1,7 @@
 import { HttpClient, HttpErrorResponse } from '@angular/common/http';
 import { Injectable } from '@angular/core';
 import { ParamMap } from '@angular/router';
-import { BehaviorSubject, Subject, catchError, defer, firstValueFrom, from, map, of, startWith, switchMap } from 'rxjs';
+import { BehaviorSubject, EMPTY, Subject, catchError, defer, distinctUntilChanged, firstValueFrom, from, map, of, startWith, switchMap } from 'rxjs';
 import { API } from '../../configs/api.config';
 import { getServiceRegion } from '../../configs/service-region.config';
 import { legacyDeviceImage } from '../model/legacy-device-image';
@@ -20,7 +20,10 @@ import { isLogicalDeviceReferenceId } from '../protocol/device-v2/logical-device
 type EnrollmentCover = Readonly<{ name: string; icon: string }>;
 
 type DisplayRead = { source: LegacySource; inventory: LegacyImportRecord[]; revision: number; target?: string | null };
-type InventoryRead = { retired: Set<string>; denied: Set<string> };
+type InventoryRead = {
+  retired: Set<string>; denied: Set<string>;
+  pages: BehaviorSubject<ReadonlyMap<string, LegacyImportRecord> | undefined>;
+};
 
 function sourceKeyOf(source: LegacySource): string {
   return source.sourceCollection + '/' + source.sourceId;
@@ -111,7 +114,7 @@ export class LegacyImportService {
         }
         this.inventoryRevision++;
         this.loadedEpoch = undefined;
-        this.loadTask = undefined;
+        this.retireInventory();
         this.reading.clear();
         this.displays.clear();
         this.invalidated.next(null);
@@ -134,7 +137,7 @@ export class LegacyImportService {
     // A receipt with an ID but no projection still supersedes pre-import directory reads.
     if (result.results.some(item => item && !item.code && !item.record && item.sourceId)) {
       this.inventoryRevision++;
-      this.loadTask = undefined;
+      this.retireInventory();
       this.loadedEpoch = undefined;
     }
     // A conflict-only batch has no successful records. A pending canvas for
@@ -159,7 +162,7 @@ export class LegacyImportService {
         bySource.delete(key);
         this.reading.delete(key);
       }
-      this.loadTask = undefined;
+      this.retireInventory();
       this.loadedEpoch = undefined;
       const rows = [...bySource.values()];
       const changed = [...changes.values()];
@@ -219,12 +222,22 @@ export class LegacyImportService {
     return [...display, ...available.values()];
   }
 
+  private retireInventory(): void {
+    const pages = this.loadTask?.scan.pages;
+    this.loadTask = undefined;
+    pages?.next(undefined);
+    pages?.complete();
+  }
+
   load(): Promise<LegacyImportRecord[]> {
     const epoch = this.data.sessionEpoch;
     const cache = this.cacheKey;
     if (this.loadTask?.epoch === epoch && this.loadTask.cache === cache) return this.loadTask.promise;
     const revision = this.inventoryRevision;
-    const scan: InventoryRead = { retired: new Set(), denied: new Set() };
+    const scan: InventoryRead = {
+      retired: new Set(), denied: new Set(),
+      pages: new BehaviorSubject<ReadonlyMap<string, LegacyImportRecord> | undefined>(undefined),
+    };
     const promise = this.loadPages(epoch, cache, revision, scan).catch(error => {
       if (revision !== this.inventoryRevision && this.data.sessionEpoch === epoch && cache === this.cacheKey) return this.records.value;
       if (this.data.auth?.accessToken && this.data.sessionEpoch === epoch && cache === this.cacheKey) {
@@ -241,7 +254,7 @@ export class LegacyImportService {
       }
       throw error;
     }).finally(() => {
-      if (this.loadTask?.promise === promise) this.loadTask = undefined;
+      if (this.loadTask?.promise === promise) this.retireInventory();
     });
     this.loadTask = { epoch, cache, promise, scan };
     // A live inventory always wins. A cold start can show read-only tiles
@@ -287,7 +300,11 @@ export class LegacyImportService {
       // Binding a source retires its cached tile, not the live association.
       // An explicit denial also withdraws the route from the running inventory.
       this.loadTask?.scan.retired.add(sourceKey);
-      if (denied || disabled) this.loadTask?.scan.denied.add(sourceKey);
+      const scan = this.loadTask?.scan;
+      if ((denied || disabled) && scan) {
+        scan.denied.add(sourceKey);
+        if (scan.pages.value?.has(sourceKey)) scan.pages.next(scan.pages.value);
+      }
       forgetDirectoryCards(cache, [key]);
       const rows = this.records.value;
       const kept = rows.filter(row => !sameSource(row, key)
@@ -395,7 +412,7 @@ export class LegacyImportService {
     // A paginated read can be older than this receipt, even if it finishes
     // later. Force the next read to observe the post-registration directory.
     this.inventoryRevision++;
-    this.loadTask = undefined;
+    this.retireInventory();
     this.loadedEpoch = undefined;
     const current = this.records.value;
     const matches = current.filter(row => sameSource(row, attempt.source));
@@ -462,6 +479,24 @@ export class LegacyImportService {
         const opening = !previous;
         const replaced = previous && record && !sameSource(previous, record);
         previous = record;
+        const load = this.loadTask;
+        if (opening && !record && onOpening && cache && load?.epoch === epoch && load.cache === cache
+            && !this.records.value.some(row => row.logicalDeviceId === logicalDeviceId)) {
+          // Only advertise a title from this session's authenticated page. Later pages can
+          // still contradict the association. Never use it for detail reads or permissions.
+          return load.scan.pages.pipe(map(rows => {
+            if (!rows || !this.data.auth?.accessToken || this.data.sessionEpoch !== epoch || this.cacheKey !== cache) return undefined;
+            const hits = [...rows.values()].filter(row => row.logicalDeviceId === logicalDeviceId);
+            const card = hits.length === 1 ? hits[0] : undefined;
+            return card && !card.snapshot.disabled && card.snapshot.layout && card.snapshot.layout.format !== 'none'
+              && !load.scan.denied.has(sourceKeyOf(card)) ? card : undefined;
+          }), distinctUntilChanged(), switchMap(card => {
+            if (!card) return of(undefined);
+            onOpening({ ...legacySource(card), logicalDeviceId, previewOnly: true,
+              snapshot: { displayName: card.snapshot.displayName, disabled: true } });
+            return EMPTY;
+          }));
+        }
         if (!record?.snapshot.layout || record.snapshot.layout.format === 'none') return of(record);
         if (record.previewOnly) {
           return of(previews(this.cacheKey).find(row => sameSource(row, record) && row.logicalDeviceId === logicalDeviceId));
@@ -510,6 +545,7 @@ export class LegacyImportService {
       if (cursor !== null) {
         if (!cursor || seen.has(cursor)) throw new Error('旧设备列表分页未完成');
         seen.add(cursor);
+        scan.pages.next(records);
       }
     } while (cursor !== null);
     for (const key of scan.denied) records.delete(key);

@@ -362,6 +362,58 @@ describe('legacy source inventory', () => {
     }
   });
 
+  it('uses a current directory page for a title only and drops it when the account changes', async () => {
+    const first = new Subject<unknown>(), tail = new Subject<unknown>();
+    const { service, data, get } = harness(vi.fn().mockReturnValueOnce(first).mockReturnValueOnce(tail));
+    const directory = service.load();
+    const opening = vi.fn(), update = vi.fn(), other = vi.fn();
+    const sub = service.linkedLayout('device_a', opening).subscribe(update);
+    const unknown = service.linkedLayout('device_unknown', other).subscribe();
+    try {
+      expect(opening).not.toHaveBeenCalled();
+      first.next({ status: 200, data: { items: [full], nextCursor: 'more' } });
+      await vi.waitFor(() => expect(get).toHaveBeenCalledTimes(2));
+      expect(opening).toHaveBeenCalledExactlyOnceWith({
+        sourceId: source.sourceId, sourceCollection: 'devices', logicalDeviceId: 'device_a',
+        previewOnly: true, snapshot: { displayName: 'Lamp', disabled: true },
+      });
+      expect(other).not.toHaveBeenCalled();
+      expect(update.mock.calls.every(([value]) => value === undefined)).toBe(true);
+      expect(service.records.value).toEqual([]);
+      update.mockClear();
+      data.auth.uuid = 'different-owner';
+      data.sessionEpoch++;
+      data.authDataChanged.next();
+      expect(update).toHaveBeenLastCalledWith(undefined);
+      tail.next({ status: 200, data: { items: [], nextCursor: null } });
+      await expect(directory).rejects.toThrow();
+      expect(get).toHaveBeenCalledTimes(2);
+      expect(opening).toHaveBeenCalledTimes(1);
+    } finally { sub.unsubscribe(); unknown.unsubscribe(); }
+  });
+
+  it('withdraws the title on denial before the next directory page and never resurrects it', async () => {
+    const tail = new Subject<unknown>();
+    const { service, get } = harness(vi.fn()
+      .mockReturnValueOnce(of({ status: 200, data: { items: [summary], nextCursor: 'more' } }))
+      .mockReturnValueOnce(tail)
+      .mockReturnValueOnce(throwError(() => new HttpErrorResponse({ status: 403 }))));
+    const directory = service.load();
+    await vi.waitFor(() => expect(get).toHaveBeenCalledTimes(2));
+    const opening = vi.fn(), update = vi.fn();
+    const sub = service.linkedLayout('device_a', opening).subscribe(update);
+    try {
+      expect(opening).toHaveBeenCalledTimes(1);
+      expect(update).not.toHaveBeenCalled();
+      await expect(service.detail(source)).rejects.toMatchObject({ status: 403 });
+      expect(update).toHaveBeenLastCalledWith(undefined);
+      tail.next({ status: 200, data: { items: [], nextCursor: null } });
+      expect(await directory).toEqual([]);
+      expect(opening).toHaveBeenCalledTimes(1);
+      expect(get).toHaveBeenCalledTimes(3);
+    } finally { sub.unsubscribe(); }
+  });
+
   it('starts only the first linked read with a scoped display projection and never demotes a live editor on refresh', async () => {
     const first = new Subject<unknown>(), refresh = new Subject<unknown>();
     const { service, get } = harness(vi.fn().mockReturnValueOnce(of({ status: 200, data: full }))

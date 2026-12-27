@@ -33,6 +33,7 @@ fieldset:focus-within {
   outline: 2px solid var(--ion-color-primary);
   outline-offset: -2px;
 }
+.face.drag-switch { touch-action: pan-y; }
 .face, .slider-controls {
   position: absolute;
   top: 0;
@@ -246,12 +247,50 @@ fieldset:focus-within {
     &.to-on .toggle-glass-lens { animation-name: ios261-toggle-return-left; }
   }
 
+  &[data-flight='dragging'], &[data-flight='awaiting'] {
+    .toggle-inner { opacity: 0; transition: none !important; }
+    .toggle-glass-lens { opacity: 1; }
+  }
+  &[data-flight='dragging'], &[data-flight='drag-returning'] {
+    .toggle-glass-lens {
+      left: var(--ios261-toggle-lens-off-left, -13px);
+      transform: translate3d(var(--toggle-drag-translate, 0px), 0, 0);
+    }
+  }
+  &[data-flight='drag-returning'] {
+    .toggle-inner { animation: ios261-toggle-ui-land 350ms cubic-bezier(0.65, 0, 0.35, 1) both; }
+    .toggle-glass-lens { animation: ios261-toggle-drag-return-on 350ms cubic-bezier(0.65, 0, 0.35, 1) both; }
+    &.to-on .toggle-glass-lens { animation-name: ios261-toggle-drag-return-off; }
+  }
+
   @media (prefers-reduced-motion: reduce) {
     .toggle-box, .toggle-inner { transition: none !important; }
-    &[data-flight] .toggle-inner { animation: none !important; }
+    &[data-flight] .toggle-inner { animation: none !important; opacity: 1; }
     &[data-flight='outbound'] .toggle-inner.on { transform: translate3d(22px, 0, 0) !important; }
     &[data-flight='outbound'] .toggle-inner.off { transform: translate3d(0, 0, 0) !important; }
     &[data-flight] .toggle-glass-lens { animation: none !important; display: none !important; }
+  }
+}
+
+@keyframes ios261-toggle-drag-return-off {
+  0% {
+    opacity: 1;
+    transform: translate3d(var(--toggle-drag-translate, 0px), 0, 0) scale(1);
+  }
+  100% {
+    opacity: 0;
+    transform: translate3d(0, 0, 0) scale(var(--ios261-toggle-collapse-x, 0.5313), var(--ios261-toggle-collapse-y, 0.619));
+  }
+}
+
+@keyframes ios261-toggle-drag-return-on {
+  0% {
+    opacity: 1;
+    transform: translate3d(var(--toggle-drag-translate, 22px), 0, 0) scale(1);
+  }
+  100% {
+    opacity: 0;
+    transform: translate3d(var(--ios261-toggle-travel, 22px), 0, 0) scale(var(--ios261-toggle-collapse-x, 0.5313), var(--ios261-toggle-collapse-y, 0.619));
   }
 }
 

@@ -323,9 +323,15 @@ export class OriginalTileComponent implements DoCheck, OnDestroy {
     this.motion.reset();
   }
 
-  press(): void {
+  beginSwitch(event: PointerEvent): void {
+    const face = event.currentTarget as HTMLElement;
+    const track = this.toggle && face.parentElement?.querySelector('.toggle-box');
+    this.motion.preview(event, track ? track.getBoundingClientRect().width / 60 : 1);
+  }
+
+  press(event: MouseEvent): void {
     if (!this.enabled || this.awaiting || this.type !== 'btn') return;
-    if (!this.motion.allowClick()) return;
+    if (!this.motion.allowClick(event)) return;
     this.tileCommand.emit(this.toggle ? !this.on : null);
   }
 

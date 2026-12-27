@@ -59,6 +59,71 @@ describe('imported original Blinker tiles', () => {
     return { fixture, host: fixture.nativeElement as HTMLElement, command, widget, set };
   }
 
+  it.each([false, true].flatMap(fromOn => [
+    { fromOn, peak: 12, lastMove: true },
+    { fromOn, peak: 12, lastMove: false },
+    { fromOn, peak: 21, lastMove: false },
+  ]))('cancels a deliberate reverse drag from $fromOn (peak $peak, last move $lastMove)', ({ fromOn, peak, lastMove }) => {
+    vi.useFakeTimers();
+    try {
+      const t = render('btn', { mode: 1, lstyle: fromOn ? 3 : 1 }, fromOn, true);
+      const face = t.host.querySelector<HTMLButtonElement>('button.face')!;
+      const widget = t.host.querySelector('widget-button')!;
+      const pointer = (type: string, offset = 0) => {
+        face.dispatchEvent(new MouseEvent(type, { clientX: 32 + (fromOn ? -offset : offset) }));
+        t.fixture.detectChanges();
+      };
+      pointer('pointerdown');
+      vi.advanceTimersByTime(310);
+      pointer('pointermove', peak);
+      // The browser may coalesce the final movement into pointerup.
+      if (lastMove) pointer('pointermove', 4);
+      pointer('pointerup', 4);
+      face.dispatchEvent(new MouseEvent('click', { detail: 1 }));
+      t.fixture.detectChanges();
+      expect(t.command).not.toHaveBeenCalled();
+      expect(widget.getAttribute('data-flight')).toBe('drag-returning');
+      expect(face.getAttribute('aria-pressed')).toBe(String(fromOn));
+      vi.advanceTimersByTime(351); t.fixture.detectChanges();
+      expect(t.host.querySelector('.toggle-glass-lens')).toBeNull();
+      face.click(); // Keyboard activation remains independent.
+      expect(t.command).toHaveBeenCalledExactlyOnceWith(!fromOn);
+    } finally { vi.useRealTimers(); }
+  });
+
+  it('keeps a quick tap, a new press after a cancelled drag and a committed drag distinct', () => {
+    vi.useFakeTimers();
+    try {
+      const t = render('btn', { mode: 1, lstyle: 1 }, false, true);
+      const face = t.host.querySelector<HTMLButtonElement>('button.face')!;
+      const pointer = (type: string, clientX = 0) => face.dispatchEvent(new MouseEvent(type, { clientX }));
+      const click = () => face.dispatchEvent(new MouseEvent('click', { detail: 1 }));
+      pointer('pointerdown');
+      vi.advanceTimersByTime(300);
+      pointer('pointermove', 12);
+      pointer('pointermove', 4);
+      pointer('pointercancel');
+      expect(t.command).not.toHaveBeenCalled();
+      pointer('pointerdown');
+      vi.advanceTimersByTime(299);
+      pointer('pointermove', 12);
+      pointer('pointermove', 4);
+      pointer('pointerup', 4);
+      click();
+      expect(t.command).toHaveBeenCalledExactlyOnceWith(true);
+      vi.advanceTimersByTime(1500);
+      pointer('pointerdown');
+      vi.advanceTimersByTime(300);
+      pointer('pointermove', 12);
+      pointer('pointermove', 4);
+      pointer('pointermove', 21);
+      pointer('pointerup', 21);
+      click();
+      expect(t.command).toHaveBeenCalledTimes(2);
+      expect(t.command).toHaveBeenLastCalledWith(true);
+    } finally { vi.useRealTimers(); }
+  });
+
   it.each([false, true])('does not invert an external State received during a press starting at %s', fromOn => {
     vi.useFakeTimers();
     try {
