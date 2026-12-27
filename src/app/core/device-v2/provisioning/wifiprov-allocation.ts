@@ -24,6 +24,9 @@ export interface WiFiProvAllocationStore {
   complete(instance: Uint8Array, logicalDeviceId: string): Promise<void>;
 }
 
+type CreatePort = Pick<DeviceV2ManagementService, 'createDeviceKeyV2'>;
+type FreshCreateWindow = <T>(prepareAndCreate: (port: CreatePort) => Promise<T>) => Promise<T>;
+
 // Only first allocation. Admin installation/rotation remains in WiFiProvAdmin.
 // The journal contains request identity and public context, never DeviceKey.
 export class WiFiProvAllocation {
@@ -38,24 +41,34 @@ export class WiFiProvAllocation {
     return this.allocate(instance, name, false, mode);
   }
 
-  async createNew(instance: Uint8Array, name: string, mode?: WiFiProvCreateMode): Promise<DeviceKeyRevealData> {
+  async createNew(instance: Uint8Array, name: string, mode?: WiFiProvCreateMode,
+    admitFresh?: FreshCreateWindow): Promise<DeviceKeyRevealData> {
     if (!this.store.prepareNew) throw Error('WIFIPROV_FRESH_ALLOCATION_UNSUPPORTED');
-    return this.allocate(instance, name, true, mode);
+    return this.allocate(instance, name, true, mode, admitFresh);
   }
 
-  private async allocate(input: Uint8Array, name: string, freshOnly: boolean, mode?: WiFiProvCreateMode): Promise<DeviceKeyRevealData> {
+  private async allocate(input: Uint8Array, name: string, freshOnly: boolean, mode?: WiFiProvCreateMode,
+    admitFresh?: FreshCreateWindow): Promise<DeviceKeyRevealData> {
     if (!(input instanceof Uint8Array) || input.length !== 16 || !input.some(Boolean)) throw Error('WIFIPROV_ALLOCATION_INSTANCE_INVALID');
     const instance = Uint8Array.from(input);
-    const record = await this.step(() => freshOnly
-      ? this.store.prepareNew!(instance.slice(), name, mode) : this.store.prepare(instance.slice(), name, mode));
-    let context = record.context;
-    let created = false;
-    if (!context) {
+    // A fresh SoftAP attempt must finish its network wait before journalling.
+    // Once persisted, even a lost CREATE reply must keep the original intent.
+    const prepareAndCreate = async (port: CreatePort) => {
+      const record = await this.step(() => freshOnly
+        ? this.store.prepareNew!(instance.slice(), name, mode) : this.store.prepare(instance.slice(), name, mode));
+      if (record.context) return { record, response: undefined };
       // Only the persisted record selects the request body. A gateway upgrade
       // or rollback since a lost CREATE must not change an in-flight request.
       const response = await this.step(() => record.wifiProvCreate === 'instance-v1'
-        ? this.management.createDeviceKeyV2(record.name, record.requestId, 'diy', undefined, instance.slice())
-        : this.management.createDeviceKeyV2(record.name, record.requestId, 'diy'));
+        ? port.createDeviceKeyV2(record.name, record.requestId, 'diy', undefined, instance.slice())
+        : port.createDeviceKeyV2(record.name, record.requestId, 'diy'));
+      return { record, response };
+    };
+    const { record, response } = admitFresh ? await admitFresh(prepareAndCreate) : await prepareAndCreate(this.management);
+    let context = record.context;
+    let created = false;
+    if (!context) {
+      if (!response) throw Error('WIFIPROV_ALLOCATION_RESPONSE_INVALID');
       const device = response.data?.device;
       if (![200, 201].includes(response.status) || device?.state !== 'active' || device.deviceType !== 'diy') {
         throw Error('WIFIPROV_ALLOCATION_RESPONSE_INVALID');

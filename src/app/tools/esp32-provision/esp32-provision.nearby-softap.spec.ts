@@ -1,5 +1,6 @@
 import { TestBed } from '@angular/core/testing';
 import { ActivatedRoute, provideRouter } from '@angular/router';
+import { Capacitor } from '@capacitor/core';
 import { AlertController, NavController, ToastController, provideIonicAngular } from '@ionic/angular/standalone';
 import { BehaviorSubject, Subject } from 'rxjs';
 import { DeviceUiPort } from '../../core/device-v2/device-ui.port';
@@ -165,6 +166,27 @@ describe('nearby SoftAP discovery on the production provisioning template', () =
     expect(bridge.connect).not.toHaveBeenCalled();
     expect(bridge.scanWifiNetworks).not.toHaveBeenCalled();
     expect(bridge.provision).not.toHaveBeenCalled();
+  });
+
+  it('honours Android restart evidence before suggesting manual entry, settings or another scan', async () => {
+    vi.spyOn(Capacitor, 'getPlatform').mockReturnValue('android');
+    bridge.discoverNearbySoftAp.mockRejectedValueOnce({
+      code: 'WIFIPROV_SCOPE_QUARANTINED', data: { nativeRestartRequired: true },
+    });
+    const { page, fixture, element } = await render();
+    element.querySelector<HTMLButtonElement>('#discover-softap')!.click();
+    await fixture.whenStable();
+    expect(page.nativeRestartRequired).toBe(true);
+    expect(page.phase).toBe('error');
+    expect(page.nearbySoftApScanning).toBe(false);
+    expect(page.nearbySoftApMessage).toBe('');
+    expect(element.querySelector('.status-card')?.textContent).toContain('完全退出并重新打开 App');
+    expect(element.querySelector('#discover-softap, #nearby-softap-settings, .status-card .retry-button')).toBeNull();
+    expect(element.querySelector<HTMLInputElement>('#device-name')?.disabled).toBe(true);
+    await page.startOver(); await page.discoverNearbySoftAp();
+    expect(bridge.discoverNearbySoftAp).toHaveBeenCalledOnce();
+    expect(openAndroid).not.toHaveBeenCalled();
+    expect(bridge.connect).not.toHaveBeenCalled();
   });
 
   it.each([

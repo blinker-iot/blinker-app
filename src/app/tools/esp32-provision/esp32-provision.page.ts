@@ -534,7 +534,7 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
   }
 
   get offersNearbySoftAp(): boolean {
-    return this.nativeSupported && supportsNearbySoftAp(this.capabilities);
+    return this.nativeSupported && !this.nativeSessionQuarantined && supportsNearbySoftAp(this.capabilities);
   }
 
   get automaticSoftApUnavailable(): boolean {
@@ -950,6 +950,12 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
       }
     } catch (error) {
       if (this.current(generation)) {
+        if (this.androidSessionRetired(error)) {
+          this.clearNearbySoftAp();
+          this.quarantineBleSession();
+          this.setError('当前配网会话已结束。');
+          return;
+        }
         this.nearbySoftApMessage = nearbySoftApFailureText(error, !this.noHotspotConnection);
         this.nearbySettings = nearbySoftApSettingsTarget(error);
       }
@@ -2903,9 +2909,24 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
     const expected = this.currentAccount();
     const guide = !this.reconfiguring ? prepareDeviceGuide(this.dataService) : undefined;
     this.confirmNewDeviceGuide = undefined;
-    const allocation = new WiFiProvAllocation(this.allocationStore, management, () => this.checkAccount(expected),
-      id => this.bindDeviceGuide(guide, id));
-    return freshOnly ? allocation.createNew(instance, this.blinkerDeviceName, mode) : allocation.create(instance, this.blinkerDeviceName, mode);
+    const stages = freshOnly ? this.softApStages : undefined;
+    const check = () => {
+      this.checkAccount(expected);
+      if (!freshOnly) return;
+      if (!stages || this.softApStages !== stages || stages.state !== 'cloud') throw new ProvisioningNotice('配网事务已结束');
+      if (this.softApNetworkUnconfirmed) assertWiFiProvCloudTransport('softap');
+    };
+    const allocation = new WiFiProvAllocation(this.allocationStore, management, check, id => this.bindDeviceGuide(guide, id));
+    if (!freshOnly) return allocation.create(instance, this.blinkerDeviceName, mode);
+    if (!stages) throw Error('WIFIPROV_STAGE_INVALID');
+    // Run the same Cloud checks as managementPort, but include prepareNew in
+    // this one CREATE step. A second network wait after prepare could strand
+    // a never-sent intent. Reveal still goes through its own guarded port.
+    return allocation.createNew(instance, this.blinkerDeviceName, mode, work => stages.cloud(async () => {
+      await this.assertProvisioningCloudNetwork();
+      check();
+      return work(this.deviceManagement);
+    }));
   }
 
   // Keep only the public id and the pre-CREATE snapshot while waiting for
@@ -3648,7 +3669,7 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
     this.passwordVisible = false;
     this.phase = 'error';
     this.statusMessage = this.nativeSessionQuarantined
-      ? '当前蓝牙配网会话无法在本次运行中恢复。请完全退出并重新打开 App，不要清除数据。'
+      ? `当前${this.transport === 'ble' ? '蓝牙' : ''}配网会话无法在本次运行中恢复。请完全退出并重新打开 App，不要清除数据。`
       : this.nativeRestartRequired
         ? '热点配网连接关闭尚未确认。请完全退出并重新打开 App，不要清除数据。'
         : message;

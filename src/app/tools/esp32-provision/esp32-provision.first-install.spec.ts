@@ -1040,6 +1040,68 @@ describe('AR-4n explicit first-install Page on the original identity/stage chain
     expect(WiFiProv.provisionBlinkerWifi).not.toHaveBeenCalled();
   });
 
+  it('allows a manual restart after the phone goes offline between the last lookup and fresh CREATE', async () => {
+    const online = vi.spyOn(window.navigator, 'onLine', 'get').mockReturnValue(true);
+    const f = await setup(); await f.connect();
+    f.management.resolveDeviceInstanceV2
+      .mockResolvedValueOnce({ status: 200, data: { device: null } })
+      .mockImplementationOnce(async () => {
+        online.mockReturnValue(false);
+        return { status: 200, data: { device: null } };
+      });
+    const work = tracked(f.page.provision()); await turn();
+    f.page.continueHandoff(); await turn();
+    expect(f.management.resolveDeviceInstanceV2).toHaveBeenCalledTimes(2);
+    expect(f.page.waitingForPhoneNetwork).toBe(true);
+    await vi.advanceTimersByTimeAsync(WIFI_PROV_COMPLETION_WINDOW_MS);
+    await work;
+    expect(f.page.phase).toBe('error');
+    expect(f.page.statusMessage).toContain('等待手机网络恢复超时');
+    expect(f.page.waitingForPhoneNetwork).toBe(false);
+    expect(f.store.prepareNew).not.toHaveBeenCalled();
+    expect(f.record()).toBeUndefined();
+    online.mockReturnValue(true); window.dispatchEvent(new Event('online')); await turn();
+    expect(f.management.createDeviceKeyV2).not.toHaveBeenCalled();
+    expect(f.management.registerDirectAdminV2).not.toHaveBeenCalled();
+    expect(WiFiProv.bootstrapBlinkerAccess).not.toHaveBeenCalled();
+    expect(WiFiProv.provisionBlinkerWifi).not.toHaveBeenCalled();
+
+    await f.page.startOver(); await f.connect();
+    const local = await f.toLocal(); await local.resume(); await local.work;
+    expect(f.store.prepareNew).toHaveBeenCalledOnce();
+    expect(f.management.createDeviceKeyV2).toHaveBeenCalledOnce();
+    expect(f.management.registerDirectAdminV2).toHaveBeenCalledOnce();
+    expect(WiFiProv.bootstrapBlinkerAccess).toHaveBeenCalledOnce();
+    expect(WiFiProv.provisionBlinkerWifi).toHaveBeenCalledOnce();
+    expect(f.page.completion).toMatchObject({ officialReceipt: 'confirmed', cloud: 'online', outcome: 'ready' });
+    noGenericWrites();
+  });
+
+  it('retains the fresh intent on a lost CREATE reply and blocks even a manual second submission', async () => {
+    const f = await setup(); await f.connect();
+    let atDispatch: WiFiProvAllocationRecord | undefined;
+    f.management.createDeviceKeyV2.mockImplementationOnce(async () => {
+      atDispatch = f.record();
+      throw Error('CREATE reply lost');
+    });
+    const work = tracked(f.page.provision()); await turn();
+    f.page.continueHandoff(); await work;
+    expect(f.page.phase).toBe('error');
+    expect(atDispatch).toEqual(f.prepared);
+    expect(f.record()).toBe(atDispatch);
+    await f.page.startOver(); await f.connect(); await f.page.provision();
+    expect(f.page.statusMessage).toContain('设备身份尚未确认');
+    expect(f.record()).toBe(atDispatch);
+    expect(f.store.prepareNew).toHaveBeenCalledOnce();
+    expect(f.store.complete).not.toHaveBeenCalled();
+    expect(f.management.createDeviceKeyV2).toHaveBeenCalledOnce();
+    expect(f.management.revealDeviceKeyV2).not.toHaveBeenCalled();
+    expect(f.management.registerDirectAdminV2).not.toHaveBeenCalled();
+    expect(WiFiProv.bootstrapBlinkerAccess).not.toHaveBeenCalled();
+    expect(WiFiProv.provisionBlinkerWifi).not.toHaveBeenCalled();
+    noGenericWrites();
+  });
+
   it.each(['deadline', 'page leave', 'account change'] as const)(
     'ends the pre-write SoftAP network wait on %s without Cloud or WiFi',
     async outcome => {
