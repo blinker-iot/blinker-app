@@ -892,6 +892,64 @@ describe('DeviceV2Session', () => {
     await session.close();
   });
 
+  it('blocks Commands on a newer offline Presence and requires fresh State after recovery', async () => {
+    const channel = new FakeChannel(), server = installServer(channel, { presence: true });
+    const session = new DeviceV2Session(channel, undefined, { requestId: requestIds() });
+    server.presenceBody(hexToBytes('a200f5011864')); // Online at 100.
+    try {
+      await session.start();
+      await session.subscribePresence(logicalDeviceId);
+      await session.ensureReady(logicalDeviceId);
+      expect(session.store.snapshot(logicalDeviceId)).toMatchObject({
+        cloudReachable: true, cloudLastSeenAt: 100, stateFresh: true, stateRevision: 2,
+      });
+      const sent = channel.published.length;
+      channel.emit(encodeFrame({
+        kind: Bbp2MessageKind.Delivery, flags: Bbp2FrameFlag.IsResponse, sequence: 201,
+        body: presenceNotificationBody(hexToBytes('a200f4011865')),
+      }));
+      expect(session.store.snapshot(logicalDeviceId)).toMatchObject({ cloudReachable: false, cloudLastSeenAt: 101 });
+      await expect(session.command(logicalDeviceId, 'power', true)).rejects.toMatchObject({
+        code: 'DEVICE_V2_TARGET_UNREACHABLE',
+      });
+      expect(channel.published).toHaveLength(sent);
+
+      channel.emit(encodeFrame({
+        kind: Bbp2MessageKind.Delivery, flags: Bbp2FrameFlag.IsResponse, sequence: 202,
+        body: presenceNotificationBody(hexToBytes('a200f5011866')),
+      }));
+      expect(session.store.snapshot(logicalDeviceId)).toMatchObject({
+        cloudReachable: true, cloudLastSeenAt: 102, stateFresh: false,
+      });
+      server.stateBody(hexToBytes('a5000101000202030204a101f5'));
+      await session.ensureReady(logicalDeviceId);
+      expect(channel.published.slice(sent).map(frame => decodeDeliveryBody(decodeFrame(frame).body).messageKind))
+        .toEqual([Bbp2MessageKind.StateRequest]);
+      expect(session.store.snapshot(logicalDeviceId)).toMatchObject({ stateFresh: true, stateRevision: 1 });
+    } finally { await session.close(); }
+  });
+
+  it('keeps a newer online notification delivered in the same tick after a false/null Subscribe response', async () => {
+    const channel = new FakeChannel(), server = installServer(channel, { presence: true });
+    const session = new DeviceV2Session(channel, undefined, { requestId: requestIds() });
+    server.presenceBody(hexToBytes('a200f401f6'));
+    try {
+      await session.start();
+      const respond = channel.responder!;
+      channel.responder = payload => {
+        const result = respond(payload);
+        // Deliver the update before the Subscribe promise can apply its older snapshot.
+        channel.emit(encodeFrame({
+          kind: Bbp2MessageKind.Delivery, flags: Bbp2FrameFlag.IsResponse, sequence: 201,
+          body: presenceNotificationBody(hexToBytes('a200f5011864')),
+        }));
+        return result;
+      };
+      await expect(session.subscribePresence(logicalDeviceId)).resolves.toBe(true);
+      expect(session.store.snapshot(logicalDeviceId)).toMatchObject({ cloudReachable: true, cloudLastSeenAt: 100 });
+    } finally { await session.close(); }
+  });
+
   it('retransmits the exact Route frame once when a response is lost', async () => {
     const channel = new FakeChannel();
     installServer(channel, { dropFirstManifest: true });
