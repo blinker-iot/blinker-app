@@ -260,6 +260,12 @@ describe('Login code production template and lifecycle', () => {
     const f = await render(), data = TestBed.inject(DataService);
     f.page.setRegistration(true);
     f.page.registrationAgreed = true;
+    await f.settle();
+    f.enter('email', 'stale@si'); await f.settle();
+    const email = f.element.querySelector<HTMLInputElement>('input[name=email]')!;
+    email.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true }));
+    await f.settle();
+    expect(email.getAttribute('aria-activedescendant')).toBe('email-option-0');
     f.page.startCountdown();
     f.enter('code', '123456'); await f.settle();
     if (paused) f.active.next(false);
@@ -280,6 +286,8 @@ describe('Login code production template and lifecycle', () => {
     expect(f.page.code).toBe('');
     expect(f.page.countdown).toBe(0);
     expect(data.takeSessionExpiryNotice()).toBe(false);
+    expect(f.element.querySelector('#email-suggestions')).toBeNull();
+    expect(f.element.querySelector('input[name=email]')!.hasAttribute('aria-activedescendant')).toBe(false);
     f.enter('email', 'next@example.invalid');
     f.active.next(false); f.active.next(true); await f.settle();
     expect(f.page.email).toBe('next@example.invalid');
@@ -466,6 +474,25 @@ describe('Login code production template and lifecycle', () => {
     f.http.verify();
   });
 
+  it('updates the settings and email labels without losing the current suffix selection on language change', async () => {
+    const f = await render(), tr = TestBed.inject(TranslateService);
+    tr.setTranslation('zh_cn', { SETTINGS: { TITLE: '设置' }, ACCOUNT: { EMAIL: '邮箱' } });
+    tr.setTranslation('en', { SETTINGS: { TITLE: 'Settings' }, ACCOUNT: { EMAIL: 'Email' } });
+    tr.use('zh_cn'); await f.settle();
+    f.enter('email', 'Example@si'); await f.settle();
+    const settings = f.element.querySelector('.settings-button')!;
+    const email = f.element.querySelector<HTMLInputElement>('input[name=email]')!;
+    email.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true }));
+    await f.settle();
+    expect(settings.getAttribute('aria-label')).toBe('设置');
+    expect(email.getAttribute('aria-label')).toBe('邮箱');
+    tr.use('en'); await f.settle();
+    expect(settings.getAttribute('aria-label')).toBe('Settings');
+    expect(email.getAttribute('aria-label')).toBe('Email');
+    expect(email.value).toBe('Example@si');
+    expect(f.element.querySelector('[role=option][aria-selected=true]')?.textContent).toContain('Example@sina.com');
+  });
+
   it('supports keyboard navigation and dismisses stale suggestions on blur, page leave and method change', async () => {
     const f = await render('China');
     f.element.querySelector<HTMLButtonElement>('button.email-login-link')!.click();
@@ -486,6 +513,12 @@ describe('Login code production template and lifecycle', () => {
     await key('Enter');
     expect(f.page.email).toBe('Demo@qq.com');
     expect(input.getAttribute('aria-expanded')).toBe('false');
+    f.enter('email', 'Demo@si');
+    await f.settle();
+    await key('Enter');
+    expect(input.value).toBe('Demo@si');
+    expect(input.getAttribute('aria-expanded')).toBe('false');
+    expect(f.notice.showToast).not.toHaveBeenCalled();
     f.enter('email', 'Demo@');
     await f.settle();
     await key('Escape');
@@ -803,6 +836,34 @@ describe('Login code production template and lifecycle', () => {
     expect(request.request.body.code).toBe(replacement);
     request.flush({ status: 401 }, { status: 401, statusText: 'Unauthorized' });
     await login;
+  });
+
+  it('keeps a padded expired code disabled, including when the expiry crosses loading', async () => {
+    const f = await render();
+    f.button.click();
+    (await f.issuedEmailRequest()).flush({ status: 200, data: { expires_in: 30 } }); await f.settle();
+    f.enter('code', '0123'); await f.settle();
+    let release!: () => void;
+    f.notice.showLoading.mockImplementationOnce(() => new Promise<void>(resolve => { release = resolve; }));
+    const submit = f.element.querySelector<HTMLButtonElement>('button[type=submit]')!;
+    submit.click(); await f.settle();
+    expect(f.page.codeBusy).toBe(true);
+    vi.setSystemTime(Date.now() + 30_000);
+    release(); await f.settle();
+    f.http.expectNone(API.AUTH.EMAIL_LOGIN);
+    expect(f.page.codeBusy).toBe(false);
+    expect(submit.disabled).toBe(true);
+    f.enter('code', ' 0123 '); await f.settle();
+    expect(submit.disabled).toBe(true);
+    expect(f.element.querySelector('#code-validity')?.textContent).toContain('ACCOUNT.CODE_EXPIRED');
+    expect(f.page.countdown).toBe(30);
+    f.enter('code', ''); f.enter('code', '0123'); await f.settle();
+    expect(submit.disabled).toBe(false);
+    submit.click(); await f.settle();
+    const login = f.http.expectOne(API.AUTH.EMAIL_LOGIN);
+    expect(login.request.body.code).toBe('0123');
+    login.flush({ status: 401 }, { status: 401, statusText: 'Unauthorized' });
+    await f.settle();
   });
 
   it('does not age out an email entry with no issued lifetime', async () => {

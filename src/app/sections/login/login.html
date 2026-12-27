@@ -12,7 +12,7 @@
       <ion-button
         fill="clear"
         class="header-action settings-button"
-        aria-label="打开设置"
+        [attr.aria-label]="'SETTINGS.TITLE' | translate"
         (click)="openSettings()"
       >
         <i class="fa-light fa-gear" aria-hidden="true"></i>

@@ -4,7 +4,7 @@ import { HttpErrorResponse } from '@angular/common/http';
 import { SecureStorage } from '@aparajita/capacitor-secure-storage';
 import { Capacitor } from '@capacitor/core';
 import { Wechat } from 'capacitor-wechat';
-import { BehaviorSubject, of, Subject, throwError, TimeoutError } from 'rxjs';
+import { BehaviorSubject, type Observable, of, Subject, throwError, TimeoutError } from 'rxjs';
 import { afterEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 import { API } from '../../configs/api.config';
 import { setServiceRegion } from '../../configs/service-region.config';
@@ -28,6 +28,11 @@ vi.mock('capacitor-wechat', () => ({
     login: vi.fn(async () => ({ state: 'fixture', code: 'code' })),
   },
 }));
+vi.mock('altcha-lib/v1', () => ({
+  solveChallenge: vi.fn(() => ({
+    promise: Promise.resolve({ number: 7, took: 1 }), controller: new AbortController(),
+  })),
+}));
 
 const emailResponse = { data: { access_token: 'first', refresh_token: 'first-refresh' } };
 const saved = { accessToken: 'second', refreshToken: 'second-refresh', tokenType: 'bearer' };
@@ -46,14 +51,14 @@ function setup(returnSharing = false) {
   const active = new BehaviorSubject(true);
   const sent = deferred(), response = new Subject<typeof emailResponse>();
   const http = {
-    post: vi.fn((url: string) => {
+    post: vi.fn((url: string): Observable<unknown> => {
       if (url === API.AUTH.WECHAT_MOBILE_START) {
         return of({ data: { login_id: 'login', app_id: 'app', state: 'fixture', scope: 'user', expires_in: 60 } });
       }
       sent.resolve();
       return response;
     }),
-    get: vi.fn((url: string) => of({ data: url === API.AUTH.ME ? { id: 'fixture-user' } : {} })),
+    get: vi.fn((url: string): Observable<unknown> => of({ data: url === API.AUTH.ME ? { id: 'fixture-user' } : {} })),
   };
   const nav = { navigateRoot: vi.fn() };
   const notice = { showLoading: vi.fn(), hideLoading: vi.fn(), showToast: vi.fn() };
@@ -70,7 +75,7 @@ function setup(returnSharing = false) {
   onTestFinished(() => page.ngOnDestroy());
   page.email = 'fixture@example.invalid';
   page.code = '000000';
-  return { page, data, auth, user, http, nav, active, sent, response };
+  return { page, data, auth, user, http, nav, active, sent, response, notice };
 }
 
 async function setupRetry() {
@@ -95,6 +100,63 @@ afterEach(() => {
 });
 
 describe('Login recovery with real session ownership', () => {
+  function setupCodeRequest() {
+    const f = setup();
+    f.http.get.mockReturnValue(of({
+      algorithm: 'SHA-256', challenge: 'challenge', maxnumber: 100, salt: 'salt', signature: 'signature',
+    }));
+    return f;
+  }
+
+  it.each(['resume', 'leave', 'replace', 'edit'])('reports a background code failure once only to its original form after %s', async action => {
+    const f = setupCodeRequest(), dispatched = deferred(), network = new Subject<never>();
+    f.http.post.mockImplementationOnce(() => {
+      dispatched.resolve();
+      return network;
+    });
+    const pending = f.page.sendCode(new Event('click'));
+    await dispatched.promise;
+    f.active.next(false);
+    network.error(new HttpErrorResponse({ status: 0 }));
+    await pending;
+    expect(f.notice.showToast).not.toHaveBeenCalled();
+    if (action === 'leave') { f.page.ionViewWillLeave(); f.page.ionViewWillEnter(); }
+    if (action === 'replace') await f.data.setAuthData(saved);
+    if (action === 'edit') {
+      f.page.changeEmail('second@example.invalid');
+      f.page.changeEmail('fixture@example.invalid');
+    }
+    f.active.next(true);
+    f.active.next(false);
+    f.active.next(true);
+    if (action === 'resume') expect(f.notice.showToast).toHaveBeenCalledExactlyOnceWith('sendCodeFailed');
+    else expect(f.notice.showToast).not.toHaveBeenCalled();
+    expect(f.http.post).toHaveBeenCalledOnce();
+    expect(f.page.countdown).toBe(0);
+  });
+
+  it('keeps the recipient and code offline and sends only on an explicit retry after resume', async () => {
+    const f = setupCodeRequest();
+    f.http.post.mockReturnValueOnce(throwError(() => new HttpErrorResponse({ status: 0 })))
+      .mockReturnValueOnce(of({ status: 200, data: { expires_in: 180 } }));
+    const send = () => f.page.sendCode(new Event('click'));
+    await Promise.all([send(), send()]);
+    expect(f.notice.showToast).toHaveBeenCalledExactlyOnceWith('sendCodeFailed');
+    expect(f.page.sendingCode || f.page.preparingCode).toBe(false);
+    f.active.next(false);
+    f.active.next(true);
+    expect(f.http.post).toHaveBeenCalledOnce();
+    expect(f.page.email).toBe('fixture@example.invalid');
+    expect(f.page.code).toBe('000000');
+    expect(f.page.countdown).toBe(0);
+    await Promise.all([send(), send()]);
+    expect(f.http.get.mock.calls.map(([url]) => url)).toEqual([API.AUTH.ALTCHA_CHALLENGE, API.AUTH.ALTCHA_CHALLENGE]);
+    expect(f.http.post.mock.calls.map(([url]) => url)).toEqual([API.AUTH.EMAIL_CODE, API.AUTH.EMAIL_CODE]);
+    expect(f.page.code).toBe('');
+    expect(f.page.codeDuration).toBe(3);
+    expect(f.page.countdown).toBe(60);
+  });
+
   it('retries only the failed profile read with the committed GitHub session and returns to sharing', async () => {
     const f = setup(true);
     await f.data.setAuthData(saved);

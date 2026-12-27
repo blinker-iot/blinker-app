@@ -48,7 +48,92 @@ function setup() {
 
 afterEach(() => { vi.restoreAllMocks(); vi.clearAllMocks(); });
 
+describe('LoginPage expiry during entry and submission', () => {
+  async function issuedEmail() {
+    vi.useFakeTimers();
+    const f = setup();
+    Object.assign(f.auth, {
+      sendEmailCode: async (_address: string, guard: { onSending(): void; onCodeLifetime(seconds: number): void }) => {
+        guard.onSending();
+        guard.onCodeLifetime(30);
+        return true;
+      },
+    });
+    await f.page.sendCode(new Event('click'));
+    f.page.code = '0123';
+    expect(f.page.codeDuration).toBe(30);
+    return f;
+  }
+
+  afterEach(() => { vi.useRealTimers(); });
+
+  it('keeps an expired email code blocked across whitespace-only edits but allows retyping', async () => {
+    const f = await issuedEmail();
+    vi.setSystemTime(Date.now() + 30_000);
+    f.page.code = ' 0123 ';
+    await f.page.login();
+    expect(f.auth.loginWithEmailCode).not.toHaveBeenCalled();
+    expect(f.page.expiredEntry).toBe(true);
+    expect(f.page.countdown).toBe(30);
+    f.page.code = '';
+    f.page.code = '0123';
+    await f.page.login();
+    expect(f.auth.loginWithEmailCode).toHaveBeenCalledOnce();
+    f.page.ngOnDestroy();
+  });
+
+  it('does not send a code expiring while the loading overlay opens', async () => {
+    const f = await issuedEmail(), overlay = deferred<void>();
+    f.notice.showLoading.mockImplementationOnce(() => overlay.promise);
+    const pending = f.page.login();
+    expect(f.page.codeBusy).toBe(true);
+    vi.setSystemTime(Date.now() + 30_000);
+    overlay.resolve();
+    await pending;
+    expect(f.auth.loginWithEmailCode).not.toHaveBeenCalled();
+    expect(f.notice.hideLoading).toHaveBeenCalledOnce();
+    expect(f.page.codeBusy).toBe(false);
+    expect(f.page.expiredEntry).toBe(true);
+    f.page.ngOnDestroy();
+  });
+
+  it('drops keyboard and click candidates when the session ends on the login route', () => {
+    const f = setup();
+    f.page.changeEmail('example@si');
+    f.page.suggestEmail();
+    f.page.onEmailKey(new KeyboardEvent('keydown', { key: 'ArrowDown' }));
+    const option = f.page.emailOptions[f.page.activeEmailOption];
+    expect(option).toBe('example@sina.com');
+    f.data.takeSessionExpiryNotice.mockReturnValueOnce(true);
+    f.data.authDataChanged.next();
+    f.page.onEmailKey(new KeyboardEvent('keydown', { key: 'Enter' }));
+    f.page.selectEmail(option);
+    expect(f.page.email).toBe('');
+    expect(f.page.emailOptions).toEqual([]);
+    expect(f.page.activeEmailOption).toBe(-1);
+    f.page.ngOnDestroy();
+  });
+});
+
 describe('LoginPage session and cached-page boundaries', () => {
+  it('consumes Enter only for an open suffix menu, leaving composition and the typed address alone', () => {
+    const f = setup();
+    f.page.changeEmail('example@si');
+    f.page.suggestEmail();
+    const enter = (isComposing: boolean) => {
+      const event = new KeyboardEvent('keydown', { key: 'Enter', isComposing, cancelable: true });
+      f.page.onEmailKey(event);
+      return event.defaultPrevented;
+    };
+    expect(enter(true)).toBe(false);
+    expect(f.page.emailOptions).toHaveLength(2);
+    expect(enter(false)).toBe(true);
+    expect(f.page.emailOptions).toHaveLength(0);
+    expect(f.page.email).toBe('example@si');
+    expect(enter(false)).toBe(false);
+    f.page.ngOnDestroy();
+  });
+
   it('observes confirmed expiry only while visible, with one subscription per visit', () => {
     const { page, data, active } = setup();
     page.ionViewWillEnter();

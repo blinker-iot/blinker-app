@@ -132,10 +132,11 @@ export class LoginPage implements OnDestroy {
   onEmailKey(event: KeyboardEvent): void {
     const count = this.emailOptions.length;
     if (!count || event.isComposing || this.codeBusy) return;
-    if (event.key === 'Escape') {
+    if (event.key === 'Escape' || (event.key === 'Enter' && this.activeEmailOption < 0)) {
+      // Dismiss without picking a suffix or implicitly submitting the form.
       event.preventDefault();
       this.closeEmailMenu();
-    } else if (event.key === 'Enter' && this.activeEmailOption >= 0) {
+    } else if (event.key === 'Enter') {
       event.preventDefault();
       this.selectEmail(this.emailOptions[this.activeEmailOption]);
     } else if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
@@ -159,6 +160,14 @@ export class LoginPage implements OnDestroy {
   set code(value: string) {
     // Only an untouched complete entry can age out here. A later edit (even
     // retyping the same digits) may be a new code issued on another phone.
+    // Email login and binding trim the code before sending. Whitespace alone
+    // must not turn the same expired entry into a fresh one.
+    if (this.timedEntryMethod === this.method &&
+        (value === this.enteredCode || (this.method === 'email' && value.trim() === this.enteredCode.trim()))) {
+      this.enteredCode = value;
+      this.syncCountdown();
+      return;
+    }
     const deadline = this.codeHints[this.method]?.validUntil ?? 0;
     const now = Date.now();
     // A new entry may also be the first input after expiry, including on
@@ -186,6 +195,7 @@ export class LoginPage implements OnDestroy {
   private readonly visibilitySubscription: Subscription;
   private viewSubscriptions?: Subscription;
   private codePreparation?: AbortController;
+  private pendingCodeFailure?: () => boolean;
   get preparingCode(): boolean { return !!this.codePreparation; }
   sendingCode = false;
   private destroyed = false;
@@ -228,6 +238,9 @@ export class LoginPage implements OnDestroy {
       this.syncCountdown();
       if (active) {
         this.showExpiryIfNeeded();
+        const failed = this.pendingCodeFailure;
+        this.pendingCodeFailure = undefined;
+        if (this.canPresent && !this.socialPending && failed?.()) void this.noticeService.showToast('sendCodeFailed');
         this.loginRequest?.resume?.();
       }
     });
@@ -246,6 +259,7 @@ export class LoginPage implements OnDestroy {
     if (this.destroyed) return;
     const region = getServiceRegion();
     if (this.region !== region) {
+      this.closeEmailMenu();
       this.region = region;
       this.phoneAvailable = region === 'China';
       this.registrationAgreed = false;
@@ -366,6 +380,7 @@ export class LoginPage implements OnDestroy {
   private showExpiryIfNeeded(): void {
     if (!this.canPresent || !this.dataService.takeSessionExpiryNotice()) return;
     this.cancelCodePreparation();
+    this.closeEmailMenu();
     this.registering = this.registrationAgreed = false;
     this.clearCodeHint();
     this.loginStatus = 'ACCOUNT.SESSION_ENDED';
@@ -468,6 +483,7 @@ export class LoginPage implements OnDestroy {
     let validity = method === 'phone' ? SMS_VALIDITY_SECONDS : 0;
     let retryAfterSeconds = 0;
     let installationLimit = false;
+    const visit = this.viewSubscriptions;
     const epoch = this.dataService.sessionEpoch;
     const scope = captureAuthSessionScope();
     const task = this.codePreparation = new AbortController();
@@ -514,6 +530,10 @@ export class LoginPage implements OnDestroy {
         const sent = method === 'phone' ? 'smsCodeSent' : 'codeSent';
         const limited = installationLimit ? 'smsDailyLimit' : 'codeRateLimited';
         void this.noticeService.showToast(result === true ? sent : retryAfterSeconds ? limited : 'sendCodeFailed');
+      } else if (this.sendingCode && result !== true && !retryAfterSeconds && !this.loginRequest
+        && this.pageVisible && this.viewSubscriptions === visit && !this.visibility.active.value) {
+        // Only the original form may explain a failed POST after resume. Never replay it.
+        this.pendingCodeFailure = current;
       }
     } finally {
       if (this.codePreparation === task) this.codePreparation = undefined;
@@ -523,6 +543,7 @@ export class LoginPage implements OnDestroy {
   }
 
   cancelCodePreparation(): void {
+    this.pendingCodeFailure = undefined;
     const task = this.codePreparation;
     if (!task) return;
     this.codePreparation = undefined;
@@ -735,6 +756,8 @@ export class LoginPage implements OnDestroy {
       this.loadingRequest = request;
       await this.noticeService.showLoading(provider === 'bindWechat' ? 'wechatBinding' : 'login');
       if (!current()) return;
+      // Presenting the overlay can cross the original verification deadline.
+      if ((provider === 'email' || provider === 'phone' || provider === 'bindEmail') && !this.validCodeEntry()) return;
       if (provider === 'profile') {
         if (!this.canRetryProfile) return;
         // This is a read on the original epoch, with no new login or authorization.
