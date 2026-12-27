@@ -73,6 +73,20 @@ describe('Online trends page lifecycle and save confirmation', () => {
     expect(f.instance.windowPending).toBe(false); expect(f.history.read).toHaveBeenCalledTimes(calls);
     expect(f.history.detail).toHaveBeenCalledTimes(detailCalls); expect(f.history.save).not.toHaveBeenCalled(); f.instance.ngOnDestroy();
   });
+  it('reprojects an unchanged minute-only value on timezone change without turning it into a draft', async () => {
+    const offset = vi.spyOn(Date.prototype, 'getTimezoneOffset').mockReturnValue(0);
+    const to = Date.parse('2026-11-01T06:30:00Z');
+    vi.spyOn(Date, 'now').mockReturnValue(to);
+    const f = await opened();
+    f.instance.editEnd('2026-11-01T06:30');
+    expect(f.instance.windowPending).toBe(false);
+    f.visibility.active.next(false); offset.mockReturnValue(-480); f.visibility.active.next(true);
+    await settled(f.instance);
+    expect(f.instance.state().endInput).toBe('2026-11-01T14:30:00');
+    expect(f.instance.windowPending).toBe(false);
+    expect(f.history.read.mock.calls.at(-1)![1]).toEqual({ from: to - 86400000, to, limit: 50 });
+    expect(f.history.save).not.toHaveBeenCalled(); f.instance.ngOnDestroy();
+  });
   it('QA-2 New_York keeps an applied repeated-hour window pending-free without another query', async () => {
     vi.stubEnv('TZ', 'America/New_York');
 
@@ -104,7 +118,11 @@ describe('Online trends page lifecycle and save confirmation', () => {
     f.instance.ngOnDestroy();
   });
   it('confirms save immediately without waiting for/refetching list or falsely claiming recording', async () => {
-    const f = await opened(); draft(f); await f.instance.save();
+    const f = await opened(); draft(f);
+    const saving = f.instance.save();
+    expect(f.instance.canViewHistory).toBe(false);
+    await saving;
+    expect(f.instance.canViewHistory).toBe(true);
     expect(f.history.save).toHaveBeenCalledTimes(1); expect(f.history.read).toHaveBeenCalledTimes(1);
     expect(f.instance.state().notice).toContain('服务器已确认'); expect(f.instance.phaseLabel).toContain('等待在线样本');
     expect(f.instance.state().writeBlocked).toBe(false); f.instance.ngOnDestroy();
@@ -268,6 +286,7 @@ describe('Online trends page lifecycle and save confirmation', () => {
       let index = 0, record = 500;
       f.history.read.mockImplementation(async (_id, query) => {
         const rows = Array.from({ length: counts[index] }, () => row(query, record--));
+        if (index === 4 && rows.length > 10) rows[10].key = 'retired_reading';
         if (last === 'invalid-tail' && index === 4) rows[37].state.cbor = 'Ag';
         const cursor = index < 4 || last === 'more' ? btoa(`p0${index}`) : null;
         ++index;
@@ -284,11 +303,14 @@ describe('Online trends page lifecycle and save confirmation', () => {
         if (last === 'invalid-tail') {
           expect(state.error).not.toBe('');
           expect(state.rows).toEqual([]);
+          expect(f.instance.keyOptions.some(field => field.key === 'retired_reading')).toBe(false);
           return;
         }
         expect(state.error).toBe('');
         expect(state.rows.map(r => r.id)).toEqual(Array.from({ length: 200 }, (_, n) => String(500 - n)));
         expect(f.instance.bounded).toBe(last !== 'exact');
+        expect(state.rows.some(item => item.key === 'retired_reading')).toBe(false);
+        expect(f.instance.keyOptions.some(field => field.key === 'retired_reading')).toBe(last !== 'exact');
         expect(f.instance.canLoadMore).toBe(false);
         expect(state.nextCursor).toBe(last === 'more' ? btoa('p04') : null);
         await f.instance.loadMore();
@@ -297,6 +319,7 @@ describe('Online trends page lifecycle and save confirmation', () => {
         await f.instance.refresh();
         expect(f.instance.bounded).toBe(false);
         expect(f.instance.state().rows).toEqual([]);
+        expect(f.instance.keyOptions.some(field => field.key === 'retired_reading')).toBe(false);
       } finally { f.instance.ngOnDestroy(); }
     });
   }
@@ -324,6 +347,20 @@ describe('Online trends page lifecycle and save confirmation', () => {
     f.instance.latestWindow(); await settled(f.instance);
     expect(f.instance.state().to).toBe(now + 7200000); expect(f.instance.state().to - f.instance.state().from).toBe(86400000);
     f.instance.ngOnDestroy();
+  });
+  it('retains an unapplied time across width changes and queries it only on explicit apply', async () => {
+    vi.spyOn(Date, 'now').mockReturnValue(now);
+    const f = await opened(), draftEnd = '2023-11-12T12:00';
+    f.instance.editEnd(draftEnd);
+    f.instance.changeRange(3600000); await settled(f.instance);
+    expect(f.history.read.mock.calls.at(-1)![1]).toEqual({ from: now - 3600000, to: now, limit: 50 });
+    expect(f.instance.state().endInput).toBe(draftEnd);
+    expect(f.instance.canApplyWindow).toBe(true);
+    f.instance.applyWindow(); await settled(f.instance);
+    const to = new Date(2023, 10, 12, 12, 0).getTime();
+    expect(f.history.read.mock.calls.at(-1)![1]).toEqual({ from: to - 3600000, to, limit: 50 });
+    expect(f.instance.windowPending).toBe(false);
+    expect(f.history.save).not.toHaveBeenCalled(); f.instance.ngOnDestroy();
   });
   it('changes width around the fixed end and flips adjacent windows without reusing a cursor', async () => {
     vi.spyOn(Date, 'now').mockReturnValue(now); const f = await opened();

@@ -6,9 +6,14 @@
 </ion-header>
 <ion-content [fullscreen]="true">
   <main>
+    @let options = keyOptions;
+    @let display = labelsFor(options);
     <section class="surface-card data-heading" aria-label="状态历史来源">
       <h1 class="device-context">{{ deviceName }}</h1>
       <p class="source-summary">云端状态变化 · 服务器确认时间 · 手机本地时间</p>
+      @if (canViewTrends) {
+        <a class="trends-link" [routerLink]="['/device-manager', id, 'trends']" [replaceUrl]="true">查看在线趋势</a>
+      }
     </section>
     <section class="surface-card query-form" aria-label="历史查询范围">
       <h2>查询范围</h2>
@@ -20,7 +25,7 @@
       <label>功能
         <select [ngModel]="state().key" (ngModelChange)="changeKey($event)" [disabled]="!canQuery">
           <option value="">全部功能</option>
-          @for (field of keyOptions; track field.key) { <option [value]="field.key">{{ field.label }}</option> }
+          @for (field of options; track field.key) { <option [value]="field.key">{{ display(field.key, field.label) }}</option> }
         </select>
       </label>
       <button class="secondary-action refresh-action" type="button" [disabled]="!canQuery || state().busy" (click)="refresh()">刷新</button>
@@ -45,10 +50,19 @@
         <section class="surface-card history-list" aria-label="真实状态历史">
           @for (row of state().rows; track row.id) {
             <article class="history-row">
-              <div class="history-main"><strong>{{ fieldLabel(row) }}</strong><span>{{ valueLabel(row) }}</span></div>
+              @let blank = blankTextLabel(row);
+              <div class="history-main">
+                <strong>{{ display(row.key, fieldLabel(row)) }}</strong>
+                @if (blank) { <em class="blank-text">{{ blank }}</em> }
+                @else { <span>{{ valueLabel(row) }}</span> }
+              </div>
               <time [attr.datetime]="utcDate(row.observedAt)">{{ localText(row.observedAt) }}</time>
               <small class="event-label">{{ row.event === 'baseline' ? '状态基线（不是操作）' : '状态变化' }} · {{ typeLabel(row) }}</small>
-              <details><summary>记录详情</summary><small>{{ row.key }} · 状态修订 {{ row.revision }}<br />Manifest {{ row.manifestFingerprint }}</small></details>
+              <details>
+                <summary>记录详情</summary>
+                @if (blank) { <small>原文（转义显示）<code>{{ row.state.value | json }}</code></small> }
+                <small>{{ row.key }} · 状态修订 {{ row.revision }}<br />Manifest {{ row.manifestFingerprint }}</small>
+              </details>
             </article>
           }
         </section>

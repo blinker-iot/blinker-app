@@ -16,6 +16,7 @@ import { AppVisibilityService } from '../../../core/services/app-visibility.serv
 import { DataService } from '../../../core/services/data.service';
 import { DeviceV2PeriodicHistoryService } from '../../../core/services/device-v2-periodic-history.service';
 import { waitForDevicePageBootstrap } from '../../../core/device-v2/device-page-bootstrap';
+import { historyFieldLabeler } from '../device-storage/history-field-labels';
 
 const DAY = 86400000;
 const DEFAULT_QUERY = { rangeMs: DAY, key: '', from: 0, to: 0, endInput: '' };
@@ -43,7 +44,8 @@ export class DeviceTrendsPage implements OnDestroy {
   readonly ranges = [{ value: 3600000, label: '1 小时' }, { value: DAY, label: '24 小时' }, { value: 7 * DAY, label: '7 天' }];
   readonly viewLimit = PERIODIC_HISTORY_VIEW_LIMIT;
   readonly state = signal({ busy: false, ready: false, detail: null as PeriodicHistoryDetail | null,
-    rows: [] as PeriodicHistoryItem[], ...DEFAULT_QUERY, nextCursor: null as string | null, truncatedPage: false,
+    rows: [] as PeriodicHistoryItem[], ...DEFAULT_QUERY, nextCursor: null as string | null,
+    overflowFields: [] as Pick<PeriodicHistoryItem, 'key' | 'type'>[],
     draftEnabled: false, draftKeys: [] as string[], writeBlocked: false, error: '', notice: '' });
   private readonly subscriptions = new Subscription();
   private account?: DeviceV2AccountContext;
@@ -91,10 +93,11 @@ export class DeviceTrendsPage implements OnDestroy {
     return !!device && device.config.mode === 'bbp2' && !device.config.isPreview && !device.config.disabled;
   }
   get canQuery(): boolean { return this.visible && !this.destroyed && this.foreground() && this.available && this.accountCurrent(); }
+  get canViewHistory(): boolean { return this.canQuery && !this.metadataDenied && !(this.pendingSave && this.state().busy); }
   get canConfigure(): boolean { return this.canQuery && !!this.state().detail?.canConfigure && !this.data.device?.dict?.[this.id]?.config.isShared; }
   get canSave(): boolean { return this.canConfigure && !this.state().busy && !this.state().writeBlocked && !!this.input(); }
   get canLoadMore(): boolean { const s = this.state(); return this.canQuery && s.ready && !s.busy && !!s.nextCursor && s.rows.length < this.viewLimit; }
-  get bounded(): boolean { const s = this.state(); return s.ready && s.rows.length >= this.viewLimit && (!!s.nextCursor || s.truncatedPage); }
+  get bounded(): boolean { const s = this.state(); return s.ready && s.rows.length >= this.viewLimit && (!!s.nextCursor || s.overflowFields.length > 0); }
   get windowPending(): boolean { const s = this.state(); return !!s.to && parseHistoryEnd(s.endInput, s.to) !== s.to; }
   get windowError(): string {
     const s = this.state(); if (!s.to) return '';
@@ -120,12 +123,17 @@ export class DeviceTrendsPage implements OnDestroy {
   get curves() { return periodicHistoryCurves(this.state().rows); }
   get keyOptions(): { key: string; type: number }[] {
     const fields = new Map((this.state().detail?.fields ?? []).map(field => [field.key, field]));
-    for (const row of this.state().rows) if (!fields.has(row.key)) fields.set(row.key, { key: row.key, type: row.type });
+    const { rows, overflowFields } = this.state();
+    for (const row of [...rows, ...overflowFields]) if (!fields.has(row.key)) fields.set(row.key, { key: row.key, type: row.type });
     if (this.state().key && !fields.has(this.state().key)) fields.set(this.state().key, { key: this.state().key, type: -1 });
     return [...fields.values()];
   }
   fieldLabel(field: { key: string; type: number }): string {
     return capabilityDisplayName(this.data.device?.dict?.[this.id], { ...field, kind: 0 });
+  }
+  labelsFor(options: { key: string; type: number }[]) {
+    const label = historyFieldLabeler(options.map(field => ({ key: field.key, label: this.fieldLabel(field) })));
+    return (field: { key: string; type: number }) => label(field.key, this.fieldLabel(field));
   }
   utcDate(at: number): string { return new Date(at).toISOString(); }
   readonly reading = historyReading;
@@ -163,7 +171,7 @@ export class DeviceTrendsPage implements OnDestroy {
     // Only a pause within the same access context may retain a field or a local time draft.
     if (!preserveFilter) { this.readFailed = false; this.appliedEndInput = ''; }
     this.state.update(s => ({ ...s, ...(preserveFilter ? {} : DEFAULT_QUERY),
-      busy: false, ready: false, detail: null, rows: [], nextCursor: null, truncatedPage: false,
+      busy: false, ready: false, detail: null, rows: [], nextCursor: null, overflowFields: [],
       draftKeys: [], draftEnabled: false, writeBlocked: !!this.account && !!this.pendingSave,
       error: preserveFilter && this.readFailed ? s.error : '', notice: '' }));
   }
@@ -187,7 +195,7 @@ export class DeviceTrendsPage implements OnDestroy {
     if (!baseline.to) this.appliedEndInput = endInput;
     const { key } = baseline;
     const request = this.begin();
-    this.state.update(s => ({ ...s, error: '', ready: false, rows: [], nextCursor: null, truncatedPage: false, writeBlocked: true, ...window,
+    this.state.update(s => ({ ...s, error: '', ready: false, rows: [], nextCursor: null, overflowFields: [], writeBlocked: true, ...window,
       endInput }));
     try {
       const [detail, page] = await Promise.all([
@@ -230,15 +238,17 @@ export class DeviceTrendsPage implements OnDestroy {
       }
       // The response byte cap can shorten any page. Cursors bind the request
       // limit, so validate the whole batch before clipping only the display.
-      this.state.update(s => ({ ...s, rows: rows.slice(0, this.viewLimit),
-        truncatedPage: rows.length > this.viewLimit, nextCursor: page.nextCursor }));
+      // Keep filter identities from the clipped tail, never its samples.
+      const overflowFields = rows.slice(this.viewLimit).map(({ key, type }) => ({ key, type }));
+      this.state.update(s => ({ ...s, rows: rows.slice(0, this.viewLimit), overflowFields, nextCursor: page.nextCursor }));
     } catch (error) { this.fail(request, error); }
     finally { this.finish(request); }
   }
   changeRange(rangeMs: number): void {
     if (!this.canQuery || this.state().busy || !this.ranges.some(range => range.value === rangeMs)) return;
     const window = historyWindow(this.state().to, rangeMs);
-    if (window) { this.state.update(s => ({ ...s, rangeMs })); this.queryWindow(window); }
+    // Width applies to the queried interval. Only an explicit time action replaces the draft.
+    if (window) { this.state.update(s => ({ ...s, rangeMs, ...window })); void this.refresh(); }
   }
   editEnd(value: string): void {
     if (this.canQuery && !this.state().busy) this.state.update(s => ({ ...s, endInput: value }));
@@ -265,7 +275,10 @@ export class DeviceTrendsPage implements OnDestroy {
   }
   private syncEndInput(): void {
     const s = this.state();
-    if (!s.to || s.endInput !== this.appliedEndInput) return;
+    // datetime-local may omit zero seconds. Compare with the previous zone's
+    // applied text before formatting that same instant in the current zone.
+    const canonical = s.endInput.length === 16 ? s.endInput + ':00' : s.endInput;
+    if (!s.to || canonical !== this.appliedEndInput) return;
     const endInput = this.appliedEndInput = historyEndInput(s.to);
     if (endInput !== s.endInput) this.state.update(current => ({ ...current, endInput }));
   }
@@ -332,7 +345,7 @@ export class DeviceTrendsPage implements OnDestroy {
     const denied = accessDenied(error);
     if (denied) { this.metadataDenied = true; this.clear(); }
     this.readFailed = true;
-    this.state.update(s => ({ ...s, ready: false, rows: [], nextCursor: null, truncatedPage: false, writeBlocked: true,
+    this.state.update(s => ({ ...s, ready: false, rows: [], nextCursor: null, overflowFields: [], writeBlocked: true,
       error: denied ? '设备不存在或访问权限已变化，请返回设备列表。'
         : this.pendingSave ? '尚未取得有效在线趋势，记录设置仍需核对。请手动只读刷新，不会自动重发保存。'
         : '尚未取得有效在线趋势，请手动刷新；不会使用缓存或演示点代替。' }));

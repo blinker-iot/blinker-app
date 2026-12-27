@@ -302,6 +302,30 @@ describe('Online trends production template', () => {
     expect(f.history.save).not.toHaveBeenCalled();
     f.page.ionViewWillLeave();
   });
+  it('matches same-name sampling controls, filters and chart labels while preserving original keys', async () => {
+    const f = await render({ secondField: true });
+    const fields = f.data.device.dict[id].displayMetadata.capabilities;
+    fields.push({ ...fields[0], key: 'humidity' });
+    await f.page.refresh(); await f.fixture.whenStable();
+    const names = ['数值别名（reading）', '数值别名（humidity）'];
+    expect([...f.element.querySelectorAll('fieldset label span')].map(el => el.textContent)).toEqual(names);
+    const picker = f.element.querySelector<HTMLSelectElement>('.query-form select:not(.window-width)')!;
+    expect([...picker.options].slice(1).map(option => option.textContent)).toEqual(names);
+    expect(f.element.querySelector('.chart-card h2')?.textContent).toBe(names[0]);
+    expect(f.element.querySelector('.history-main strong')?.textContent).toBe(names[0]);
+    f.element.querySelectorAll<HTMLInputElement>('fieldset input')[1].click(); await f.fixture.whenStable();
+    expect(f.page.state().draftKeys).toEqual(['reading', 'humidity']);
+    expect(f.history.save).not.toHaveBeenCalled();
+  });
+  it('offers same-device state history even with sampling fields but no samples, until access is lost', async () => {
+    const f = await render({ empty: true, shared: true, phase: 'waiting' });
+    expect(f.element.querySelector('.history-link')?.getAttribute('href')).toContain('/device-manager/device_a/storage');
+    expect(f.element.querySelector('.save-recording-action')).toBeNull();
+    f.history.read.mockRejectedValueOnce(new GatewayHttpError({ httpStatus: 403, code: 'DENIED', message: 'denied' }));
+    await f.page.refresh(); await f.fixture.whenStable();
+    expect(f.element.querySelector('.history-link')).toBeNull();
+    expect(f.history.save).not.toHaveBeenCalled();
+  });
   it('separates enabled settings from waiting/fault phases and explains naturally missing numeric realtime capability', async () => {
     const f = await render({ fields: false, phase: 'unavailable', empty: true });
     expect(f.element.querySelector('.policy-note')!.textContent).toContain('已启用');

@@ -1,7 +1,7 @@
 import { CommonModule } from '@angular/common';
 import { Component, OnDestroy, signal } from '@angular/core';
 import { FormsModule } from '@angular/forms';
-import { ActivatedRoute } from '@angular/router';
+import { ActivatedRoute, RouterLink } from '@angular/router';
 import {
   IonBackButton,
   IonButtons,
@@ -24,6 +24,7 @@ import { DeviceV2ManifestCache } from '../../../core/services/device-v2-manifest
 import { AppVisibilityService } from '../../../core/services/app-visibility.service';
 import { GatewayHttpError } from '../../../core/model/response.model';
 import { waitForDevicePageBootstrap } from '../../../core/device-v2/device-page-bootstrap';
+import { historyFieldLabeler } from './history-field-labels';
 
 const DAY = 24 * 60 * 60 * 1000;
 const DEFAULT_QUERY = { rangeMs: DAY, key: '', from: 0, to: 0 };
@@ -36,6 +37,7 @@ const TYPE_LABELS = ['开关', '整数', '非负整数', '数值', '数值', '�
   imports: [
     CommonModule,
     FormsModule,
+    RouterLink,
     IonBackButton,
     IonButtons,
     IonContent,
@@ -50,8 +52,10 @@ export class DeviceStoragePage implements OnDestroy {
   readonly ranges = [{ value: 60 * 60 * 1000, label: '最近 1 小时' }, { value: DAY, label: '最近 24 小时' },
     { value: 7 * DAY, label: '最近 7 天' }];
   readonly viewLimit = STATE_HISTORY_VIEW_LIMIT;
+  readonly labelsFor = historyFieldLabeler;
   readonly state = signal({ busy: false, ready: false, error: '', rows: [] as StateHistoryItem[],
-    ...DEFAULT_QUERY, nextCursor: null as string | null, truncatedPage: false, policyConfirmed: false });
+    ...DEFAULT_QUERY, nextCursor: null as string | null, overflowFields: [] as Pick<StateHistoryItem, 'key' | 'kind' | 'type'>[],
+    policyConfirmed: false });
   private readonly subscriptions = new Subscription();
   private visible = false;
   private destroyed = false;
@@ -94,11 +98,12 @@ export class DeviceStoragePage implements OnDestroy {
   }
   get canQuery(): boolean { return this.visible && !this.destroyed && this.foreground()
     && this.available && this.accountCurrent(); }
+  get canViewTrends(): boolean { return this.canQuery && !this.metadataDenied; }
   get canLoadMore(): boolean { return this.canQuery && this.state().ready && !this.state().busy
     && !!this.state().nextCursor && this.state().rows.length < this.viewLimit; }
   get bounded(): boolean {
     const s = this.state();
-    return s.ready && s.rows.length >= this.viewLimit && (!!s.nextCursor || s.truncatedPage);
+    return s.ready && s.rows.length >= this.viewLimit && (!!s.nextCursor || s.overflowFields.length > 0);
   }
   get keyOptions(): { key: string; label: string }[] {
     if (!this.showMetadata) return [];
@@ -106,7 +111,8 @@ export class DeviceStoragePage implements OnDestroy {
     for (const field of this.manifests.load(this.id)?.fields ?? []) {
       if (field.kind === 0 && STATE_HISTORY_RECORDED_TYPES.includes(field.type as any)) fields.set(field.key, field);
     }
-    for (const row of this.state().rows) if (!fields.has(row.key)) fields.set(row.key, row);
+    const { rows, overflowFields } = this.state();
+    for (const row of [...rows, ...overflowFields]) if (!fields.has(row.key)) fields.set(row.key, row);
     // A removed historical field remains an exact visible filter after a
     // refresh returns no rows. Unknown type deliberately cannot match an alias.
     const selected = this.state().key;
@@ -121,6 +127,11 @@ export class DeviceStoragePage implements OnDestroy {
       : historyReading(row.type, row.state.value);
   }
   typeLabel(row: StateHistoryItem): string { return TYPE_LABELS[row.type]; }
+  blankTextLabel(row: StateHistoryItem): string {
+    const value = row.state.value;
+    if (row.type !== 5 || typeof value !== 'string' || value.trim().length) return '';
+    return value.length ? '仅含空白' : '空文本';
+  }
   utcDate(at: number): string { return new Date(at).toISOString(); }
   localText(at: number): string { return historyLocalText(at); }
 
@@ -156,7 +167,7 @@ export class DeviceStoragePage implements OnDestroy {
   }
   private cancelAndClear(): void {
     ++this.generation; this.controller?.abort(); this.controller = undefined;
-    this.state.update(s => ({ ...s, busy: false, ready: false, rows: [], nextCursor: null, truncatedPage: false, policyConfirmed: false }));
+    this.state.update(s => ({ ...s, busy: false, ready: false, rows: [], nextCursor: null, overflowFields: [], policyConfirmed: false }));
   }
   changeRange(rangeMs: number): void {
     if (!this.ranges.some(range => range.value === rangeMs) || !this.canQuery) return;
@@ -191,14 +202,16 @@ export class DeviceStoragePage implements OnDestroy {
       this.metadataDenied = false;
       // The response byte cap can shorten any page. Cursors bind the request
       // limit, so validate the whole batch before clipping only the display.
-      this.state.update(s => ({ ...s, rows: rows.slice(0, this.viewLimit), truncatedPage: rows.length > this.viewLimit,
+      // Keep filter identities from the clipped tail, never its values.
+      const overflowFields = rows.slice(this.viewLimit).map(({ key, kind, type }) => ({ key, kind, type }));
+      this.state.update(s => ({ ...s, rows: rows.slice(0, this.viewLimit), overflowFields,
         nextCursor: page.nextCursor, ready: true, policyConfirmed: true }));
     } catch (error) {
       if (!this.current(id, generation, controller)) return;
       const denied = this.accessDenied(error);
       if (denied) this.metadataDenied = true;
       this.state.update(s => ({ ...s, ready: false, ...(denied ? DEFAULT_QUERY : {}),
-        rows: [], nextCursor: null, truncatedPage: false, policyConfirmed: false, error: this.errorText(error) }));
+        rows: [], nextCursor: null, overflowFields: [], policyConfirmed: false, error: this.errorText(error) }));
     } finally { if (this.current(id, generation, controller)) this.state.update(s => ({ ...s, busy: false })); }
   }
   private accountCurrent(): boolean {

@@ -147,6 +147,7 @@ describe('State history page existing account/read lifecycle', () => {
       let index = 0, record = 500;
       f.history.read.mockImplementation(async (_id, query) => {
         const rows = Array.from({ length: counts[index] }, () => item(query, String(record--)));
+        if (index === 4 && rows.length > 10) rows[10].key = 'retired_switch';
         if (last === 'invalid-tail' && index === 4) rows[37].state.cbor = 'Ag';
         const cursor = index < 4 || last === 'more' ? btoa(`p0${index}`) : null;
         ++index;
@@ -163,11 +164,14 @@ describe('State history page existing account/read lifecycle', () => {
         if (last === 'invalid-tail') {
           expect(state.error).not.toBe('');
           expect(state.rows).toEqual([]);
+          expect(f.page.keyOptions.some(field => field.key === 'retired_switch')).toBe(false);
           return;
         }
         expect(state.error).toBe('');
         expect(state.rows.map(r => r.id)).toEqual(Array.from({ length: 200 }, (_, n) => String(500 - n)));
         expect(f.page.bounded).toBe(last !== 'exact');
+        expect(state.rows.some(row => row.key === 'retired_switch')).toBe(false);
+        expect(f.page.keyOptions.some(field => field.key === 'retired_switch')).toBe(last !== 'exact');
         expect(f.page.canLoadMore).toBe(false);
         expect(state.nextCursor).toBe(last === 'more' ? btoa('p04') : null);
         await f.page.loadMore();
@@ -176,6 +180,7 @@ describe('State history page existing account/read lifecycle', () => {
         await f.page.refresh();
         expect(f.page.bounded).toBe(false);
         expect(f.page.state().rows).toEqual([]);
+        expect(f.page.keyOptions.some(field => field.key === 'retired_switch')).toBe(false);
       } finally { f.page.ngOnDestroy(); }
     });
   }

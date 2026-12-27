@@ -2,6 +2,10 @@
 @include workflow.page;
 
 .source-summary { color: var(--blinker-text-secondary); }
+.trends-link {
+  display: inline-flex; align-items: center; min-height: 48px; justify-self: start;
+  color: var(--ion-color-primary); text-underline-offset: 3px;
+}
 .source-note, .policy-note, .range-note, .bounded-note, .empty-state {
   color: var(--blinker-text-secondary); font-size: 14px; line-height: 1.6;
 }
@@ -17,7 +21,9 @@
 .history-main { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 8px 16px; }
 .history-main > * { min-width: 0; overflow-wrap: anywhere; }
 .history-main span { white-space: pre-wrap; text-align: end; }
+.blank-text { color: var(--blinker-text-secondary); }
 time, .event-label { display: block; margin-top: 8px; font-size: 13px; line-height: 1.6; color: var(--blinker-text-secondary); }
 .history-row details { margin-top: 8px; color: var(--blinker-text-secondary); font-size: 13px; }
+.history-row code { white-space: pre-wrap; }
 .history-row details small { display: block; font: inherit; line-height: 1.6; overflow-wrap: anywhere; }
 .load-more-action { width: 100%; }
