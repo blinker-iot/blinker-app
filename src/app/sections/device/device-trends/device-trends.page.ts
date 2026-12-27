@@ -1,5 +1,5 @@
 import { CommonModule } from '@angular/common';
-import { Component, OnDestroy, signal } from '@angular/core';
+import { Component, NgZone, OnDestroy, signal, ViewChild } from '@angular/core';
 import { FormsModule } from '@angular/forms';
 import { ActivatedRoute, Router, RouterLink } from '@angular/router';
 import { IonBackButton, IonButtons, IonContent, IonHeader, IonSpinner, IonTitle, IonToolbar } from '@ionic/angular/standalone';
@@ -18,6 +18,7 @@ import { DeviceV2PeriodicHistoryService } from '../../../core/services/device-v2
 import { waitForDevicePageBootstrap } from '../../../core/device-v2/device-page-bootstrap';
 import { historyFieldLabeler, selectedHistoryField } from '../device-storage/history-field-labels';
 import { historyLinkInfo, StorageFilter, takeHistoryVisit } from '../device-storage/history-navigation';
+import { trackHistoryTail } from '../device-storage/history-tail-anchor';
 
 const DAY = 86400000;
 const SAMPLE_TYPES = ['', '有符号整数', '无符号整数', '单精度', '双精度'];
@@ -42,6 +43,7 @@ const PHASE_LABELS: Record<PeriodicHistoryDetail['runtime']['phase'], string> = 
   imports: [CommonModule, FormsModule, RouterLink, IonBackButton, IonButtons, IonContent, IonHeader, IonSpinner, IonTitle, IonToolbar],
 })
 export class DeviceTrendsPage implements OnDestroy {
+  @ViewChild(IonContent, { static: true }) private content?: IonContent;
   id = '';
   readonly ranges = [{ value: 3600000, label: '1 小时' }, { value: DAY, label: '24 小时' }, { value: 7 * DAY, label: '7 天' }];
   readonly viewLimit = PERIODIC_HISTORY_VIEW_LIMIT;
@@ -67,7 +69,8 @@ export class DeviceTrendsPage implements OnDestroy {
   private storageFilter?: StorageFilter;
 
   constructor(private readonly route: ActivatedRoute, private readonly data: DataService,
-    private readonly history: DeviceV2PeriodicHistoryService, visibility: AppVisibilityService, private readonly router?: Router) {
+    private readonly history: DeviceV2PeriodicHistoryService, visibility: AppVisibilityService, private readonly router?: Router,
+    private readonly zone?: NgZone) {
     this.subscriptions.add(data.authDataChanged.subscribe(() => {
       this.discardUnrelatedSave();
       if (this.account && !this.accountCurrent()) this.close();
@@ -168,6 +171,12 @@ export class DeviceTrendsPage implements OnDestroy {
   ionViewWillEnter(): void {
     this.close(); this.id = this.route.snapshot.paramMap.get('id') || ''; this.visible = true;
     const controller = this.bootstrap = new AbortController();
+    const id = this.id;
+    void trackHistoryTail(this.content, controller.signal, () => {
+      const s = this.state();
+      return this.id === id && this.account?.authority === API.BASE_URL && this.canQuery
+        && s.ready && !s.busy && s.rows.length ? this.generation : undefined;
+    }, this.zone);
     void this.openWhenReady(controller);
   }
   private async openWhenReady(controller: AbortController): Promise<void> {

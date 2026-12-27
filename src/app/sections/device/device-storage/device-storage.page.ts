@@ -1,5 +1,5 @@
 import { CommonModule } from '@angular/common';
-import { Component, OnDestroy, signal } from '@angular/core';
+import { Component, NgZone, OnDestroy, signal, ViewChild } from '@angular/core';
 import { FormsModule } from '@angular/forms';
 import { ActivatedRoute, Router, RouterLink } from '@angular/router';
 import {
@@ -26,6 +26,7 @@ import { GatewayHttpError } from '../../../core/model/response.model';
 import { waitForDevicePageBootstrap } from '../../../core/device-v2/device-page-bootstrap';
 import { historyFieldLabeler, selectedHistoryField } from './history-field-labels';
 import { historyLinkInfo, takeHistoryVisit, TrendsFilter } from './history-navigation';
+import { trackHistoryTail } from './history-tail-anchor';
 
 const DAY = 24 * 60 * 60 * 1000;
 const DEFAULT_QUERY = { rangeMs: DAY, key: '', from: 0, to: 0 };
@@ -49,6 +50,7 @@ const TYPE_LABELS = ['开关', '整数', '非负整数', '数值', '数值', '�
   ],
 })
 export class DeviceStoragePage implements OnDestroy {
+  @ViewChild(IonContent, { static: true }) private content?: IonContent;
   id = '';
   readonly ranges = [{ value: 60 * 60 * 1000, label: '最近 1 小时' }, { value: DAY, label: '最近 24 小时' },
     { value: 7 * DAY, label: '最近 7 天' }];
@@ -73,7 +75,7 @@ export class DeviceStoragePage implements OnDestroy {
 
   constructor(private readonly route: ActivatedRoute, private readonly data: DataService,
     private readonly history: DeviceV2HistoryService, private readonly manifests: DeviceV2ManifestCache,
-    private readonly visibility: AppVisibilityService, private readonly router?: Router) {
+    private readonly visibility: AppVisibilityService, private readonly router?: Router, private readonly zone?: NgZone) {
     this.subscriptions.add(data.authDataChanged.subscribe(() => {
       if (this.account && !this.accountCurrent()) {
         this.close(); this.state.update(s => ({ ...s, error: '登录账号已变化，请重新进入设备页面。' }));
@@ -156,6 +158,12 @@ export class DeviceStoragePage implements OnDestroy {
   ionViewWillEnter(): void {
     this.close(); this.id = this.route.snapshot.paramMap.get('id') || ''; this.visible = true;
     const controller = this.bootstrap = new AbortController();
+    const id = this.id;
+    void trackHistoryTail(this.content, controller.signal, () => {
+      const s = this.state();
+      return this.id === id && this.account?.authority === API.BASE_URL && this.canQuery
+        && s.ready && !s.busy && s.rows.length ? this.generation : undefined;
+    }, this.zone);
     void this.openWhenReady(controller);
   }
   private async openWhenReady(controller: AbortController): Promise<void> {

@@ -39,6 +39,58 @@ async function settled(page: DeviceStoragePage) { await vi.waitFor(() => expect(
 
 describe('State history page existing account/read lifecycle', () => {
   afterEach(() => vi.restoreAllMocks());
+  // Synthetic frames isolate changes between reflow and the scheduled scroll.
+  // tests/history-mobile.browser.mjs covers the actual IonContent geometry.
+  it.each(['unchanged', 'leave', 'destroy', 'account', 'device', 'revoked', 'background',
+    'refresh', 'page', 'wheel', 'pointerdown', 'touchstart', 'keydown', 'up', 'height', 'middle', 'same orientation'])(
+    'only follows the same visible tail across rotation: %s', async action => {
+      const f = setup();
+      if (action === 'page') f.history.read
+        .mockImplementationOnce(async (_, q) => result(q, [item(q)], 'YWJj'))
+        .mockImplementationOnce(async (_, q) => result(q, [item(q, '99')]));
+      let seq = 0;
+      const frames = new Map<number, FrameRequestCallback>();
+      const win = Object.assign(new EventTarget(), {
+        innerWidth: 568, innerHeight: 320,
+        requestAnimationFrame(cb: FrameRequestCallback) { frames.set(++seq, cb); return seq; },
+        cancelAnimationFrame(n: number) { frames.delete(n); },
+      });
+      const tick = () => { const batch = [...frames.values()]; frames.clear(); batch.forEach(cb => cb(0)); };
+      const scroll = Object.assign(new EventTarget(), {
+        ownerDocument: { defaultView: win }, isConnected: true, clientHeight: 320,
+        scrollHeight: 1320, scrollTop: action === 'middle' ? 500 : 1000,
+      });
+      Object.assign(f.page, { content: { getScrollElement: async () => scroll } });
+      try {
+        f.page.ionViewWillEnter(); await settled(f.page);
+        scroll.dispatchEvent(new Event('scroll'));
+        win.innerWidth = action === 'height' ? 568 : action === 'same orientation' ? 520 : 320;
+        win.innerHeight = action === 'height' ? 640 : action === 'same orientation' ? 360 : 568;
+        scroll.clientHeight = win.innerHeight; scroll.scrollHeight = 2000 + win.innerHeight;
+        win.dispatchEvent(new Event('resize')); tick();
+        expect(frames.size).toBe(['height', 'middle', 'same orientation'].includes(action) ? 0 : 1);
+        if (action === 'leave') f.page.ionViewWillLeave();
+        if (action === 'destroy') f.page.ngOnDestroy();
+        if (action === 'account') { f.data.sessionEpoch++; f.data.authDataChanged.next(); }
+        if (action === 'device') {
+          Object.assign(f.data.device.dict, { device_b: { ...f.device } });
+          f.page.id = 'device_b';
+          expect(f.page.canQuery).toBe(true);
+        }
+        if (action === 'revoked') { f.device.config.disabled = true; f.data.deviceDataLoader.next(true); }
+        if (action === 'background') f.visibility.active.next(false);
+        if (action === 'refresh') await f.page.refresh();
+        if (action === 'page') { await f.page.loadMore(); expect(f.page.state().rows).toHaveLength(2); }
+        if (['wheel', 'touchstart', 'pointerdown', 'keydown'].includes(action)) scroll.dispatchEvent(new Event(action));
+        if (action === 'up') { scroll.scrollTop = 200; scroll.dispatchEvent(new Event('scroll')); }
+        if (['leave', 'destroy', 'account'].includes(action)) expect(frames.size).toBe(0);
+        const priorTop = scroll.scrollTop;
+        tick();
+        expect(scroll.scrollTop).toBe(action === 'unchanged' ? 2000 : priorTop);
+        expect(f.history.read).toHaveBeenCalledTimes(['refresh', 'page'].includes(action) ? 2 : 1);
+        expect(frames.size).toBe(0);
+      } finally { if (action !== 'destroy') f.page.ngOnDestroy(); }
+    });
   it('round-trips independent filters only on direct history links and reads fresh first pages', async () => {
     const clock = vi.spyOn(Date, 'now').mockReturnValue(now), f = setup();
     const samples = { detail: vi.fn().mockResolvedValue({ logicalDeviceId: id, fields: [{ key: 'temp', type: 2 }],

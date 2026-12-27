@@ -39,6 +39,31 @@ async function opened() { const f = setup(); f.instance.ionViewWillEnter(); awai
 function draft(f: ReturnType<typeof setup>) { f.instance.selectField('reading', true); f.instance.setEnabled(true); }
 describe('Online trends page lifecycle and save confirmation', () => {
   afterEach(() => { vi.restoreAllMocks(); vi.unstubAllEnvs(); });
+  it.each(['after leave', 'after destroy', 'no animation frames', 'Ionic unavailable'])(
+    'keeps the original trends read independent of the scroll host: %s', async reason => {
+      const f = setup(), pending = deferred<HTMLElement>();
+      const win = { addEventListener: vi.fn(), requestAnimationFrame: reason === 'no animation frames' ? undefined : vi.fn(),
+        cancelAnimationFrame: vi.fn() };
+      const scroll = { ownerDocument: { defaultView: win }, addEventListener: vi.fn() };
+      const content = { getScrollElement: vi.fn(() => reason === 'Ionic unavailable'
+        ? Promise.reject(new Error('scroll host unavailable')) : pending.promise) };
+      Object.assign(f.instance, { content });
+      try {
+        f.instance.ionViewWillEnter(); await settled(f.instance);
+        expect(content.getScrollElement).toHaveBeenCalledOnce();
+        expect(f.instance.state().rows).toHaveLength(1);
+        const { from, to } = f.instance.state();
+        if (reason === 'after leave') f.instance.ionViewWillLeave();
+        if (reason === 'after destroy') f.instance.ngOnDestroy();
+        pending.resolve(scroll as unknown as HTMLElement);
+        await Promise.resolve();
+        expect(win.addEventListener).not.toHaveBeenCalled();
+        expect(scroll.addEventListener).not.toHaveBeenCalled();
+        if (!reason.startsWith('after')) expect(f.instance.state()).toMatchObject({ ready: true, from, to, error: '' });
+        expect(f.history.detail).toHaveBeenCalledOnce(); expect(f.history.read).toHaveBeenCalledOnce();
+        expect(f.history.save).not.toHaveBeenCalled();
+      } finally { if (reason !== 'after destroy') f.instance.ngOnDestroy(); }
+    });
   it('waits for secure account restoration and the device catalog before cold policy/history reads', async () => {
     const f = setup(), auth = new BehaviorSubject(false), init = new BehaviorSubject(false);
     Object.assign(f.data, { auth: null, authRestoreCompleted: auth, initCompleted: init });
