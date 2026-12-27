@@ -564,6 +564,27 @@ describe('legacy source inventory', () => {
     sub.unsubscribe();
   });
 
+  it('preserves divided 2.0 captions on a cold offline open without treating paths or binding keys as labels', async () => {
+    const dashboard = [
+      { type: 'btn', key: 'pump', tex: '水泵 // Pump 2', t0: '文本1', t1: '打开//关闭', mode: 1, ico: 'foo//bar' },
+      { type: 'tex', key: 'sensors', tex: '温度(°C) // 湿度(%)', tex1: '室内//室外' },
+      { type: 'tab', key: 'a//b', t0: '灯//private.invalid', t1: '图片 //private', t2: 'https://private.invalid',
+        t3: '说明//private%2Etest', t4: '温度//private/path' },
+    ];
+    const record = { ...summary, snapshot: { ...summary.snapshot, layout: { format: 'layouter', data: { dashboard } } } };
+    const online = harness(vi.fn().mockReturnValue(of({ status: 200, data: record })));
+    await online.service.detail(source);
+    const key = previewKey(online.data.auth, API.ACCOUNT.LEGACY_IMPORTS)!;
+    expect(localStorage.getItem(key)).not.toMatch(/private|foo\/\/bar|a\/\/b/);
+    const cold = harness(vi.fn().mockImplementation(offline));
+    const preview = await cold.service.detail(source, true);
+    expect(preview.previewOnly).toBe(true);
+    const restored = readOriginalDocument(preview.snapshot.layout)!.dashboard;
+    expect(restored[0]).toMatchObject({ key: 'pump', t0: '水泵 // Pump 2', t1: '打开//关闭' });
+    expect(restored[1]).toMatchObject({ tex: '温度(°C) // 湿度(%)', tex1: '室内//室外' });
+    expect(restored[2].key).toBe('');
+  });
+
   it('keeps the bundled skin and tile typography on a cold offline open without caching arbitrary settings', async () => {
     const background = { img: 'assets/img/bg/4.jpg', isFull: false };
     const label = { type: 'tex', key: 'mode', bg: 2, size: 14, col: '#222', tex: '工作模式', tex1: '手动' };

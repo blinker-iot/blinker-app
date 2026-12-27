@@ -3,6 +3,7 @@ import { canStartLegacyCanvas, legacySource, type LegacyImportRecord, type Legac
 import { isLogicalDeviceReferenceId } from '../protocol/device-v2/logical-device-reference';
 import { legacyDeviceImage } from '../model/legacy-device-image';
 import { originalSkin, readOriginalDocument } from '../../device/imported-layout/imported-document';
+import { isDividedCaption } from '../../device/imported-layout/original-widget-values';
 
 const MAX_LENGTH = 256 * 1024;
 const MAX_RECORDS = 12;
@@ -44,7 +45,8 @@ function project(record: LegacyImportRecord): LegacyImportRecord | undefined {
     for (const name of visual) {
       const v = widget[name];
       if (typeof v === 'number' && Number.isFinite(v)) out[name] = v;
-      else if (typeof v === 'string' && v.length <= 256 && !/(?:\/\/|(?:^|\s)(?:data|blob|file|javascript):)/i.test(v)) out[name] = v;
+      else if (typeof v === 'string' && v.length <= 256 &&
+        (!/(?:\/\/|(?:^|\s)(?:data|blob|file|javascript):)/i.test(v) || isDividedCaption(name, v))) out[name] = v;
     }
     return out;
   });

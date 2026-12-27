@@ -505,6 +505,59 @@ describe('original Blinker document editing and safe endpoint binding', () => {
     } finally { view.destroy(); localStorage.removeItem(key); }
   });
 
+  it('keeps a failed settings update on Back and route exit, then lets the same input be saved once', async () => {
+    const alerts = { create: vi.fn(async () => ({ present: async () => {}, onDidDismiss: async () => ({ role: 'cancel' }) })) };
+    const { click, board, root, view, key, send } = await mountPasteEditor(alerts);
+    try {
+      click('.more');
+      click('.open-config');
+      const box = root.querySelector<HTMLTextAreaElement>('.configzone')!;
+      const source = '[{"type":"tex","key":"temp","t0":"当前温度","x":0,"y":0,"cols":4,"rows":1}]';
+      box.value = source;
+      box.dispatchEvent(new Event('input'));
+      const write = vi.spyOn(localStorage, 'setItem').mockImplementationOnce(() => { throw Error('quota'); });
+      try { click('.btn40'); } finally { write.mockRestore(); }
+      expect(board.configPage?.error).toContain('未能保存到本机');
+      expect(board.cells[0].widget.key).toBe('old');
+      expect(localStorage.getItem(key)).toBeNull();
+      click('.menu-dismiss');
+      expect(await board.canDeactivate()).toBe(false);
+      view.detectChanges();
+      expect(alerts.create).toHaveBeenCalledTimes(1);
+      expect(root.querySelector<HTMLTextAreaElement>('.configzone')?.value).toBe(source);
+      click('.btn40');
+      expect(board.canDeactivate()).toBe(true);
+      click('.menu-dismiss');
+      click('.open-config');
+      expect(parseOriginalLayoutPaste(board.configPage!.source).document.dashboard[0].key).toBe('temp');
+      expect(localStorage.getItem(key)).toContain('当前温度');
+      expect(send).not.toHaveBeenCalled();
+    } finally { view.destroy(); localStorage.removeItem(key); }
+  });
+
+  it('discards only the failed configuration that was actually confirmed, never a later edit', async () => {
+    const alerts = { create: vi.fn(async () => ({ present: async () => {}, onDidDismiss: async () => ({ role: 'discard' }) })) };
+    const { click, board, view, key } = await mountPasteEditor(alerts);
+    try {
+      click('.more');
+      click('.open-config');
+      localStorage.setItem(key, 'another tab');
+      const page = board.configPage!;
+      page.source = '[]';
+      click('.btn40');
+      expect(page.error).toContain('请先复制配置');
+      const exit = board.canDeactivate();
+      page.source = '{"dashboard":[]}';
+      expect(await exit).toBe(false);
+      expect(board.configPage).toBe(page);
+      click('.menu-dismiss');
+      expect(await board.canDeactivate()).toBe(true);
+      expect(board.configPage).toBeUndefined();
+      expect(board.menuOpen).toBe(true);
+      expect(localStorage.getItem(key)).toBe('another tab');
+    } finally { view.destroy(); localStorage.removeItem(key); }
+  });
+
   it('does not overwrite a concurrent layout, or expose config on shared, disabled or stale accounts', async () => {
     const { click, board, root, view, key, data } = await mountPasteEditor();
     try {
@@ -520,6 +573,7 @@ describe('original Blinker document editing and safe endpoint binding', () => {
       view.componentRef.setInput('shared', true);
       view.detectChanges();
       expect(board.configPage).toBeUndefined();
+      expect(board.hasUnsavedChanges).toBe(false);
       click('.more');
       expect(root.querySelector('.open-config, .configzone, .quick-edit')).toBeNull();
       view.componentRef.setInput('shared', false);

@@ -1,6 +1,14 @@
 import type { DeviceUiEndpoint } from '../../core/device-v2/device-ui.port';
 import type { OriginalWidget } from './imported-document';
 
+// 2.0 captions can divide labels containing units and parentheses with //.
+// Keep title text distinct from hosts, schemes, paths and URL escapes.
+export function isDividedCaption(name: string, value: string): boolean {
+  return /^(?:t[0-4]|tex1?|text)$/.test(name) && value.includes('//') && !/\s\/\/\S/.test(value) &&
+    !/%[0-9a-f]{2}/i.test(value) &&
+    value.split('//').every(part => /^[\p{L}\p{N}][\p{L}\p{N}\p{M}_ ()（）°℃℉%％-]*$/u.test(part.trim()));
+}
+
 // Read old exports in place. A blank override, false or zero is an edit,
 // never a request to resurrect a value under the original name.
 export function displayWidgetValue(w: OriginalWidget, key: string): unknown {

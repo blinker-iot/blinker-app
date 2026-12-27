@@ -64,11 +64,15 @@ export class ImportedLayoutComponent implements OnChanges, OnDestroy {
   private get pendingPaste(): OriginalLayoutPasteComponent | undefined {
     return this.paste?.pendingInput && (this.canPasteFromInfo || this.canPasteInEditor) ? this.paste : undefined;
   }
+  private get pendingConfig() {
+    const page = this.configPage;
+    return page?.saveFailed && this.menuOpen && this.canConfigure && page.source.trim() !== page.initial ? page : undefined;
+  }
   private get hasComponentEdits(): boolean {
     return JSON.stringify(this.cells.map(c => ({ index: c.index, widget: { ...c.widget, ...positions(c.grid) } }))) !== JSON.stringify(this.saved);
   }
   get hasUnsavedChanges(): boolean {
-    if (this.pendingPaste) return true;
+    if (this.pendingPaste || this.pendingConfig) return true;
     return this.editing && (!!this.form || !!this.choosingSkin || !!this.relocationFor
       || this.hasComponentEdits
       || JSON.stringify(this.skin) !== JSON.stringify(this.savedSkin));
@@ -84,6 +88,7 @@ export class ImportedLayoutComponent implements OnChanges, OnDestroy {
     if (!this.exitAlerts) return false;
     const record = this.record, epoch = this.data.sessionEpoch, key = this.storageKey;
     const session = this.editSession, paste = this.pendingPaste, source = paste?.source;
+    const config = this.pendingConfig, configSource = config?.source;
     try {
       const alert = await this.exitAlerts.create({ header: '放弃尚未保存的修改？',
         buttons: [{ text: '继续编辑', role: 'cancel' }, { text: '放弃修改', role: 'discard' }] });
@@ -91,8 +96,12 @@ export class ImportedLayoutComponent implements OnChanges, OnDestroy {
       const result = await alert.onDidDismiss();
       if (result.role !== 'discard' || this.destroyed || this.record !== record || this.data.sessionEpoch !== epoch
         || this.storageKey !== key || !this.sameOwner() || this.editSession !== session
-        || this.pendingPaste !== paste || paste?.source !== source) return false;
-      if (this.infoOpen) {
+        || this.pendingPaste !== paste || paste?.source !== source
+        || this.pendingConfig !== config || config?.source !== configSource) return false;
+      if (config) {
+        this.configPage = undefined;
+        this.changeDetector?.markForCheck();
+      } else if (this.infoOpen) {
         this.infoOpen = false;
         this.changeDetector?.markForCheck();
       } else this.cancel();
@@ -132,7 +141,7 @@ export class ImportedLayoutComponent implements OnChanges, OnDestroy {
   menuOpen = false;
   // The v2.0 settings page has one editable ZIPSON field. Keep it separate
   // from the optional preview/draft flow in device information.
-  configPage?: { source: string; initial: string; error: string; message: string };
+  configPage?: { source: string; initial: string; error: string; message: string; saveFailed?: boolean };
   @Input() shared = false;
 
   get canConfigure(): boolean {
@@ -152,7 +161,8 @@ export class ImportedLayoutComponent implements OnChanges, OnDestroy {
   }
 
   leaveSettingsPage(): void {
-    if (this.configPage) this.configPage = undefined;
+    if (this.pendingConfig) void this.canDeactivate();
+    else if (this.configPage) this.configPage = undefined;
     else this.closeSettings();
   }
 
@@ -203,7 +213,8 @@ export class ImportedLayoutComponent implements OnChanges, OnDestroy {
     const skin = isOriginalImagePath(image) || (image === '' && !keepCustom)
       ? originalSkin(parsed.document) : this.savedSkin;
     const error = this.persistLayout(entries, skin);
-    if (error) { page.error = error; return; }
+    if (error) { page.saveFailed = true; page.error = error; return; }
+    page.saveFailed = false;
     this.resetBoard(false);
     this.status = '';
     this.settingsPicture = originalBackgroundChoice(parsed.document.config);
@@ -581,14 +592,16 @@ export class ImportedLayoutComponent implements OnChanges, OnDestroy {
   }
 
   private persistLayout(entries: DraftEntry[], skin: OriginalSkin): string | undefined {
+    const recovery = this.editing ? '当前草稿已保留，请核对后重新打开设备。'
+      : '输入仅在当前页保留，重新打开设备前请先复制配置。';
     if (!this.original || !this.sameOwner() || this.loadedRaw === undefined) {
-      return '打开时未能读取本机布局，无法安全保存。当前草稿已保留，请核对后重新打开设备。';
+      return '打开时未能读取本机布局，无法安全保存。' + recovery;
     }
     try {
       const written = storeOriginalDraft(this.storageKey!, this.original, entries, skin, this.loadedRaw,
         { replaceUnavailable: this.editing && this.replacingUnavailableDraft });
       if (written === undefined) {
-        return '其他页面已更改这台设备的布局，未覆盖。当前草稿已保留，请核对后重新打开设备。';
+        return '其他页面已更改这台设备的布局，未覆盖。' + recovery;
       }
       this.loadedRaw = written;
     } catch (error) {
