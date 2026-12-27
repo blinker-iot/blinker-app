@@ -25,6 +25,18 @@ describe('native dropdown mode presentation', () => {
     const select: HTMLSelectElement = fixture.nativeElement.querySelector('select');
     return { fixture, select, act, choose(value: string) { select.value = value; select.dispatchEvent(new Event('change', { bubbles: true })); fixture.detectChanges(); } };
   }
+  it('isolates instances and removes a destroyed picker before rebuilding', () => {
+    const a = create(), b = create();
+    a.choose('省电'); expect(a.act).toHaveBeenCalledTimes(1); expect(b.act).not.toHaveBeenCalled();
+    expect(b.select.value).toBe(b.fixture.componentInstance.current);
+    a.fixture.destroy(); a.select.dispatchEvent(new Event('change'));
+    expect(a.act).toHaveBeenCalledTimes(1);
+    const model = card(); model.field.choices = ['fresh', 'other']; model.value = 'fresh';
+    const rebuilt = create(model);
+    expect(Array.from(rebuilt.select.options, option => option.value)).toEqual(['fresh', 'other']);
+    expect(rebuilt.select.value).toBe('fresh'); expect(rebuilt.act).not.toHaveBeenCalled();
+  });
+
   it('round trips the gateway dropdown-layout fixture from wire Manifest to preset, selection and wire Command', async () => {
     const fp = '22ad131304703f3bcfc836e8557fba418aa05c0fda5e9d78881535be854fbbce';
     const encoded = 'a600696d6f64652e7465787401000205030704010a84646175746f66e79c81e794b56132623130';

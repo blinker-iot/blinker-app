@@ -43,6 +43,22 @@ describe('stepper native numeric entry', () => {
     };
   }
 
+  it('isolates invalid drafts and starts clean after destruction', () => {
+    const a = create(), b = create();
+    a.focus(); a.type('101'); a.key('Enter');
+    expect(a.component.numberInvalid).toBe(true); expect(a.act).not.toHaveBeenCalled();
+    expect(b.component.numberInvalid).toBe(false); expect(b.input.validationMessage).toBe('');
+    expect(b.input.value).toBe('40');
+    b.focus(); b.type('23'); b.key('Enter'); b.blur();
+    expect(b.act).toHaveBeenCalledExactlyOnceWith({ kind: 'range', value: 23 });
+    a.fixture.destroy(); a.input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter' }));
+    expect(a.act).not.toHaveBeenCalled();
+    const rebuilt = create();
+    expect(rebuilt.component.numberInvalid).toBe(false); expect(rebuilt.component.numberEditing).toBe(false);
+    expect(rebuilt.input.validationMessage).toBe(''); expect(rebuilt.input.value).toBe('40');
+    expect(rebuilt.act).not.toHaveBeenCalled();
+  });
+
   it.each([1, 2])('uses a real, bounded numeric input with the existing %s-row layout', rows => {
     const t = create('property', rows);
     expect(t.input.type).toBe('number'); expect(t.input.inputMode).toBe('decimal');
