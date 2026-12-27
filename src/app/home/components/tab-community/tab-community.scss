@@ -32,6 +32,7 @@ button.header-action {
   border-radius: 12px;
   cursor: pointer;
   &:hover, &.active { background: var(--blinker-surface-muted); }
+  &[aria-disabled="true"] { cursor: default; opacity: .45; background: transparent; }
   &:focus-visible { outline: 2px solid var(--ion-color-primary); outline-offset: -3px; }
 }
 
@@ -52,6 +53,12 @@ button.header-action {
   min-height: 0;
   margin-bottom: 12px;
   padding: 12px;
+}
+
+.reserved-category {
+  text-align: center;
+  .hub-link { min-width: 48px; line-height: 1.4; }
+  .hub-link:dir(rtl) i { transform: scaleX(-1); }
 }
 
 .hub-link, .hub-retry {

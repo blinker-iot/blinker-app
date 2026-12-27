@@ -90,7 +90,7 @@ describe('discover production template', () => {
     }).compileComponents();
     const translate = TestBed.inject(TranslateService);
     translate.setTranslation('discover-test', {
-      NAVIGATION: { COMMUNITY: 'Discover' }, COMMUNITY: labels,
+      NAVIGATION: { COMMUNITY: 'Discover' }, COMMUNITY: labels, DATA: { NODATA: 'No Data' },
     });
     translate.use('discover-test');
     const fixture = TestBed.createComponent(TabCommunityComponent);
@@ -388,12 +388,60 @@ describe('discover production template', () => {
     expect(read.mock.calls[2][1].signal.aborted).toBe(true);
   });
 
-  it.each(['templates', 'hardware'] as const)('does not fill the %s tab with unrelated examples', async id => {
+  it.each(['templates', 'hardware', 'events'] as const)('explains the empty %s tab without search or a release promise', async id => {
+    const read = vi.fn();
+    vi.stubGlobal('fetch', read);
     const { fixture, element, choose } = await render();
     choose(id);
     await fixture.whenStable();
-    expect(element.querySelector('[role="status"]')?.textContent).toContain(labels['COMING_SOON']);
-    expect(element.querySelector('.story-card, .product-card, .project-card, iframe, .local-preview-note')).toBeNull();
+    const status = element.querySelector('.no-result[role="status"]')!;
+    expect(status.querySelector('#category-empty')?.textContent?.trim()).toBe('No Data');
+    expect(status.textContent).not.toContain(labels['COMING_SOON']);
+    expect(status.textContent).not.toContain(labels['NO_RESULTS']);
+    expect(Array.from(status.querySelectorAll('button'), button => button.textContent?.trim()))
+      .toEqual([labels['CATEGORY_PROJECTS'], labels['CATEGORY_INSPIRATION']]);
+    expect(element.querySelector('.story-card, .product-card, .project-card, .collection-project, iframe, .local-preview-note')).toBeNull();
+    const search = element.querySelector<HTMLButtonElement>('.header-action')!;
+    expect(search.getAttribute('aria-disabled')).toBe('true');
+    expect(search.disabled).toBe(true);
+    expect(search.getAttribute('aria-describedby')).toBe('category-empty');
+    search.click();
+    await fixture.whenStable();
+    expect(element.querySelector('input[type="search"], .search-visible')).toBeNull();
+    expect(read).not.toHaveBeenCalled();
+  });
+
+  it.each(['inspiration', 'projects'] as const)('preserves search across tabs but opens unfiltered %s from the empty state', async target => {
+    const read = vi.fn().mockResolvedValue(response([preview(1)]));
+    vi.stubGlobal('fetch', read);
+    const { fixture, element, choose } = await render();
+    const owner = element.querySelector('ion-content');
+    element.querySelector<HTMLButtonElement>('.header-action')!.click();
+    await fixture.whenStable();
+    const input = element.querySelector<HTMLInputElement>('input[type="search"]')!;
+    input.value = 'unmatched';
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+    await fixture.whenStable();
+    choose('events');
+    await fixture.whenStable();
+    expect(element.querySelector('input[type="search"], .search-visible')).toBeNull();
+    expect(element.querySelector('.no-result')?.textContent).not.toContain(labels['NO_RESULTS']);
+    choose('recommended');
+    await fixture.whenStable();
+    expect(element.querySelector<HTMLInputElement>('input[type="search"]')?.value).toBe('unmatched');
+    expect(element.querySelector('.no-result')?.textContent).toContain(labels['NO_RESULTS']);
+    choose('hardware');
+    await fixture.whenStable();
+    expect(read).not.toHaveBeenCalled();
+    element.querySelector<HTMLButtonElement>(`.no-result button[data-category="${target}"]`)!.click();
+    await settle();
+    await fixture.whenStable();
+    expect(fixture.componentInstance.searchKeyword).toBe('');
+    expect(element.querySelector('input[type="search"], .no-result')).toBeNull();
+    expect(element.querySelector('.category-tabs [aria-pressed="true"]')?.getAttribute('data-category')).toBe(target);
+    expect(element.querySelector('ion-content')).toBe(owner);
+    expect(element.querySelectorAll(target === 'projects' ? '.project-card' : '.collection-project')).toHaveLength(1);
+    expect(read).toHaveBeenCalledTimes(target === 'projects' ? 1 : 0);
   });
 
   it('keeps both original stories in truthful recommendation groups and the original product without a fictional pager', async () => {

@@ -1,22 +1,30 @@
+@let reserved = activeCategory === 'templates' || activeCategory === 'hardware' || activeCategory === 'events';
 <ion-header
   class="main-tab-header home-tab-header discover-header"
-  [class.search-visible]="searchVisible"
+  [class.search-visible]="searchVisible && !reserved"
 >
   <ion-toolbar>
     <ion-title>{{ 'NAVIGATION.COMMUNITY' | translate }}</ion-title>
     <ion-buttons slot="end">
-      <button type="button" class="header-action"
-        [class.active]="searchVisible"
-        [attr.aria-label]="(searchVisible ? 'COMMUNITY.CLOSE_SEARCH' : 'COMMUNITY.SEARCH') | translate"
-        [attr.aria-expanded]="searchVisible"
-        aria-controls="community-search-field"
-        (click)="toggleSearch()">
-        <i [class]="searchVisible ? 'fa-light fa-xmark' : 'fa-light fa-magnifying-glass'" aria-hidden="true"></i>
-      </button>
+      @if (reserved) {
+        <button type="button" class="header-action" disabled aria-disabled="true"
+          [attr.aria-label]="'COMMUNITY.SEARCH' | translate" aria-describedby="category-empty">
+          <i class="fa-light fa-magnifying-glass" aria-hidden="true"></i>
+        </button>
+      } @else {
+        <button type="button" class="header-action"
+          [class.active]="searchVisible"
+          [attr.aria-label]="(searchVisible ? 'COMMUNITY.CLOSE_SEARCH' : 'COMMUNITY.SEARCH') | translate"
+          [attr.aria-expanded]="searchVisible"
+          aria-controls="community-search-field"
+          (click)="toggleSearch()">
+          <i [class]="searchVisible ? 'fa-light fa-xmark' : 'fa-light fa-magnifying-glass'" aria-hidden="true"></i>
+        </button>
+      }
     </ion-buttons>
   </ion-toolbar>
   <div id="community-search-field">
-    @if (searchVisible) {
+    @if (searchVisible && !reserved) {
       <div class="search-field">
         <i class="fa-light fa-magnifying-glass" aria-hidden="true"></i>
         <input
@@ -132,8 +140,20 @@
             </div>
           }
         </section>
-      } @else if (activeCategory === 'templates' || activeCategory === 'hardware') {
-        <div class="no-result" role="status">{{ 'COMMUNITY.COMING_SOON' | translate }}</div>
+      } @else if (reserved) {
+        <div class="no-result reserved-category" role="status">
+          <span id="category-empty">{{ 'DATA.NODATA' | translate }}</span>
+          <div class="hub-actions">
+            <button type="button" class="hub-link" data-category="projects" (click)="browseCategory('projects')">
+              {{ 'COMMUNITY.CATEGORY_PROJECTS' | translate }}
+              <i class="fa-light fa-chevron-right" aria-hidden="true"></i>
+            </button>
+            <button type="button" class="hub-link" data-category="inspiration" (click)="browseCategory('inspiration')">
+              {{ 'COMMUNITY.CATEGORY_INSPIRATION' | translate }}
+              <i class="fa-light fa-chevron-right" aria-hidden="true"></i>
+            </button>
+          </div>
+        </div>
       } @else {
         @let cards = storyPage.items;
         @let visibleProducts = filteredProducts;

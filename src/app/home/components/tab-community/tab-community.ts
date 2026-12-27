@@ -168,6 +168,13 @@ export class TabCommunityComponent implements AfterViewChecked, OnDestroy {
     this.requestScrollRestore();
   }
 
+  // Normal tab changes retain a query. These shortcuts promise an unfiltered destination.
+  browseCategory(category: 'projects' | 'inspiration') {
+    this.searchVisible = false;
+    this.searchKeyword = '';
+    this.viewAll(category);
+  }
+
   selectPage(page: number) {
     if (!Number.isSafeInteger(page) || page < 1 || page > this.pagination.pageCount) return;
     this.positions[this.activeCategory] = { page, scrollTop: 0 };

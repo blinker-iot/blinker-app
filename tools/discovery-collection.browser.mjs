@@ -323,6 +323,10 @@ export async function runBrowser() {
               titleClip: { ...box(titleClip), scrollLeft: titleClip.scrollLeft },
               firstCharacter: box(range), action: box(action), nativeAction: box(nativeAction),
               nativeActionFocused: root.activeElement === nativeAction,
+              nativeActionDisabled: nativeAction.disabled,
+              searchUnavailable: nativeAction.getAttribute('aria-disabled') === 'true'
+                && nativeAction.getAttribute('aria-describedby') === 'category-empty'
+                && !!root.querySelector('#category-empty'),
               viewport: { left: visualViewport?.offsetLeft ?? 0, right: (visualViewport?.offsetLeft ?? 0) + (visualViewport?.width ?? innerWidth) } });
             // Focus the installed Ionic native action without preventScroll. This
             // exercises the browser's hidden-overflow scrolling, not a copied
@@ -371,7 +375,10 @@ export async function runBrowser() {
           });
           assert.equal(result.overflow, false, label + ': horizontal overflow');
           assert.equal(result.headerFocus.length, 3);
-          assert.equal(result.headerFocus[1].nativeActionFocused, true, label + ': native search action must receive focus');
+          const reserved = ['templates', 'hardware', 'events'].includes(state.category);
+          assert.equal(result.headerFocus[1].nativeActionDisabled, reserved, label + ': search availability');
+          assert.equal(result.headerFocus[1].searchUnavailable, reserved, label + ': explain disabled search');
+          assert.equal(result.headerFocus[1].nativeActionFocused, !reserved, label + ': only enabled search receives focus');
           for (const frame of result.headerFocus) {
             assert.ok(frame.container.scrollWidth <= frame.container.clientWidth + 1,
               label + '/' + frame.phase + ': toolbar action must not create hidden horizontal overflow');

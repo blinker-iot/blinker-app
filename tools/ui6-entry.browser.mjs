@@ -45,7 +45,10 @@ const menuCss = css('src/app/core/components/menu-list/menu-list.scss');
 const toolExports = {};
 runInNewContext(ts.transpileModule(read('src/app/tools/tool-menu.config.ts'), {
   compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
-}).outputText, { exports: toolExports });
+}).outputText, { exports: toolExports, require: name => {
+  assert.equal(name, './esp8266-lab');
+  return { esp8266LabEnabled: () => false };
+} });
 const dictionary = JSON.parse(read('public/i18n/zh_cn/zh_cn.json'));
 const localize = value => value?.startsWith('TOOLS.') ? dictionary.TOOLS[value.slice(6)] : value;
 const menus = toolExports.TOOL_MENU_GROUPS.map(group => ({ title: localize(group.title), tools: group.tools.map(tool => ({
