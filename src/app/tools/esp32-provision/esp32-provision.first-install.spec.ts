@@ -583,6 +583,32 @@ describe('AR-4n explicit first-install Page on the original identity/stage chain
     noGenericWrites();
   });
 
+  it('explains an isolated Android location denial and accepts only a fresh manual attempt after settings', async () => {
+    const f = await setup();
+    f.page.editSoftApName('BLINKER_AAAAAAAAAAAA');
+    f.page.provisioningPoP = 'previous-code';
+    vi.mocked(WiFiProv.requestPermissions).mockResolvedValueOnce({ ...permissions, location: 'denied' });
+    await f.page.connectFirstInstallSoftAp(); await turn();
+    expect(f.page.statusMessage).toContain('精确位置');
+    expect(f.page.statusMessage).toContain('配网码');
+    expect(f.page.provisioningPoP).toBe('');
+    f.visibility.active.next(false); await turn(); f.visibility.active.next(true); await turn();
+    expect(f.page.restartPending).toBe(false);
+    await f.page.startOver();
+    expect(f.page.deviceName).toBe('BLINKER_AAAAAAAAAAAA');
+    expect(f.page.provisioningPoP).toBe('');
+    expect(WiFiProv.requestPermissions).toHaveBeenCalledOnce();
+    expect(WiFiProv.createDevice).not.toHaveBeenCalled();
+    await f.connect();
+    expect(WiFiProv.createDevice).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      name: 'BLINKER_AAAAAAAAAAAA', pop, softApPurpose: 'blinker-first-install',
+    }));
+    expect(f.page.sessionReady).toBe(true);
+    expect(f.management.createDeviceKeyV2).not.toHaveBeenCalled();
+    expect(WiFiProv.provisionBlinkerWifi).not.toHaveBeenCalled();
+    noGenericWrites();
+  });
+
   it('accepts a new PoP only on an explicit first-install click after the idle WLAN round trip', async () => {
     const f = await setup();
     f.page.provisioningPoP = 'previous-code';
@@ -1045,6 +1071,34 @@ describe('AR-4n explicit first-install Page on the original identity/stage chain
     const sends = vi.mocked(WiFiProv.provisionBlinkerWifi).mock.calls;
     expect(sends.length).toBe(1);
     expect(sends[0][0].ssid === ssid && sends[0][0].password === password).toBe(true);
+  });
+
+  it.each([false, true])('guides manual retry after a rejected hotspot connection (original card: %s)', async original => {
+    vi.mocked(WiFiProv.getCapabilities).mockResolvedValue({ ...capabilities, softApSystemConnectedWifiReconfigure: true } as any);
+    const f = await setup({}, original);
+    vi.mocked(WiFiProv.connect).mockRejectedValueOnce({ code: 'WIFIPROV_CONNECT_FAILED', message: 'private-detail' });
+    await f.connect(); await turn();
+    expect(f.page.phase).toBe('error');
+    expect(f.page.statusMessage).toContain('系统 WLAN');
+    expect(f.page.statusMessage).toContain('热点密码');
+    expect(f.page.statusMessage).toContain('重新输入配网码');
+    expect(f.page.statusMessage).not.toMatch(/密码错误|private-detail/);
+    expect(f.page.provisioningPoP).toBe('');
+    if (!original) await f.page.startOver();
+    expect(WiFiProv.connect).toHaveBeenCalledOnce();
+    expect(f.page.deviceName).toBe('BLINKER_FIXTURE');
+    f.page.provisioningPoP = 'corrected fixture code';
+    if (original) await f.page.connectWifiReconfigureSoftAp();
+    else await f.page.connectFirstInstallSoftAp();
+    expect(f.page.sessionReady).toBe(true);
+    expect(WiFiProv.connect).toHaveBeenCalledTimes(2);
+    expect(WiFiProv.connect).toHaveBeenLastCalledWith(expect.objectContaining({
+      pop: 'corrected fixture code', softApConnectionMode: 'system-connected', softApPassword: undefined,
+    }));
+    expect(f.management.createDeviceKeyV2).not.toHaveBeenCalled();
+    expect(WiFiProv.provisionBlinkerWifi).not.toHaveBeenCalled();
+    expect(WiFiProv.provisionBlinkerWifiOnly).not.toHaveBeenCalled();
+    noGenericWrites();
   });
 
   it('explains a lost system hotspot before first install without treating it as a Cloud failure', async () => {

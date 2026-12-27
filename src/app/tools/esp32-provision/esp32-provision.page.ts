@@ -386,6 +386,7 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
   switchCheckMessage = '';
   private switchChecking?: object;
   private reconfigureReady = false;
+  private reconfigureContextRejected = false;
   private reconfigureAbort?: AbortController;
   // clearState is not proof that SDK callbacks can no longer rebind the process.
   // Keep the legacy main-process fence; isolated worker sessions never clear it.
@@ -433,6 +434,7 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
   private sealedInstallingGeneration?: number;
   private recoveryBlocked = false;
   private manualPreparing = false;
+  private restarting = false;
   private permissionRequest?: ReturnType<typeof WiFiProv.requestPermissions>;
   private cancelPermissionWait?: () => void;
   private manualPreparation?: object;
@@ -649,12 +651,12 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
   }
   get canBeginWifiReconfigure(): boolean {
     return !this.nativeRestartRequired && this.canUseWifiReconfigure && this.current(this.generation) && !this.completion && !this.unknownWiFi
-      && !this.operationBusy && !this.isScanning && !this.sessionReady && !this.closeFailed
+      && !this.restarting && !this.operationBusy && !this.isScanning && !this.sessionReady && !this.closeFailed
       && (this.phase === 'idle' || this.phase === 'error');
   }
 
   private reconfigureContextCurrent(): boolean {
-    if (!this.reconfigureContext || !this.accountContext || this.reconfigureTarget !== this.reconfigureContext.logicalDeviceId
+    if (this.reconfigureContextRejected || !this.reconfigureContext || !this.accountContext || this.reconfigureTarget !== this.reconfigureContext.logicalDeviceId
       || this.accountContext.authority !== API.BASE_URL) return false;
     try { assertDeviceV2AccountContext(this.dataService, this.accountContext); return true; }
     catch { return false; }
@@ -1386,6 +1388,7 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
     } finally {
       if (this.manualPreparation === preparation) {
         this.manualPreparing = false; this.manualPreparation = undefined;
+        if (this.phase === 'error' && this.current(this.generation)) this.cdr.detectChanges();
       }
     }
   }
@@ -1972,7 +1975,19 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
     }
   }
 
-  async startOver(): Promise<void> { await this.restartPage(); }
+  // Both actions can start from the paused card while its old owner is closing.
+  // A second click must not replace a local-only resume with a Cloud lookup.
+  get restartPending(): boolean { return this.manualPreparing || this.restarting; }
+
+  async startOver(): Promise<void> {
+    if (this.restartPending) return;
+    this.restarting = true;
+    try { await this.restartPage(); }
+    finally {
+      this.restarting = false;
+      if (this.current(this.generation)) this.cdr.detectChanges();
+    }
+  }
 
   private async restartPage(
     localReadContext?: { account: DeviceV2AccountContext; identity: DeviceKeyContext },
@@ -3337,18 +3352,25 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
       const context = await this.deviceManagement.readDeviceContextV2(this.reconfigureTarget, controller.signal)
         .catch((error: unknown) => {
           const status = error instanceof GatewayHttpError ? error.httpStatus : (error as { status?: number } | null)?.status;
+          // Losing Internet on the AP still allows local reads. An explicit
+          // rejection of this card retires that shortcut until a matching GET.
+          if (!controller.signal.aborted && this.current(generation)
+            && (status === 403 || status === 404 || (error instanceof Error && error.message === 'DEVICE_V2_CONTEXT_RESPONSE_INVALID'))) {
+            this.reconfigureContextRejected = true;
+          }
           throw new ProvisioningNotice(status === 0
             ? '暂时无法连接服务。请先恢复网络，再点“重新开始”核对原设备。'
             : '暂时无法核对原设备。请确认账号和设备权限，再从原设备卡重新进入。');
         });
       if (controller.signal.aborted) throw new ProvisioningNotice('配网读取已取消');
       this.checkAccount(account);
-      await this.assertProvisioningCloudNetwork(controller.signal);
-      this.checkAccount(account);
       // Never replace an in-flight rotation's original CAS or UNKNOWN identity.
       if (this.reconfigureContext && !sameAllocationContext(this.reconfigureContext, context)) {
+        this.reconfigureContextRejected = true;
         throw new ProvisioningNotice('原设备凭据上下文已变化，请返回原设备核对；不会重发未确认请求');
       }
+      await this.assertProvisioningCloudNetwork(controller.signal);
+      this.checkAccount(account);
       // A navigation hint can only preselect the initial tab after the original
       // device is verified. It never authorizes a connection, scan or write.
       if (this.originalAdmin) {
@@ -3361,6 +3383,7 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
         if (hint === 'softap' || hint === 'ble') this.transport = hint;
       }
       this.reconfigureContext ??= context;
+      this.reconfigureContextRejected = false;
       this.reconfigureReady = true;
       if (this.nativeSupported) this.capabilityRead = 'pending';
       this.phase = 'idle';
@@ -3520,6 +3543,11 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
       // identifies a cause; absent keys are not evidence of a denied grant.
       const code = bluetooth === 'granted' && nearbyWifi === 'granted' && location === 'denied'
         ? 'WIFIPROV_LOCATION_PERMISSION_REQUIRED' : 'WIFIPROV_PERMISSION_REQUIRED';
+      if (code === 'WIFIPROV_LOCATION_PERMISSION_REQUIRED' && transport === 'softap' && Capacitor.getPlatform() === 'android') {
+        const next = this.firstInstallSoftAp ? '返回后点“重新开始”，再核对热点并重新输入配网码。'
+          : this.wifiReconfigureSoftAp ? '返回后核对原设备热点并重新输入配网码。' : '返回后手动重试。';
+        throw Object.assign(new ProvisioningNotice('请在手机设置中为点灯开启精确位置权限。' + next), { code });
+      }
       throw Object.assign(new ProvisioningNotice('配网所需权限尚未完整授权，请在系统设置中确认后手动重试'), { code });
     }
   }
@@ -3889,6 +3917,12 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
     if (code === 'PROVISIONING_RESULT_UNKNOWN') return '配网回执未知，请核对原设备，不会自动重发配置。';
     if (this.manualWritableSoftAp && code === 'WIFIPROV_SYSTEM_WIFI_UNVERIFIED') {
       return '无法核对当前热点。请在系统 WLAN 连接原设备热点，提示无互联网时选择保持连接。返回后请按页面提示重新核对设备。';
+    }
+    if (this.manualWritableSoftAp && !this.softApStages && code === 'WIFIPROV_CONNECT_FAILED') {
+      // The OS owns the hotspot password. The one-use pairing code is cleared
+      // on failure. A generic connection failure identifies neither as wrong.
+      return '设备连接未成功。请在系统 WLAN 核对设备热点和热点密码，'
+        + (this.firstInstallSoftAp ? '返回后点“重新开始”，重新输入配网码。' : '返回后重新输入配网码，再连接原设备。');
     }
     const systemMessage = this.readOnlySoftAp ? systemConnectedErrorMessage(error) : undefined;
     if (systemMessage) return systemMessage;

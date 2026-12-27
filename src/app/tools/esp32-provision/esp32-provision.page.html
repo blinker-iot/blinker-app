@@ -566,7 +566,7 @@
           <div class="progress-track"><span [style.width.%]="progress"></span></div>
         }
         @if (!nativeRestartRequired && !wifiReceiptUnknown && !acquisitionWaiting && !handoffWaiting && (phase === 'success' || phase === 'error')) {
-          <button type="button" class="retry-button" [disabled]="isProvisioning" (click)="phase === 'success' ? openProvisionedDevice() : startOver()">
+          <button type="button" class="retry-button" [disabled]="isProvisioning || restartPending" (click)="phase === 'success' ? openProvisionedDevice() : startOver()">
             <i [class]="phase === 'success' ? 'fa-light fa-arrow-right' : 'fa-light fa-rotate-right'" aria-hidden="true"></i>{{ phase === 'success' ? '进入设备' : '重新开始' }}
           </button>
         }
