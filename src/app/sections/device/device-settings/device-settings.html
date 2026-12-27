@@ -178,7 +178,7 @@
     <section class="reconfigure-card">
       <div>
         <h2>重新配网</h2>
-        <p>只重新写入 Wi-Fi；保留当前设备、控制页面、DeviceKey 和 Direct BLE 控制权。</p>
+        <p>为这台设备更换 Wi-Fi，保留原来的设备和控制页面。只需重置网络，无需恢复出厂设置。</p>
       </div>
       <button type="button" [disabled]="keyBusy || !!provisioningSwitch?.pending || !!provisioningSwitch?.selection"
               (click)="startReconfigure()">

@@ -1,6 +1,7 @@
 import { ChangeDetectorRef, Type } from '@angular/core';
 import { TestBed } from '@angular/core/testing';
-import { ActivatedRoute, provideRouter } from '@angular/router';
+import { ActivatedRoute, provideRouter, Router } from '@angular/router';
+import { routes } from '../../app.routes';
 import { AlertController, NavController, ToastController, provideIonicAngular } from '@ionic/angular/standalone';
 import { provideTranslateService } from '@ngx-translate/core';
 import { BehaviorSubject, Subject } from 'rxjs';
@@ -318,6 +319,22 @@ describe('UI6 production provisioning templates and retained gates', () => {
     expect(f.element.querySelector<HTMLButtonElement>('.refresh-button')!.disabled).toBe(true);
     expect(f.element.querySelector<HTMLButtonElement>('.connected-card button')!.disabled).toBe(true);
     expect(f.management.createDeviceKeyV2).not.toHaveBeenCalled();
+  });
+
+  it('redirects old reconfiguration links even when only the query changes', async () => {
+    const guide = routes.find(route => route.path === 'guide')!;
+    TestBed.configureTestingModule({ providers: [provideRouter([
+      { ...guide, loadComponent: undefined, component: GuidePage },
+      { path: 'device-manager/:id', component: GuidePage },
+      { path: 'home/device', component: GuidePage },
+    ])] });
+    const router = TestBed.inject(Router);
+    await router.navigateByUrl('/guide');
+    expect(router.url).toBe('/guide');
+    await router.navigateByUrl('/guide?mode=reconfigure&deviceId=original%2Fdevice');
+    expect(router.url).toBe('/device-manager/original%2Fdevice');
+    await router.navigateByUrl('/guide?mode=reconfigure');
+    expect(router.url).toBe('/home/device');
   });
 
   it('keeps all deployed methods in the settings list and omits the genuinely empty migration group', async () => {

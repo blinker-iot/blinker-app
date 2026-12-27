@@ -58,6 +58,7 @@ describe('DeviceSettingsPage V2 access flow', () => {
     };
     const data = {
       auth: { uuid: 'owner', accessToken: 'test' }, sessionEpoch: 1,
+      room: { list: [], dict: {} },
       share: { received: [] as any[] }, forgetReceivedShare: vi.fn(),
       authDataChanged: new BehaviorSubject<void>(undefined),
       deviceDataLoader: new BehaviorSubject(true),
@@ -77,6 +78,7 @@ describe('DeviceSettingsPage V2 access flow', () => {
     const users = { getAllInfo: vi.fn().mockResolvedValue(true) };
     const alert = {
       present: vi.fn().mockResolvedValue(undefined),
+      remove: vi.fn(),
       dismiss: vi.fn().mockResolvedValue(true),
       onDidDismiss: vi.fn().mockResolvedValue({ role: confirmRole }),
     };
@@ -790,6 +792,71 @@ describe('DeviceSettingsPage V2 access flow', () => {
     expect(device.credentialVersion).toBe(2);
     expect(device.locator).toBe('locator-v2');
     expect(page.secretKey).toBe('B'.repeat(43));
+  });
+
+  it('never offers the add-device guide as an alternative to reconfiguration', async () => {
+    const { page, nav, alerts } = harness();
+    try {
+      for (const profile of [localCapabilities, cloudBetaCapabilities]) {
+        environment.deployment = profile;
+        expect(page.managementMenuItems.some(item => item.id === 'guide' || item.route?.startsWith('/guide'))).toBe(false);
+        page.selectMenuItem({ id: 'guide', title: '设备配置' });
+      }
+      await page.startReconfigure();
+      await page.startGatewayEnrollment();
+      expect(alerts.create).not.toHaveBeenCalled();
+      expect(nav.navigateForward).not.toHaveBeenCalled();
+    } finally { page.ngOnDestroy(); }
+  });
+
+  it.each(['startReconfigure', 'refreshKey'] as const)(
+    'discards a delayed %s dialog after leaving the original page', async action => {
+      const { page, alerts, alert, nav, management } = harness();
+      try {
+        const opening = page[action]();
+        const duplicate = page[action]();
+        page.ionViewWillLeave();
+        page.ionViewWillEnter();
+        await Promise.all([opening, duplicate]);
+        expect(alerts.create).toHaveBeenCalledOnce();
+        expect(alert.remove).toHaveBeenCalledOnce();
+        expect(alert.present).not.toHaveBeenCalled();
+        expect(nav.navigateForward).not.toHaveBeenCalled();
+        expect(management.rotateDeviceKeyV2).not.toHaveBeenCalled();
+      } finally { page.ngOnDestroy(); }
+    },
+  );
+
+  it.each(['startReconfigure', 'refreshKey'] as const)(
+    'dismisses the open %s confirmation on an account change and ignores late confirmation', async action => {
+      const { page, alert, data, nav, management } = harness();
+      try {
+        alert.onDidDismiss.mockImplementationOnce(async () => {
+          data.sessionEpoch++;
+          data.authDataChanged.next();
+          return { role: 'confirm' };
+        });
+        await page[action]();
+        expect(alert.present).toHaveBeenCalledOnce();
+        expect(alert.dismiss).toHaveBeenCalledOnce();
+        expect(nav.navigateForward).not.toHaveBeenCalled();
+        expect(management.rotateDeviceKeyV2).not.toHaveBeenCalled();
+      } finally { page.ngOnDestroy(); }
+    },
+  );
+
+  it('rechecks the original device after the reset confirmation', async () => {
+    const { page, device, alert, nav } = harness();
+    try {
+      alert.onDidDismiss.mockImplementationOnce(async () => {
+        device.cloudEnabled = false;
+        return { role: 'confirm' };
+      });
+      await page.startReconfigure();
+      expect(alert.onDidDismiss).toHaveBeenCalledOnce();
+      expect(page.supportsWifiProvisioning).toBe(false);
+      expect(nav.navigateForward).not.toHaveBeenCalled();
+    } finally { page.ngOnDestroy(); }
   });
 
   it('requires reset confirmation and keeps the original logical device in the route', async () => {

@@ -10,7 +10,6 @@ import {
   NavController,
 } from '@ionic/angular/standalone';
 import { TranslatePipe, TranslateService } from '@ngx-translate/core';
-import { ActivatedRoute } from '@angular/router';
 import { environment } from 'src/environments/environment';
 
 import {
@@ -37,35 +36,10 @@ import {
 })
 
 export class GuidePage {
-  readonly isReconfiguration: boolean;
-  readonly backHref: string;
-
   constructor(
     private navController: NavController,
     private translate: TranslateService,
-    route: ActivatedRoute
-  ) {
-    this.isReconfiguration =
-      route.snapshot.queryParamMap.get('mode') === 'reconfigure';
-
-    const deviceId = route.snapshot.queryParamMap.get('deviceId');
-
-    this.backHref = this.isReconfiguration && deviceId
-      ? `/device-manager/${encodeURIComponent(deviceId)}`
-      : '/home/device';
-  }
-
-  get titleKey(): string {
-    return this.isReconfiguration
-      ? 'DEVICE_GUIDE.RECONFIGURE_TITLE'
-      : 'DEVICE_GUIDE.TITLE';
-  }
-
-  get sectionTitleKey(): string {
-    return this.isReconfiguration
-      ? 'DEVICE_GUIDE.RECONFIGURE_SECTION_TITLE'
-      : 'DEVICE_GUIDE.SECTION_TITLE';
-  }
+  ) {}
 
   get methodItems(): readonly MenuListItem[] {
     const items: MenuListItem[] = [
