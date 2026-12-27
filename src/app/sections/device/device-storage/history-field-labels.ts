@@ -9,3 +9,8 @@ export function historyFieldLabeler(options: readonly { key: string; label: stri
   }
   return (key: string, label: string) => duplicate.has(label) ? `${label}（${key}）` : label;
 }
+
+// Empty results have no row heading to show a long or disambiguated select label.
+export function selectedHistoryField<T extends { key: string }>(options: readonly T[], key: string): T | undefined {
+  return key ? options.find(field => field.key === key) : undefined;
+}

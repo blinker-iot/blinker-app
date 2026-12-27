@@ -1,7 +1,7 @@
 import { CommonModule } from '@angular/common';
 import { Component, OnDestroy, signal } from '@angular/core';
 import { FormsModule } from '@angular/forms';
-import { ActivatedRoute, RouterLink } from '@angular/router';
+import { ActivatedRoute, Router, RouterLink } from '@angular/router';
 import {
   IonBackButton,
   IonButtons,
@@ -24,7 +24,8 @@ import { DeviceV2ManifestCache } from '../../../core/services/device-v2-manifest
 import { AppVisibilityService } from '../../../core/services/app-visibility.service';
 import { GatewayHttpError } from '../../../core/model/response.model';
 import { waitForDevicePageBootstrap } from '../../../core/device-v2/device-page-bootstrap';
-import { historyFieldLabeler } from './history-field-labels';
+import { historyFieldLabeler, selectedHistoryField } from './history-field-labels';
+import { historyLinkInfo, takeHistoryVisit, TrendsFilter } from './history-navigation';
 
 const DAY = 24 * 60 * 60 * 1000;
 const DEFAULT_QUERY = { rangeMs: DAY, key: '', from: 0, to: 0 };
@@ -53,6 +54,7 @@ export class DeviceStoragePage implements OnDestroy {
     { value: 7 * DAY, label: '最近 7 天' }];
   readonly viewLimit = STATE_HISTORY_VIEW_LIMIT;
   readonly labelsFor = historyFieldLabeler;
+  readonly selectedField = selectedHistoryField;
   readonly state = signal({ busy: false, ready: false, error: '', rows: [] as StateHistoryItem[],
     ...DEFAULT_QUERY, nextCursor: null as string | null, overflowFields: [] as Pick<StateHistoryItem, 'key' | 'kind' | 'type'>[],
     policyConfirmed: false });
@@ -67,10 +69,11 @@ export class DeviceStoragePage implements OnDestroy {
   // A stale catalog can outlive a denied history read. Recheck access before
   // projecting local names or loading cached fields again.
   private metadataDenied = false;
+  private trendsFilter?: TrendsFilter;
 
   constructor(private readonly route: ActivatedRoute, private readonly data: DataService,
     private readonly history: DeviceV2HistoryService, private readonly manifests: DeviceV2ManifestCache,
-    private readonly visibility: AppVisibilityService) {
+    private readonly visibility: AppVisibilityService, private readonly router?: Router) {
     this.subscriptions.add(data.authDataChanged.subscribe(() => {
       if (this.account && !this.accountCurrent()) {
         this.close(); this.state.update(s => ({ ...s, error: '登录账号已变化，请重新进入设备页面。' }));
@@ -84,7 +87,7 @@ export class DeviceStoragePage implements OnDestroy {
     }));
     this.subscriptions.add(data.deviceDataLoader.subscribe(() => {
       if (this.visible && this.account && !this.available) {
-        this.metadataDenied = true;
+        this.metadataDenied = true; this.trendsFilter = undefined;
         this.cancelAndClear(); this.state.update(s => ({ ...s, ...DEFAULT_QUERY, error: '设备不可用或权限已变化，请刷新设备列表。' }));
       }
     }));
@@ -98,7 +101,14 @@ export class DeviceStoragePage implements OnDestroy {
   }
   get canQuery(): boolean { return this.visible && !this.destroyed && this.foreground()
     && this.available && this.accountCurrent(); }
-  get canViewTrends(): boolean { return this.canQuery && !this.metadataDenied; }
+  get canFilter(): boolean { return this.canQuery && !this.metadataDenied; }
+  get canViewTrends(): boolean { return this.canFilter; }
+  get trendsInfo(): object | undefined {
+    if (!this.account || !this.canViewTrends) return;
+    const { key, rangeMs } = this.state();
+    return historyLinkInfo({ target: 'trends', deviceId: this.id, account: this.account,
+      storage: { key, rangeMs }, trends: this.trendsFilter });
+  }
   get canLoadMore(): boolean { return this.canQuery && this.state().ready && !this.state().busy
     && !!this.state().nextCursor && this.state().rows.length < this.viewLimit; }
   get bounded(): boolean {
@@ -149,7 +159,12 @@ export class DeviceStoragePage implements OnDestroy {
       if (controller !== this.bootstrap || controller.signal.aborted || !this.visible || this.destroyed) return;
       if (!this.data.auth?.uuid) throw Error('STATE_HISTORY_ACCOUNT_CHANGED');
       this.account = captureDeviceV2AccountContext(this.data, API.BASE_URL);
+      const visit = takeHistoryVisit(this.router, 'storage', this.id, this.account);
       if (!this.available) { this.metadataDenied = true; throw Error('STATE_HISTORY_DEVICE_UNAVAILABLE'); }
+      this.trendsFilter = visit?.trends;
+      const filter = visit?.storage;
+      // "Recent" ranges roll forward. Always start a new first page on return.
+      if (filter) this.state.update(s => ({ ...s, key: filter.key, rangeMs: filter.rangeMs }));
       if (this.visibility.active.value) void this.refresh();
     } catch (error) {
       if (controller === this.bootstrap && !controller.signal.aborted && this.visible && !this.destroyed)
@@ -160,7 +175,7 @@ export class DeviceStoragePage implements OnDestroy {
   ngOnDestroy(): void { this.destroyed = true; this.close(); this.subscriptions.unsubscribe(); }
   close(): void {
     this.bootstrap?.abort(); this.bootstrap = undefined;
-    this.visible = false; this.account = undefined; this.cancelAndClear();
+    this.visible = false; this.account = undefined; this.trendsFilter = undefined; this.cancelAndClear();
     // Ionic can reuse a cached page. A historical key belongs to this visit
     // only. Backgrounding the same visit still keeps the exact filter.
     this.state.update(s => ({ ...s, ...DEFAULT_QUERY, error: '' }));
@@ -170,11 +185,11 @@ export class DeviceStoragePage implements OnDestroy {
     this.state.update(s => ({ ...s, busy: false, ready: false, rows: [], nextCursor: null, overflowFields: [], policyConfirmed: false }));
   }
   changeRange(rangeMs: number): void {
-    if (!this.ranges.some(range => range.value === rangeMs) || !this.canQuery) return;
+    if (!this.canFilter || !this.ranges.some(range => range.value === rangeMs)) return;
     this.cancelAndClear(); this.state.update(s => ({ ...s, rangeMs })); void this.refresh();
   }
   changeKey(key: string): void {
-    if ((key && !this.keyOptions.some(field => field.key === key)) || !this.canQuery) return;
+    if (!this.canFilter || (key && !this.keyOptions.some(field => field.key === key))) return;
     this.cancelAndClear(); this.state.update(s => ({ ...s, key })); void this.refresh();
   }
   async refresh(): Promise<void> {
@@ -209,7 +224,7 @@ export class DeviceStoragePage implements OnDestroy {
     } catch (error) {
       if (!this.current(id, generation, controller)) return;
       const denied = this.accessDenied(error);
-      if (denied) this.metadataDenied = true;
+      if (denied) { this.metadataDenied = true; this.trendsFilter = undefined; }
       this.state.update(s => ({ ...s, ready: false, ...(denied ? DEFAULT_QUERY : {}),
         rows: [], nextCursor: null, overflowFields: [], policyConfirmed: false, error: this.errorText(error) }));
     } finally { if (this.current(id, generation, controller)) this.state.update(s => ({ ...s, busy: false })); }

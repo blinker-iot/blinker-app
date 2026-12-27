@@ -1,5 +1,5 @@
 import { TestBed } from '@angular/core/testing';
-import { ActivatedRoute, provideRouter } from '@angular/router';
+import { ActivatedRoute, provideRouter, Router } from '@angular/router';
 import { provideIonicAngular } from '@ionic/angular/standalone';
 import { BehaviorSubject, of, Subject } from 'rxjs';
 import { DeviceStoragePage } from './device-storage.page';
@@ -83,6 +83,30 @@ describe('State history production template and read API', () => {
     expect(f.element.querySelector('.policy-note')).toBeNull();
     if (mode === 'failed') expect(f.element.querySelector('[role="alert"]')?.textContent).toContain('尚未取得');
     else expect(f.element.querySelector('[role="status"]')).not.toBeNull();
+  });
+  it('passes only a transient filter reference through the real trends link', async () => {
+    const f = await render('empty');
+    f.page.changeKey('power'); await f.fixture.whenStable();
+    const router = TestBed.inject(Router);
+    const navigate = vi.spyOn(router, 'navigateByUrl').mockResolvedValue(true);
+    try {
+      f.element.querySelector<HTMLAnchorElement>('.trends-link')!.click();
+      expect(navigate).toHaveBeenCalledTimes(1);
+      const [target, extras] = navigate.mock.calls[0];
+      expect(target.toString()).toBe('/device-manager/device_a/trends');
+      expect(extras?.replaceUrl).toBe(true);
+      expect(extras?.info).toBeDefined();
+      expect(JSON.stringify(extras?.info)).toBe('{}');
+      expect(extras?.state).toBeUndefined();
+    } finally { navigate.mockRestore(); }
+  });
+  it('keeps the full selected label visible for empty results on a filtered rolling window', async () => {
+    const f = await render('empty');
+    const name = '电源开关'.repeat(6);
+    f.data.device.dict[id].displayMetadata.capabilities[0].displayName = name;
+    f.page.changeKey('power'); await f.fixture.whenStable();
+    expect(f.element.querySelector('.empty-state .selected-field')?.textContent).toBe(name);
+    expect(f.element.querySelector('.history-row')).toBeNull();
   });
   it('displays genuine empty server results without inserting any samples', async () => {
     const f = await render('empty');

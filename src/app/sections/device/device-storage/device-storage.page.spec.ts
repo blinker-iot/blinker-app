@@ -1,6 +1,8 @@
 import '@angular/compiler';
 import { BehaviorSubject, Subject } from 'rxjs';
 import { DeviceStoragePage } from './device-storage.page';
+import { DeviceTrendsPage } from '../device-trends/device-trends.page';
+import { historyLinkInfo, takeHistoryVisit } from './history-navigation';
 import { GatewayHttpError } from '../../../core/model/response.model';
 import { parseStateHistoryPage, StateHistoryItem, StateHistoryQuery, STATE_HISTORY_MAX_AGE_MS, STATE_HISTORY_MAX_RECORDS,
   STATE_HISTORY_RECORDED_TYPES } from '../../../core/device-v2/state-history';
@@ -28,13 +30,61 @@ function setup() {
   const manifests = { load: vi.fn(() => ({ fields: [{ key: 'power', kind: 0, type: 0 },
     { key: ' power ', kind: 0, type: 0 }, { key: 'byte_data', kind: 0, type: 6 }, { key: 'null_data', kind: 0, type: 9 },
     { key: 'press', kind: 1, type: 0 }] })) };
-  const page = new DeviceStoragePage(route as any, data as any, history as any, manifests as any, visibility as any);
-  return { page, history, data, device, visibility, manifests, route };
+  const navigation = { info: undefined as unknown };
+  const router = { currentNavigation: () => null, lastSuccessfulNavigation: () => ({ extras: navigation }) };
+  const page = new DeviceStoragePage(route as any, data as any, history as any, manifests as any, visibility as any, router as any);
+  return { page, history, data, device, visibility, manifests, route, router, navigation };
 }
 async function settled(page: DeviceStoragePage) { await vi.waitFor(() => expect(page.state().busy).toBe(false)); }
 
 describe('State history page existing account/read lifecycle', () => {
   afterEach(() => vi.restoreAllMocks());
+  it('round-trips independent filters only on direct history links and reads fresh first pages', async () => {
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(now), f = setup();
+    const samples = { detail: vi.fn().mockResolvedValue({ logicalDeviceId: id, fields: [{ key: 'temp', type: 2 }],
+      manifestFingerprint: 'b'.repeat(64), policy: null, runtime: { phase: 'disabled' }, canConfigure: false }),
+      read: vi.fn().mockResolvedValue({ items: [], nextCursor: null }), save: vi.fn() };
+    const trends = new DeviceTrendsPage(f.route as any, f.data as any, samples as any, f.visibility as any, f.router as any);
+    const done = () => vi.waitFor(() => expect(trends.state().busy).toBe(false));
+    try {
+      f.page.ionViewWillEnter(); await settled(f.page);
+      f.page.changeRange(3600000); await settled(f.page);
+      f.page.changeKey(' power '); await settled(f.page);
+      f.page.state.update(s => ({ ...s, nextCursor: 'YWJj' }));
+      f.navigation.info = f.page.trendsInfo;
+      expect(JSON.stringify(f.navigation.info)).toBe('{}');
+      f.page.ionViewWillLeave(); trends.ionViewWillEnter(); await done();
+      expect(samples.read.mock.calls[0][1]).toEqual({ from: now - 86400000, to: now, limit: 50 });
+      trends.changeKey('temp'); await done();
+      trends.shiftWindow(-1); await done();
+      trends.editEnd('2023-10-30T10:13');
+      f.navigation.info = trends.historyInfo;
+      trends.ionViewWillLeave(); clock.mockReturnValue(now + 60000);
+      f.page.ionViewWillEnter(); await settled(f.page);
+      expect(f.history.read.mock.calls.at(-1)![1]).toEqual({
+        key: ' power ', from: now + 60000 - 3600000, to: now + 60000, limit: 50 });
+      f.navigation.info = f.page.trendsInfo;
+      f.page.ionViewWillLeave(); trends.ionViewWillEnter(); await done();
+      expect(samples.read.mock.calls.at(-1)![1]).toEqual({
+        key: 'temp', from: now - 2 * 86400000, to: now - 86400000, limit: 50 });
+      expect(trends.windowPending).toBe(false);
+      trends.ionViewWillLeave(); trends.ionViewWillEnter(); await done();
+      expect(trends.state().key).toBe('');
+      expect(samples.save).not.toHaveBeenCalled();
+    } finally { f.page.ngOnDestroy(); trends.ngOnDestroy(); }
+  });
+  it.each(['device', 'target', 'account', 'authority', 'epoch'])('discards a history handoff on %s change', change => {
+    const scope = { authority: 'example', accountId: 'owner', sessionEpoch: 1 };
+    const info = historyLinkInfo({ target: 'storage', deviceId: id, account: scope, storage: { key: 'old', rangeMs: 3600000 } });
+    const router = { currentNavigation: () => ({ extras: { info } }) } as any;
+    const account = { ...scope };
+    if (change === 'account') account.accountId = 'other';
+    if (change === 'authority') account.authority = 'other';
+    if (change === 'epoch') account.sessionEpoch++;
+    expect(takeHistoryVisit(router, change === 'target' ? 'trends' : 'storage',
+      change === 'device' ? 'device_b' : id, account)).toBeUndefined();
+    expect(takeHistoryVisit(router, 'storage', id, scope)).toBeUndefined();
+  });
   it('waits for secure account restoration and the device catalog before a cold deep-link query', async () => {
     const f = setup(), auth = new BehaviorSubject(false), init = new BehaviorSubject(false);
     Object.assign(f.data, { auth: null, authRestoreCompleted: auth, initCompleted: init });
@@ -198,6 +248,23 @@ describe('State history page existing account/read lifecycle', () => {
     expect(f.history.read.mock.calls[1][1].before).toBe(btoa('page-0'));
     await f.page.loadMore(); expect(f.history.read).toHaveBeenCalledTimes(4); f.page.ngOnDestroy();
   });
+  it('keeps adjacent large server IDs distinct across pages even if observation times regress', async () => {
+    const f = setup();
+    const ids = ['9007199254740993', '9007199254740992'];
+    f.history.read.mockImplementation(async (_id, query) => {
+      const n = query.before ? 1 : 0;
+      const record = { ...item(query, ids[n]), observedAt: query.to - (2 - n) * 1000 };
+      const page = result(query, [record], n ? null : 'YWJj');
+      parseStateHistoryPage(page, id, query);
+      return page;
+    });
+    try {
+      f.page.ionViewWillEnter(); await settled(f.page); await f.page.loadMore();
+      expect(f.page.state().rows.map(row => row.id)).toEqual(ids);
+      expect(f.page.state().rows[0].observedAt).toBeLessThan(f.page.state().rows[1].observedAt);
+      expect(f.page.canLoadMore).toBe(false);
+    } finally { f.page.ngOnDestroy(); }
+  });
   it('fails closed on duplicated/cursor-overlapping pages instead of appending a false history', async () => {
     const f = setup(); f.history.read.mockImplementationOnce(async (_id, query) => result(query, [item(query)], 'YWJj'));
     f.page.ionViewWillEnter(); await settled(f.page); await f.page.loadMore();
@@ -238,10 +305,14 @@ describe('State history page existing account/read lifecycle', () => {
     f.manifests.load.mockClear();
     expect(f.page.deviceName).toBe('设备'); expect(f.page.keyOptions).toEqual([]);
     f.page.changeKey('power');
+    f.page.changeRange(3600000);
+    expect(f.page.state().rangeMs).toBe(86400000);
+    expect(f.page.trendsInfo).toBeUndefined();
     expect(f.manifests.load).not.toHaveBeenCalled(); expect(f.history.read).toHaveBeenCalledTimes(3);
     await f.page.refresh(); expect(f.page.state().ready).toBe(true); expect(f.page.state().rows).toHaveLength(1);
     expect(f.history.read.mock.calls[3][1].key).toBeUndefined();
     expect(f.page.deviceName).toBe('客厅灯'); expect(f.page.keyOptions[0].label).toBe('电源开关');
+    expect(f.page.trendsInfo).toBeDefined();
     f.page.ngOnDestroy();
   });
   it('does not restore a denied manifest after token renewal, background or an incomplete retry', async () => {

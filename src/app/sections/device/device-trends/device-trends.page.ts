@@ -1,7 +1,7 @@
 import { CommonModule } from '@angular/common';
 import { Component, OnDestroy, signal } from '@angular/core';
 import { FormsModule } from '@angular/forms';
-import { ActivatedRoute, RouterLink } from '@angular/router';
+import { ActivatedRoute, Router, RouterLink } from '@angular/router';
 import { IonBackButton, IonButtons, IonContent, IonHeader, IonSpinner, IonTitle, IonToolbar } from '@ionic/angular/standalone';
 import { Subscription } from 'rxjs';
 import { API } from '../../../configs/api.config';
@@ -16,7 +16,8 @@ import { AppVisibilityService } from '../../../core/services/app-visibility.serv
 import { DataService } from '../../../core/services/data.service';
 import { DeviceV2PeriodicHistoryService } from '../../../core/services/device-v2-periodic-history.service';
 import { waitForDevicePageBootstrap } from '../../../core/device-v2/device-page-bootstrap';
-import { historyFieldLabeler } from '../device-storage/history-field-labels';
+import { historyFieldLabeler, selectedHistoryField } from '../device-storage/history-field-labels';
+import { historyLinkInfo, StorageFilter, takeHistoryVisit } from '../device-storage/history-navigation';
 
 const DAY = 86400000;
 const DEFAULT_QUERY = { rangeMs: DAY, key: '', from: 0, to: 0, endInput: '' };
@@ -62,9 +63,10 @@ export class DeviceTrendsPage implements OnDestroy {
   private readFailed = false;
   private metadataDenied = false;
   private appliedEndInput = '';
+  private storageFilter?: StorageFilter;
 
   constructor(private readonly route: ActivatedRoute, private readonly data: DataService,
-    private readonly history: DeviceV2PeriodicHistoryService, visibility: AppVisibilityService) {
+    private readonly history: DeviceV2PeriodicHistoryService, visibility: AppVisibilityService, private readonly router?: Router) {
     this.subscriptions.add(data.authDataChanged.subscribe(() => {
       this.discardUnrelatedSave();
       if (this.account && !this.accountCurrent()) this.close();
@@ -93,7 +95,16 @@ export class DeviceTrendsPage implements OnDestroy {
     return !!device && device.config.mode === 'bbp2' && !device.config.isPreview && !device.config.disabled;
   }
   get canQuery(): boolean { return this.visible && !this.destroyed && this.foreground() && this.available && this.accountCurrent(); }
+  // An access denial clears the window. Only the explicit read-only refresh
+  // may establish a new one before filter controls are usable again.
+  get canFilter(): boolean { return this.canQuery && !this.metadataDenied && !this.state().busy && !!this.state().to; }
   get canViewHistory(): boolean { return this.canQuery && !this.metadataDenied && !(this.pendingSave && this.state().busy); }
+  get historyInfo(): object | undefined {
+    if (!this.account || !this.canViewHistory) return;
+    const { key, rangeMs, to } = this.state();
+    return historyLinkInfo({ target: 'storage', deviceId: this.id, account: this.account,
+      storage: this.storageFilter, trends: { key, rangeMs, to } });
+  }
   get canConfigure(): boolean { return this.canQuery && !!this.state().detail?.canConfigure && !this.data.device?.dict?.[this.id]?.config.isShared; }
   get canSave(): boolean { return this.canConfigure && !this.state().busy && !this.state().writeBlocked && !!this.input(); }
   get canLoadMore(): boolean { const s = this.state(); return this.canQuery && s.ready && !s.busy && !!s.nextCursor && s.rows.length < this.viewLimit; }
@@ -106,9 +117,9 @@ export class DeviceTrendsPage implements OnDestroy {
     if (to > Date.now()) return '结束时间不能晚于当前时间。';
     return historyWindow(to, s.rangeMs) ? '' : '时间窗口超出可查询范围。';
   }
-  get canApplyWindow(): boolean { return this.canQuery && !this.state().busy && this.windowPending && !this.windowError; }
+  get canApplyWindow(): boolean { return this.canFilter && this.windowPending && !this.windowError; }
   canShiftWindow(direction: -1 | 1): boolean {
-    return this.canQuery && !this.state().busy && !!this.state().to && !!shiftHistoryWindow(this.state(), direction);
+    return this.canFilter && !!shiftHistoryWindow(this.state(), direction);
   }
   get phaseLabel(): string { const detail = this.state().detail; return detail ? PHASE_LABELS[detail.runtime.phase] : '尚未读取记录状态'; }
   get unavailableFields(): string {
@@ -121,6 +132,9 @@ export class DeviceTrendsPage implements OnDestroy {
     return keys.filter(key => detail.fields.some(field => field.key === key));
   }
   get curves() { return periodicHistoryCurves(this.state().rows); }
+  get hasExactIntegers(): boolean {
+    return this.state().rows.some(row => row.state.encoding === 'uint64' || row.state.encoding === 'int64');
+  }
   get keyOptions(): { key: string; type: number }[] {
     const fields = new Map((this.state().detail?.fields ?? []).map(field => [field.key, field]));
     const { rows, overflowFields } = this.state();
@@ -131,6 +145,7 @@ export class DeviceTrendsPage implements OnDestroy {
   fieldLabel(field: { key: string; type: number }): string {
     return capabilityDisplayName(this.data.device?.dict?.[this.id], { ...field, kind: 0 });
   }
+  readonly selectedField = selectedHistoryField;
   labelsFor(options: { key: string; type: number }[]) {
     const label = historyFieldLabeler(options.map(field => ({ key: field.key, label: this.fieldLabel(field) })));
     return (field: { key: string; type: number }) => label(field.key, this.fieldLabel(field));
@@ -153,7 +168,16 @@ export class DeviceTrendsPage implements OnDestroy {
       if (!this.data.auth?.uuid) throw Error('PERIODIC_HISTORY_ACCOUNT_CHANGED');
       this.account = captureDeviceV2AccountContext(this.data, API.BASE_URL);
       this.discardUnrelatedSave();
+      const visit = takeHistoryVisit(this.router, 'trends', this.id, this.account);
       if (!this.available) { this.metadataDenied = true; throw Error('PERIODIC_HISTORY_DEVICE_UNAVAILABLE'); }
+      this.storageFilter = visit?.storage;
+      const filter = visit?.trends;
+      if (filter) {
+        // Trends keep the applied UTC window, not a draft or the other page's relative range.
+        const window = historyWindow(filter.to, filter.rangeMs);
+        const endInput = this.appliedEndInput = window ? historyEndInput(window.to) : '';
+        this.state.update(s => ({ ...s, key: filter.key, rangeMs: filter.rangeMs, ...window, endInput }));
+      }
       if (this.canQuery) void this.refresh();
     } catch {
       if (controller === this.bootstrap && !controller.signal.aborted && this.visible && !this.destroyed)
@@ -169,7 +193,7 @@ export class DeviceTrendsPage implements OnDestroy {
   private clear(preserveFilter = false): void {
     ++this.generation; this.controller?.abort(); this.controller = undefined;
     // Only a pause within the same access context may retain a field or a local time draft.
-    if (!preserveFilter) { this.readFailed = false; this.appliedEndInput = ''; }
+    if (!preserveFilter) { this.readFailed = false; this.appliedEndInput = ''; this.storageFilter = undefined; }
     this.state.update(s => ({ ...s, ...(preserveFilter ? {} : DEFAULT_QUERY),
       busy: false, ready: false, detail: null, rows: [], nextCursor: null, overflowFields: [],
       draftKeys: [], draftEnabled: false, writeBlocked: !!this.account && !!this.pendingSave,
@@ -245,13 +269,13 @@ export class DeviceTrendsPage implements OnDestroy {
     finally { this.finish(request); }
   }
   changeRange(rangeMs: number): void {
-    if (!this.canQuery || this.state().busy || !this.ranges.some(range => range.value === rangeMs)) return;
+    if (!this.canFilter || !this.ranges.some(range => range.value === rangeMs)) return;
     const window = historyWindow(this.state().to, rangeMs);
     // Width applies to the queried interval. Only an explicit time action replaces the draft.
     if (window) { this.state.update(s => ({ ...s, rangeMs, ...window })); void this.refresh(); }
   }
   editEnd(value: string): void {
-    if (this.canQuery && !this.state().busy) this.state.update(s => ({ ...s, endInput: value }));
+    if (this.canFilter) this.state.update(s => ({ ...s, endInput: value }));
   }
   applyWindow(): void {
     if (!this.canApplyWindow) return;
@@ -264,7 +288,7 @@ export class DeviceTrendsPage implements OnDestroy {
     if (window) this.queryWindow(window);
   }
   latestWindow(): void {
-    if (!this.canQuery || this.state().busy) return;
+    if (!this.canFilter) return;
     const window = historyWindow(Math.floor(Date.now() / 1000) * 1000, this.state().rangeMs);
     if (window) this.queryWindow(window);
   }
@@ -283,7 +307,7 @@ export class DeviceTrendsPage implements OnDestroy {
     if (endInput !== s.endInput) this.state.update(current => ({ ...current, endInput }));
   }
   changeKey(key: string): void {
-    if (!this.canQuery || this.state().busy || key && !this.keyOptions.some(field => field.key === key)) return;
+    if (!this.canFilter || key && !this.keyOptions.some(field => field.key === key)) return;
     this.state.update(s => ({ ...s, key })); void this.refresh();
   }
   async save(): Promise<void> {

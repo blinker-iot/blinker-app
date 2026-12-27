@@ -9,7 +9,7 @@
     <h1 class="device-context">{{ deviceName }}</h1>
     <p class="source-summary">云端周期归档 · 服务器接收时间 · 手机本地时间</p>
     @if (canViewHistory) {
-      <a class="history-link" [routerLink]="['/device-manager', id, 'storage']" [replaceUrl]="true">查看状态历史</a>
+      <a class="history-link" [routerLink]="['/device-manager', id, 'storage']" [info]="historyInfo" [replaceUrl]="true">查看状态历史</a>
     }
   </section>
   @if (state().detail; as detail) {
@@ -32,7 +32,7 @@
         @if (canConfigure && detail.manifestFingerprint) {
           <details class="sampling-help">
             <summary>怎样开启趋势记录？</summary>
-            <p>固件需要提供支持实时采样的只读数值。使用新版设备库时，用 <code>blinker::realtime()</code> 声明属性，并用 <code>onSample()</code> 绑定采样函数。仅调用 <code>report()</code> 不会开启周期记录。</p>
+            <p>固件需要提供支持实时采样的只读数值，声明的最小采样间隔应为 100 至 60,000 毫秒。使用新版设备库时，用 <code>blinker::realtime()</code> 声明属性，并用 <code>onSample()</code> 绑定采样函数。仅调用 <code>report()</code> 不会开启周期记录。</p>
             <p>更新固件并重新联网后，点「只读刷新」，选择要记录的数值并保存。等设备上报后，点「回到最近窗口」查看新样本。</p>
           </details>
         }
@@ -66,21 +66,23 @@
   @if (state().error) { <p class="error-note workflow-feedback error" role="alert">{{ state().error }}</p> }
   <section class="surface-card query-form" aria-label="在线趋势查询">
     <h2>查询窗口</h2>
-    <label>窗口宽度<select class="window-width" [ngModel]="state().rangeMs" (ngModelChange)="changeRange($event)" [disabled]="!canQuery || state().busy">
-      @for (range of ranges; track range.value) { <option [ngValue]="range.value">{{ range.label }}</option> }
+    <label>窗口宽度<select class="window-width" [ngModel]="state().rangeMs" (ngModelChange)="changeRange($event)" [disabled]="!canFilter">
+      @for (range of ranges; track range.value) {
+        <option [ngValue]="range.value" [disabled]="state().to < range.value">{{ range.label }}</option>
+      }
     </select></label>
     <label>结束时间（手机本地，不含）<input class="window-end" type="datetime-local" step="1" [attr.aria-describedby]="'trends-window-status-' + id"
       [ngModel]="state().endInput" (ngModelChange)="editEnd($event)" [attr.aria-invalid]="!!windowError"
-      [disabled]="!canQuery || state().busy" /></label>
+      [disabled]="!canFilter" /></label>
     <button class="secondary-action apply-window" type="button" [disabled]="!canApplyWindow" (click)="applyWindow()">查询窗口</button>
-    <label>功能<select [ngModel]="state().key" (ngModelChange)="changeKey($event)" [disabled]="!canQuery || state().busy">
+    <label>功能<select [ngModel]="state().key" (ngModelChange)="changeKey($event)" [disabled]="!canFilter">
       <option value="">全部功能</option>@for (field of options; track field.key) { <option [value]="field.key">{{ display(field) }}</option> }
     </select></label>
     <button class="secondary-action refresh-action" type="button" [disabled]="!canQuery || state().busy" (click)="refresh()">只读刷新</button>
     <nav class="window-navigation" aria-label="历史时间窗口">
       <button class="secondary-action previous-window" type="button" [disabled]="!canShiftWindow(-1)" (click)="shiftWindow(-1)">前一窗</button>
       <button class="secondary-action next-window" type="button" [disabled]="!canShiftWindow(1)" (click)="shiftWindow(1)">后一窗</button>
-      <button class="secondary-action latest-window" type="button" [disabled]="!canQuery || state().busy" (click)="latestWindow()">回到最近窗口</button>
+      <button class="secondary-action latest-window" type="button" [disabled]="!canFilter" (click)="latestWindow()">回到最近窗口</button>
     </nav>
     <div class="window-status" [attr.id]="'trends-window-status-' + id">
       @if (windowError) { <p class="window-error" role="alert">{{ windowError }}</p> }
@@ -94,8 +96,18 @@
   @if (state().busy) { <div class="query-loading workflow-feedback" role="status"><ion-spinner name="crescent"></ion-spinner><span>正在与服务器确认…</span></div> }
   @if (state().ready) {
     <p class="range-note">已查询：{{ localText(state().from) }} 至 {{ localText(state().to) }}（不含结束时刻）。刷新和筛选保持此窗口；保留期及容量限制可能使旧记录不完整。</p>
-    @if (!state().rows.length) { <p class="surface-card empty-state" role="status">该范围暂无归档样本。未启用、离线或采样间断时不会补点。</p> }
-    @for (curve of curves; track curve.key + ':' + curve.type) {
+    @if (!state().rows.length) {
+      <p class="surface-card empty-state" role="status">
+        @if (selectedField(options, state().key); as field) { <strong class="selected-field">{{ display(field) }}</strong><br> }
+        该范围暂无归档样本。只读刷新会重查当前时段，查看新样本请点“回到最近窗口”。
+        超过 30 天的样本可能已清理，离线或采样间断时不会补点。
+      </p>
+    }
+    @let series = curves;
+    @if (state().rows.length && !series.length) {
+      <p class="surface-card exact-only" role="status">已有归档样本。当前读数均为超出安全精度的大整数，以下仅显示原值，不绘制曲线。</p>
+    }
+    @for (curve of series; track curve.key + ':' + curve.type) {
       <section class="surface-card chart-card" aria-label="有界接收时间曲线">
         <h2>{{ display(curve) }}</h2><small>{{ reading(curve.type, curve.min) }} ～ {{ reading(curve.type, curve.max) }} · 已读取 {{ curve.dots.length }} 个点</small>
         <svg viewBox="0 0 300 100" role="img" [attr.aria-label]="display(curve) + '服务器接收时间趋势'">
@@ -106,7 +118,9 @@
       </section>
     }
     @if (state().rows.length) {
-      <p class="section-label">已读取 {{ state().rows.length }} 条（最多 {{ viewLimit }} 条），最新记录在前；精确大整数仅显示数值，不绘制近似曲线。</p>
+      <p class="section-label">已读取 {{ state().rows.length }} 条（最多 {{ viewLimit }} 条），按服务器入库顺序从新到旧排列。
+        @if (series.length && hasExactIntegers) { 精确大整数仅显示数值，不绘制近似曲线。 }
+      </p>
       <section class="surface-card history-list" aria-label="真实归档样本">
         @for (row of state().rows; track row.id) {
           <article class="history-row"><div class="history-main"><strong>{{ display(row) }}</strong><span>{{ reading(row.type, row.state.value) }}</span></div>

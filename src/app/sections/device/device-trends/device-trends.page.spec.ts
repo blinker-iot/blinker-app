@@ -414,6 +414,11 @@ describe('Online trends page lifecycle and save confirmation', () => {
   it.each([403, 404])('clears policy and rows after actual HTTP %i permission denial', async status => {
     const f = await opened(); f.history.read.mockRejectedValueOnce(new GatewayHttpError({ httpStatus: status, code: 'DENIED', message: 'denied' }));
     await f.instance.refresh(); expect(f.instance.state().detail).toBeNull(); expect(f.instance.state().rows).toEqual([]);
+    const reads = f.history.read.mock.calls.length;
+    f.instance.editEnd('2023-11-12T12:00');
+    expect(f.instance.state().endInput).toBe('');
+    f.instance.changeRange(3600000); f.instance.latestWindow(); f.instance.changeKey('');
+    expect(f.history.read).toHaveBeenCalledTimes(reads);
     expect(f.instance.canConfigure).toBe(false); expect(f.instance.state().error).toContain('权限'); f.instance.ngOnDestroy();
   });
   it.each(['policy', 'history'] as const)('honours a late %s denial after the parallel read failed transiently', async source => {
