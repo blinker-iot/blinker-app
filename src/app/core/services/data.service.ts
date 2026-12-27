@@ -734,7 +734,9 @@ export class DataService {
     this.applyDeviceInventory(shares, false, 'owners');
     const scope = deviceV2AccountCacheScope(this, API.BASE_URL);
     const cached = scope && loadDeviceCatalog(scope);
-    if (scope && cached) saveDeviceCatalog(scope, [...cached.filter(row => !row.shared), ...shares]);
+    if (scope && cached) saveDeviceCatalog(scope, [
+      ...cached.filter(row => !row.shared), ...shares.map(row => this.catalogEntry(row)),
+    ]);
     this.publishDeviceInventory();
   }
 

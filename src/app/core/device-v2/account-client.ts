@@ -124,15 +124,16 @@ export class DeviceV2AccountClient {
   }
 
   async reset(): Promise<void> {
+    // A new login can demand a connection before the previous channel finishes closing.
+    this.presenceTargets.clear();
+    ++this.inventoryGeneration;
     try {
       await this.stop();
     } finally {
       this.transportConfigError = undefined;
       this.reconnectAttempt = 0;
-      this.presenceTargets.clear();
       this.peerClaims.clear();
       this.identityError = undefined;
-      ++this.inventoryGeneration;
       this.store.clear();
     }
   }
@@ -187,7 +188,7 @@ export class DeviceV2AccountClient {
     return (await this.currentSession()).openTelemetry(logicalDeviceId, endpointKeys, intervalMs, options);
   }
 
-  async watchPresence(logicalDeviceIds: string[]): Promise<void> {
+  async watchPresence(logicalDeviceIds: string[], options?: { connect?: boolean }): Promise<void> {
     if (!Array.isArray(logicalDeviceIds) || logicalDeviceIds.length > 256
       || logicalDeviceIds.some(id => !isLogicalDeviceReferenceId(id))) {
       throw new Error('Device V2 presence targets are invalid');
@@ -210,6 +211,14 @@ export class DeviceV2AccountClient {
     this.presenceTargets = new Set(logicalDeviceIds);
     const inventory = ++this.inventoryGeneration;
     if (!this.presenceTargets.size) return;
+    if (options?.connect === false) {
+      // An explicit read may already have opened this account's session.
+      // Otherwise open() picks up the targets on the next permitted connection.
+      if (!this.suspended && this.desired && this.session?.state === 'ready') {
+        await this.subscribePresence(this.session, inventory);
+      }
+      return;
+    }
     const session = await this.currentSession();
     if (inventory !== this.inventoryGeneration) return;
     await this.subscribePresence(session, inventory);

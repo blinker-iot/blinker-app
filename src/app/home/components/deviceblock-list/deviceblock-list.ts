@@ -305,8 +305,16 @@ export class DeviceblockListComponent implements AfterViewInit, OnDestroy {
       && this.router.url.split(/[?#]/, 1)[0] === '/home/device';
   }
 
-  control(deviceId: string, intent: HomeCardControlIntent): void {
-    if (!this.classicHome && this.controlsEnabled && Date.now() >= this.suppressNavigationUntil) void this.cardControls.control(deviceId, intent);
+  // A folded BLE card still exists in the dictionary. A replacement account
+  // can also own the same ID before Angular refreshes the tracked row.
+  private currentCard(deviceId: string, renderedDevice: object): boolean {
+    return !!renderedDevice && this.deviceDataDict[deviceId] === renderedDevice
+      && !this.navigation && this.deviceDataList.includes(deviceId);
+  }
+
+  control(deviceId: string, intent: HomeCardControlIntent, renderedDevice: object): void {
+    if (!this.classicHome && this.controlsEnabled && Date.now() >= this.suppressNavigationUntil
+      && this.currentCard(deviceId, renderedDevice)) void this.cardControls.control(deviceId, intent);
   }
 
   controlInteraction(active: boolean): void {
@@ -315,13 +323,17 @@ export class DeviceblockListComponent implements AfterViewInit, OnDestroy {
     this.syncInteraction();
   }
 
-  onCardClick(deviceId: string, event: Event): void {
-    if (this.editing) { event.stopPropagation(); this.configureCard(deviceId); return; }
+  onCardClick(deviceId: string, event: Event, renderedDevice: object): void {
+    if (this.editing) {
+      event.stopPropagation();
+      if (this.currentCard(deviceId, renderedDevice)) this.configureCard(deviceId);
+      return;
+    }
     // Native buttons emit their own click on Enter; the card's keyboard link
     // must not navigate first or turn a disabled control into navigation.
     if ((event.target as Element | null)?.closest('button, a, input, select, textarea')) return;
-    if (Date.now() < this.suppressNavigationUntil) return;
-    if (!this.deviceDataDict[deviceId]) return;
+    if (!this.controlsEnabled || Date.now() < this.suppressNavigationUntil
+      || !this.currentCard(deviceId, renderedDevice)) return;
 
     void this.router.navigate(getDeviceRoute(deviceId));
   }

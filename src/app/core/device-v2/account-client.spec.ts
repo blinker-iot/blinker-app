@@ -582,6 +582,55 @@ it('target-level errors do not reconnect the account', async () => {
     await client.stop();
   });
 
+  it.each(['before', 'after'] as const)('restores both cards when inventory arrives %s an explicit connection after Local', async order => {
+    const first = 'device_01234567-89ab-cdef-0123-456789abcdef';
+    const second = 'device_11111111-1111-4111-8111-111111111111';
+    const credentials = vi.fn(async () => credential()), channel = new HelloChannel();
+    const client = new DeviceV2AccountClient(credentials, async () => channel);
+    try {
+      await client.setSuspended(true);
+      await client.setSuspended(false);
+      if (order === 'after') await client.start();
+      await client.watchPresence([first, second], { connect: false });
+      if (order === 'before') {
+        expect(credentials).not.toHaveBeenCalled();
+        expect(channel.presenceSubscriptions).toBe(0);
+        await client.start();
+      }
+      expect(credentials).toHaveBeenCalledOnce();
+      expect(channel.presenceSubscriptions).toBe(2);
+      expect(client.snapshot(first).cloudReachable).toBe(false);
+      expect(client.snapshot(second).cloudReachable).toBe(false);
+    } finally {
+      await client.stop();
+    }
+  });
+
+  it('drops deferred targets before a new login can connect during delayed teardown', async () => {
+    const channel = new HelloChannel();
+    const client = new DeviceV2AccountClient(async () => credential(), async () => channel);
+    await client.watchPresence(['device_01234567-89ab-cdef-0123-456789abcdef'], { connect: false });
+    const stop = client.stop.bind(client);
+    let finish!: () => void;
+    const closing = new Promise<void>(resolve => { finish = resolve; });
+    const delayed = vi.spyOn(client, 'stop').mockImplementationOnce(async () => { await stop(); await closing; });
+    const reset = client.reset();
+    try {
+      await client.start();
+      expect(channel.presenceSubscriptions).toBe(0);
+      finish();
+      await reset;
+      await client.watchPresence(['device_11111111-1111-4111-8111-111111111111'], { connect: false });
+      expect(channel.presenceSubscriptions).toBe(1);
+      expect(channel.routes[0].peerId).toEqual(hexToBytes('11111111111141118111111111111111'));
+    } finally {
+      finish();
+      await reset;
+      delayed.mockRestore();
+      await client.stop();
+    }
+  });
+
   it.each(['stop', 'suspend'] as const)('aborts channel startup on %s and closes a late channel without disturbing its replacement', async action => {
     vi.useFakeTimers();
     const stale = new HelloChannel(), active = new HelloChannel();

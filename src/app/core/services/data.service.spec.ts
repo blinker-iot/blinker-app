@@ -1139,6 +1139,27 @@ describe('DataService', () => {
     expect(service.getDevice('device_a')).toBeUndefined();
   });
 
+  it('keeps the displayed shared name on cold restore when only the older received directory arrives', async () => {
+    await service.setAuthData(auth);
+    const id = item.device.logicalDeviceId;
+    const shared = (name: string, revision: number, shareId = item.access.shareId) => ({
+      ...item.device, name, displayMetadata: { logicalDeviceId: id, name, revision, capabilities: [] },
+      share: { ...item.access, shareId, state: 'active', version: 1, createdAt: 1 },
+    });
+    const owned = { ...item.device, logicalDeviceId: 'owned', state: 'active' };
+    service.loadGatewayData({ id: auth.uuid } as any, [owned] as any, [shared('New', 2)] as any);
+    // The owner GET failed, but a stale share GET finished for the same grant.
+    service.reconcileExistingShares([shared('Old', 1)] as any);
+    expect(service.getDevice(id)?.config.customName).toBe('New');
+    const cold = new DataService();
+    await cold.setAuthData(auth);
+    expect(cold.device.list).toEqual(['owned', id]);
+    expect(cold.getDevice(id)?.displayMetadata).toMatchObject({ name: 'New', revision: 2 });
+    expect(cold.getDevice(id)?.config.customName).toBe('New');
+    service.reconcileExistingShares([shared('Replacement', 1, 'grant-2')] as any);
+    expect(loadDeviceCatalog(scope())?.find(row => row.shared)?.device.name).toBe('Replacement');
+  });
+
   it('only announces a committed current login and refresh, never a superseded storage completion', async () => {
     vi.spyOn(Capacitor, 'isNativePlatform').mockReturnValue(true);
     const commits: Array<[number, boolean, string | undefined]> = [];

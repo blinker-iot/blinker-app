@@ -3,6 +3,7 @@
   #sortbox
 >
   @for (deviceId of deviceDataList; track deviceId) {
+  @let renderedDevice = deviceDataDict[deviceId];
   @let alternate = registeredBle(deviceId);
   @let covers = legacyCards?.artwork();
   @let bleCover = alternate && !covers?.has(deviceId) ? covers?.get(alternate.ble) : undefined;
@@ -27,18 +28,18 @@
     (pointerup)="cancelPress()"
     (pointercancel)="cancelPress()"
     (contextmenu)="onContextMenu(deviceId, $event)"
-    (click)="onCardClick(deviceId, $event)"
-    (keydown.enter)="onCardClick(deviceId, $event)"
+    (click)="onCardClick(deviceId, $event, renderedDevice)"
+    (keydown.enter)="onCardClick(deviceId, $event, renderedDevice)"
     (keydown.arrowup)="moveDevice(deviceId, -1, $event)"
     (keydown.arrowdown)="moveDevice(deviceId, 1, $event)"
   >
-    <deviceblock #card [device]="deviceDataDict[deviceId]" [wide]="cardWidthOverride(deviceId)"
+    <deviceblock #card [device]="renderedDevice" [wide]="cardWidthOverride(deviceId)"
       [linkedArtwork]="artwork"
       (wideChange)="item.classList.toggle('wide-device', $event)"
       [bindings]="cardEditor.bindings(deviceId)" [editing]="editing"
       [controlsEnabled]="!classicHome && controlsEnabled" [controlStates]="cardControls.states(deviceId)"
       (configure)="configureCard(deviceId, $event)"
-      (control)="control(deviceId, $event)" (interactionChange)="controlInteraction($event)"
+      (control)="control(deviceId, $event, renderedDevice)" (interactionChange)="controlInteraction($event)"
       (capacityChange)="cardEditor.setCapacity(deviceId, card.wide ? 'wide' : 'standard', $event)"
       (rangeCapacityChange)="cardEditor.setRangeFits(deviceId, card.wide ? 'wide' : 'standard', $event)"></deviceblock>
     @if (alternate) {

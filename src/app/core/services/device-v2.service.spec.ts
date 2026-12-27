@@ -132,6 +132,84 @@ describe('DeviceV2Service connection contract', () => {
       },
     );
 
+    it('cancels the old MQTT credential read on ordinary same-account login, not on same-epoch notifications', async () => {
+      await localLease!.retire(async () => undefined);
+      load(offline);
+      await Promise.resolve();
+      const old = http.expectOne(r => r.url === API.ACCOUNT.CONNECTION);
+      data.authDataChanged.next();
+      expect(old.cancelled).toBe(false);
+      data.auth = { ...data.auth!, accessToken: 'replacement' };
+      expect(old.cancelled).toBe(true);
+      http.expectNone(() => true);
+    });
+
+    it.each(['reload', 'stop', 'local-release', 'local-interruption', 'next-login'] as const)(
+      'waits for a delayed old channel close before installing replacement presence (%s)', async mode => {
+        if (mode === 'local-interruption') await localLease!.retire(async () => undefined);
+        const client = (service as any).client as DeviceV2AccountClient;
+        const stop = client.stop.bind(client);
+        let close!: () => void;
+        const closing = new Promise<void>(resolve => { close = resolve; });
+        const delayed = vi.spyOn(client, 'stop').mockImplementationOnce(async () => {
+          await stop();
+          await closing;
+        });
+        const watch = vi.spyOn(client, 'watchPresence');
+        const reset = vi.spyOn(client, 'reset');
+        try {
+          data.auth = null;
+          data.auth = { uuid: 'user-b', accessToken: 'fresh', refreshToken: 'fresh-r', tokenType: 'bearer' };
+          // A second reset can finish while the first teardown still owns its old channel.
+          data.auth = { ...data.auth!, accessToken: 'replacement' };
+          load(offline);
+          const released = mode === 'local-release' || mode === 'local-interruption' || mode === 'next-login';
+          if (released) {
+            data.loadGatewayData(user(), [
+              { ...device, ...online }, { ...device, logicalDeviceId: other, ...offline },
+            ] as any);
+          } else {
+            load(online);
+          }
+          if (mode === 'stop') await service.stop();
+          if (mode === 'local-interruption') localLease = wiFiProvCloudBoundary.enter();
+          if (released) await localLease!.retire(async () => undefined);
+          if (mode === 'next-login') data.auth = { ...data.auth!, uuid: 'user-c' };
+          expect(reset).toHaveBeenCalledTimes(mode === 'next-login' ? 3 : 2);
+          await reset.mock.results.at(-1)!.value;
+          expect(watch).not.toHaveBeenCalled();
+          close();
+          await Promise.all(reset.mock.results.map(result => result.value));
+          await vi.waitFor(() => expect((service as any).inventoryReset).toBeUndefined());
+          if (mode === 'reload') {
+            await vi.waitFor(() => expect(watch).toHaveBeenCalledExactlyOnceWith([id]));
+            expectPresence(online);
+          } else if (mode === 'local-release' || mode === 'local-interruption') {
+            await vi.waitFor(() => expect(service.inventoryCloudPause).toBe('released'));
+            expectPresence(online);
+            expect(service.snapshot(other)).toMatchObject(offline);
+            expect(watch).toHaveBeenCalledExactlyOnceWith([id, other], { connect: false });
+            http.expectNone(() => true);
+            const explicit = service.start().catch(error => error);
+            const request = http.expectOne(r => r.url === API.ACCOUNT.CONNECTION);
+            expect(service.inventoryCloudPause).toBeUndefined();
+            await service.stop();
+            await explicit;
+            expect(request.cancelled).toBe(true);
+          } else {
+            expect(watch).not.toHaveBeenCalled();
+            expect(service.snapshot(id)).toMatchObject(unknown);
+            expect(service.snapshot(other)).toMatchObject(unknown);
+            expect(service.inventoryCloudPause).toBeUndefined();
+          }
+          http.expectNone(() => true);
+        } finally {
+          close();
+          delayed.mockRestore(); watch.mockRestore(); reset.mockRestore();
+        }
+      },
+    );
+
     it('keeps the accepted subscription across missing, stale and contradictory directory values', () => {
       load();
       const cached = data.getDevice(id);
