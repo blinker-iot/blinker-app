@@ -172,6 +172,8 @@ export class LegacyDeviceMigrationPage implements OnDestroy {
   showAccountForm = false;
   directoryFailed = false;
   private savedBatch?: LegacySource[];
+  private themeSaveFailed = false;
+  private themeVisit = 0;
   private returningHome = false;
   selected?: LegacyImportRecord;
   modernPending = false;
@@ -306,6 +308,7 @@ export class LegacyDeviceMigrationPage implements OnDestroy {
 
   private startThemes(sources: readonly LegacySource[]): void {
     if (!sources.length || this.detail) return;
+    this.themeSaveFailed = false;
     this.savedBatch = sources.map(legacySource);
     this.password = this.phone = this.error = '';
     this.sheet = undefined;
@@ -353,6 +356,7 @@ export class LegacyDeviceMigrationPage implements OnDestroy {
 
   backToDevices(): void {
     this.picture = undefined;
+    this.themeSaveFailed = false;
     this.savedBatch = undefined;
     this.choosingTheme = false;
     this.openingTheme = false;
@@ -397,10 +401,19 @@ export class LegacyDeviceMigrationPage implements OnDestroy {
   async openWithTheme(): Promise<void> {
     const sources = this.savedBatch;
     if (!sources?.length || this.detail || !this.choosingTheme || this.openingTheme
-        || this.busy || !this.accountReady || this.loginPending) return;
+        || this.busy || this.checkingDirectory || !this.accountReady || this.loginPending) return;
     this.openingTheme = true;
     this.error = '';
     try {
+      if (this.themeSaveFailed && this.directoryFailed) {
+        const visit = this.themeVisit;
+        await this.checkDirectory();
+        if (visit !== this.themeVisit || sources !== this.savedBatch || !this.accountReady || this.loginPending) return;
+        if (this.directoryFailed) {
+          this.error = '暂时无法核对设备清单，请重试，无需再次登录。';
+          return;
+        }
+      }
       // Only sources in this batch, still in this account's directory, are eligible.
       // An incomplete layout may use a theme. A local preview is not a directory entry.
       if (!this.listed(sources)) {
@@ -408,9 +421,11 @@ export class LegacyDeviceMigrationPage implements OnDestroy {
         return;
       }
       if (!this.themes?.saveBatch(sources, this.themeChoice, () => !!this.link?.applyImport(this.themeChoice))) {
-        this.error = '主题未能全部保存，请检查本机可用空间后重试。已迁入的设备不受影响。';
+        this.themeSaveFailed = true;
+        this.error = '主题未能全部保存，部分主题可能未恢复。请检查本机存储空间后重试，无需再次登录。';
         return;
       }
+      this.themeSaveFailed = false;
       this.returningHome = true;
       if (await this.nav.navigateRoot('/home/device')) return;
     } catch { /* A failed return must not trigger another synchronization. */ }
@@ -432,7 +447,18 @@ export class LegacyDeviceMigrationPage implements OnDestroy {
     }
     if (this.detail) await this.refresh();
     else if (this.router.lastSuccessfulNavigation()?.extras.info === 'reverify') this.useAnotherAccount();
-    else if (!this.busy && !this.syncResult && !this.preview && !this.choosingTheme && !this.phone && !this.password) {
+    else if (this.themeSaveFailed && this.savedBatch) {
+      const sources = this.savedBatch, visit = this.themeVisit;
+      if (!this.accountReady) { this.reset(); return; }
+      await this.checkDirectory();
+      if (visit !== this.themeVisit || sources !== this.savedBatch) return;
+      if (!this.accountReady) { this.reset(); return; }
+      this.error = this.directoryFailed
+        ? '暂时无法核对设备清单。已保留你的选择，请重试，无需再次登录。'
+        : !this.listed(sources)
+          ? '设备清单已变化，未应用主题。请返回首页核对已迁入的设备。'
+          : '部分主题可能未恢复。已保留你的选择，可重试，无需再次登录。';
+    } else if (!this.busy && !this.syncResult && !this.preview && !this.choosingTheme && !this.phone && !this.password) {
       const paused = this.imports.takeInterrupted?.();
       if (paused) {
         this.preview = paused.preview;
@@ -767,6 +793,7 @@ export class LegacyDeviceMigrationPage implements OnDestroy {
   }
 
   ionViewWillLeave(): void {
+    this.themeVisit++;
     this.picture = undefined;
     if (!this.detail && !this.busy && !this.savingBatch && this.accountReady && this.preview) {
       this.imports.rememberInterrupted?.(this.preview, this.syncResult, this.previewNames);

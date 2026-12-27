@@ -291,8 +291,8 @@
         </ion-modal>
         <p class="theme-note">{{ classic ? '保留原布局，首页隐藏读数。' : '接入后可在首页显示读数。' }}{{ linkedThemes ? '主页和其他自有设备同步切换，可在设置中关闭联动。' : '已关闭联动，仅应用到主页和这批设备。' }}</p>
         @if (error) { <p role="alert" class="error">{{ error }}</p> }
-        <button class="primary" type="button" [disabled]="openingTheme || !accountReady || loginPending" (click)="openWithTheme()">
-          {{ openingTheme ? '正在应用…' : '应用到全部 ' + themeCount + ' 台并返回首页' }}
+        <button class="primary" type="button" [disabled]="openingTheme || checkingDirectory || !accountReady || loginPending" (click)="openWithTheme()">
+          {{ checkingDirectory ? '正在核对设备清单…' : openingTheme ? '正在应用…' : '应用到全部 ' + themeCount + ' 台并返回首页' }}
         </button>
         @if (hasFailures) { <button class="link" type="button" [disabled]="openingTheme" (click)="backToDevices()">查看未迁入的设备</button> }
       } @else if (syncResult; as sync) {

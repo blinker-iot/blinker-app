@@ -1227,6 +1227,68 @@ describe('legacy device automatic import', () => {
     page.ngOnDestroy();
   });
 
+  it('rechecks a failed theme batch on re-entry without repeating migration, and clears it on destroy', async () => {
+    const { page, imports, themes } = harness();
+    const saved: LegacyImportRecord = { ...item, sourceCollection: 'devices' };
+    const load = vi.fn(async () => imports.records.next([saved]));
+    Object.assign(imports, { load });
+    imports.records.next([saved]);
+    await page.showSaved();
+    page.themeChoice = 'modern';
+    themes.saveBatch.mockReturnValueOnce(false);
+    await page.openWithTheme();
+    expect(page.error).toContain('部分主题可能未恢复');
+    page.ionViewWillLeave();
+    await page.ionViewWillEnter();
+    expect(load).toHaveBeenCalled();
+    expect(page.themeCount).toBe(1);
+    expect(page.themeChoice).toBe('modern');
+    expect(page.error).toContain('无需再次登录');
+    expect(imports.preview).not.toHaveBeenCalled();
+    expect(imports.sync).not.toHaveBeenCalled();
+    expect(themes.saveBatch).toHaveBeenCalledTimes(1);
+    load.mockImplementation(async () => imports.records.next([]));
+    page.ionViewWillLeave();
+    await page.ionViewWillEnter();
+    expect(page.error).toContain('设备清单已变化');
+    await page.openWithTheme();
+    expect(themes.saveBatch).toHaveBeenCalledTimes(1);
+    page.ngOnDestroy();
+    expect(page.themeCount).toBe(0);
+  });
+
+  it.each(['leave', 'pending login', 'stay'])('does not apply from a stale directory during theme recovery (%s)', async action => {
+    const { page, imports, themes, nav, data } = harness();
+    imports.records.next([{ ...item, sourceCollection: 'devices' }]);
+    await page.showSaved();
+    page.themeChoice = 'modern';
+    themes.saveBatch.mockReturnValueOnce(false);
+    await page.openWithTheme();
+    page.ionViewWillLeave();
+    let reject!: (reason: Error) => void;
+    let resolve!: () => void;
+    const load = vi.fn()
+      .mockImplementationOnce(() => new Promise<void>((_, fail) => { reject = fail; }))
+      .mockImplementationOnce(() => new Promise<void>(done => { resolve = done; }));
+    Object.assign(imports, { load });
+    const entering = page.ionViewWillEnter();
+    await page.openWithTheme();
+    expect(themes.saveBatch).toHaveBeenCalledTimes(1);
+    reject(new Error('offline'));
+    await entering;
+    expect(page.error).toContain('无法核对设备清单');
+    const retry = page.openWithTheme();
+    if (action === 'leave') page.ionViewWillLeave();
+    if (action === 'pending login') data.isAuthCommitted = false;
+    resolve();
+    await retry;
+    expect(themes.saveBatch).toHaveBeenCalledTimes(action === 'stay' ? 2 : 1);
+    expect(nav.navigateRoot).toHaveBeenCalledTimes(action === 'stay' ? 1 : 0);
+    expect(imports.sync).not.toHaveBeenCalled();
+    expect(imports.preview).not.toHaveBeenCalled();
+    page.ngOnDestroy();
+  });
+
   it('rejects an entire batch after removal, replacement by a preview or change of account', async () => {
     const { page, imports, themes, data, nav } = harness();
     const saved: LegacyImportRecord = { ...item, sourceCollection: 'devices' };
