@@ -3,6 +3,8 @@ import { resolve } from 'node:path';
 import { HttpResponse } from '@angular/common/http';
 import { ShareManagerPage } from './share-manager.page';
 import { DeviceSharePage } from '../device-share/device-share';
+import { ShareInvitationPage } from '../share-invitation/share-invitation.page';
+import { DeviceV2ShareInvitationService } from '../../../core/services/device-v2-share-invitation.service';
 import { DataService } from '../../../core/services/data.service';
 import { installConsole } from '../../../core/services/device-console.service';
 import { DeviceV2SharingService } from '../../../core/services/device-v2-sharing.service';
@@ -23,7 +25,7 @@ describe('ShareManagerPage input and inventory', () => {
     instant: (key: string, args?: { name: string }) => overview[key.split('.')[1]].replace('{{name}}', args?.name ?? ''),
   };
 
-  function fixture(inventory?: DataService, router?: any) {
+  function fixture(inventory?: DataService, router?: any, flow?: DeviceV2ShareInvitationService) {
     const sharing = { watchOwnerChanges: vi.fn(), acceptInvitation: vi.fn(), leaveShare: vi.fn(), listReceived: vi.fn().mockResolvedValue([]), listDevice: vi.fn(),
       listPendingInvitations: vi.fn().mockResolvedValue({ items: [], nextCursor: null }) };
     const data: any = inventory ?? Object.defineProperties(new DataService(), {
@@ -33,7 +35,7 @@ describe('ShareManagerPage input and inventory', () => {
     const users = { getAllInfo: vi.fn().mockResolvedValue(true) };
     const notices = { showToast: vi.fn() };
     const alerts = { create: vi.fn().mockImplementation(async ({ inputs }) => ({
-      present: async () => {}, dismiss: async () => true,
+      present: async () => {}, dismiss: async () => true, remove: vi.fn(),
       onDidDismiss: () => inputs ? new Promise(() => {}) : Promise.resolve({ role: 'confirm' }),
     })) };
     const abandon = vi.fn();
@@ -42,7 +44,7 @@ describe('ShareManagerPage input and inventory', () => {
     const bookmarks = { load: vi.fn(), remove: vi.fn() };
     const active = new BehaviorSubject(true), cd = { markForCheck: vi.fn() };
     const page = new ShareManagerPage(sharing as any, data, users as any, alerts as any, notices as any,
-      invitation as any, nav as any, bookmarks as any, cd as any, language as any, router, { active } as any);
+      (flow ?? invitation) as any, nav as any, bookmarks as any, cd as any, language as any, router, { active } as any);
     return { page, sharing, data, alerts, invitation, nav, notices, users, active, cd, abandon };
   }
   function deferred<T>() {
@@ -146,6 +148,85 @@ describe('ShareManagerPage input and inventory', () => {
         expect(f.abandon).toHaveBeenCalledOnce();
         expect(f.notices.showToast).not.toHaveBeenCalled();
       } finally { f.page.ngOnDestroy(); }
+    });
+  });
+
+  describe('anonymous invitation return', () => {
+    const first = 'A'.repeat(43);
+    async function pendingLogin() {
+      const data = new DataService();
+      const api = { previewInvitation: vi.fn(), acceptInvitation: vi.fn(), declineInvitation: vi.fn() };
+      const flow = new DeviceV2ShareInvitationService(data, api as any);
+      const f = fixture(data, undefined, flow);
+      const router = { url: '/login' };
+      const back = vi.fn().mockResolvedValue(true);
+      const confirmation = new ShareInvitationPage(flow, f.users as any, data,
+        { navigateForward: vi.fn().mockResolvedValue(true), navigateBack: back } as any,
+        { snapshot: { paramMap: { get: () => null } } } as any, router as any);
+      expect(flow.preparePastedInvitation(first, 'manual')).toBeTypeOf('function');
+      confirmation.ionViewWillEnter();
+      await confirmation.login();
+      confirmation.ionViewDidLeave();
+      expect(flow.state().phase).toBe('login');
+      return { ...f, flow, api, confirmation, router };
+    }
+
+    it.each(['back', 'cancel'])('resumes once on double click and permits a different paste after %s', async exit => {
+      const f = await pendingLogin(), nav = deferred<boolean>();
+      f.nav.navigateForward.mockReturnValueOnce(nav.promise);
+      const opening = f.page.showAcceptInvitation();
+      await f.page.showAcceptInvitation();
+      nav.resolve(true);
+      await opening;
+      expect(f.nav.navigateForward).toHaveBeenCalledExactlyOnceWith('/share-invitation');
+      expect(f.alerts.create).not.toHaveBeenCalled();
+      expect(f.flow.code).toBe(first);
+      f.confirmation.ionViewWillEnter();
+      if (exit === 'cancel') await f.confirmation.cancel();
+      f.router.url = '/share-manager';
+      f.confirmation.ionViewDidLeave();
+      expect(f.flow.hasPending).toBe(false);
+
+      await f.page.showAcceptInvitation();
+      const input = document.createElement('input'), second = 'B'.repeat(42) + 'A';
+      input.value = 'diandeng://share/' + second;
+      await f.alerts.create.mock.calls[0][0].inputs[0].attributes.onInput({ inputType: 'insertFromPaste', target: input });
+      expect(f.nav.navigateForward.mock.calls).toEqual([['/share-invitation'], ['/share-invitation']]);
+      expect(f.flow.code).toBe(second);
+      expect(f.notices.showToast).not.toHaveBeenCalled();
+      expect(f.api.previewInvitation).not.toHaveBeenCalled();
+      expect(f.api.acceptInvitation).not.toHaveBeenCalled();
+      expect(f.api.declineInvitation).not.toHaveBeenCalled();
+    });
+
+    it.each(['cancelled', 'rejected'])('keeps the original invitation retryable after navigation is %s', async result => {
+      const f = await pendingLogin();
+      if (result === 'cancelled') f.nav.navigateForward.mockResolvedValueOnce(false);
+      else f.nav.navigateForward.mockRejectedValueOnce(Error('navigation'));
+      await f.page.showAcceptInvitation();
+      expect(f.flow.code).toBe(first);
+      expect(f.alerts.create).not.toHaveBeenCalled();
+      expect(f.notices.showToast).toHaveBeenCalledExactlyOnceWith(overview.INVITE_OPEN_FAILED);
+      await f.page.showAcceptInvitation();
+      expect(f.nav.navigateForward.mock.calls).toEqual([['/share-invitation'], ['/share-invitation']]);
+      expect(f.api.previewInvitation).not.toHaveBeenCalled();
+    });
+
+    it.each(['leave', 'login'])('drops the old return error after %s', async change => {
+      const f = await pendingLogin(), nav = deferred<boolean>();
+      f.nav.navigateForward.mockReturnValueOnce(nav.promise);
+      const opening = f.page.showAcceptInvitation();
+      if (change === 'leave') f.page.ionViewWillLeave();
+      else {
+        Object.defineProperty(f.data, 'sessionEpoch', { value: f.data.sessionEpoch + 1 });
+        Object.defineProperty(f.data, 'auth', { value: { uuid: 'new-reader' } });
+        f.data.authDataChanged.next();
+      }
+      nav.resolve(false);
+      await opening;
+      expect(f.nav.navigateForward).toHaveBeenCalledOnce();
+      expect(f.notices.showToast).not.toHaveBeenCalled();
+      expect(f.flow.code).toBe(first);
     });
   });
 

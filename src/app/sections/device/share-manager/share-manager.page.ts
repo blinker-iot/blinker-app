@@ -783,6 +783,21 @@ export class ShareManagerPage implements OnInit, OnDestroy {
     if (!this.visible || this.pasteAlert || this.pasteOpening || this.busyDeviceId) return;
     const attempt = this.pasteOpening = {};
     try {
+      // Login can open sharing again while the anonymous invitation is still
+      // reserved. Resume it without putting its code in the route or replacing it.
+      const pending = !this.dataService.auth && this.invitation.code ? this.invitation.state() : undefined;
+      if (pending?.phase === 'login') {
+        const current = this.scope();
+        const foreground = () => this.visibility?.active.value !== false;
+        if (!foreground()) return;
+        try {
+          if (await this.nav.navigateForward('/share-invitation')) return;
+        } catch { /* Keep the reservation for an explicit retry. */ }
+        if (current() && foreground() && this.invitation.state() === pending) {
+          void this.notices.showToast(this.text('INVITE_OPEN_FAILED'));
+        }
+        return;
+      }
       await this.presentInvitationDialog();
     } finally {
       if (this.pasteOpening === attempt) this.pasteOpening = undefined;
