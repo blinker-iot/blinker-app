@@ -13,6 +13,7 @@ import { Esp32ProvisionPage } from './esp32-provision.page';
 
 vi.mock('capacitor-wifiprov', () => ({ WiFiProv: {
   requestPermissions: vi.fn(), getCapabilities: vi.fn(), addListener: vi.fn(), stopBleScan: vi.fn(),
+  discoverNearbySoftAp: vi.fn(),
   clearState: vi.fn(), createDevice: vi.fn(), connect: vi.fn(), getDeviceInfo: vi.fn(), scanWifiNetworks: vi.fn(),
   sendCustomData: vi.fn(), readBlinkerConfigInfo: vi.fn(), bootstrapBlinkerAccess: vi.fn(), provisionBlinkerWifi: vi.fn(),
   provision: vi.fn(), resetWifi: vi.fn(), getProvisioningNetworkState: vi.fn(), getInternetState: vi.fn(),
@@ -519,6 +520,60 @@ describe('AR-4n explicit first-install Page on the original identity/stage chain
       expect(f.management.registerDirectAdminV2).not.toHaveBeenCalled();
     }
     noGenericWrites(); expect(WiFiProv.bootstrapBlinkerAccess).not.toHaveBeenCalled(); expect(WiFiProv.provisionBlinkerWifi).not.toHaveBeenCalled();
+  });
+
+  it.each(['unsupported', 'SOFTAP_DISCOVERY_LOCATION_DISABLED', 'SOFTAP_DISCOVERY_PERMISSION_REQUIRED', 'SOFTAP_DISCOVERY_CANCELLED'])(
+    'keeps explicit manual first-install reachable after hotspot discovery %s', async code => {
+      vi.mocked(WiFiProv.getCapabilities).mockResolvedValue({ ...capabilities,
+        ...(code === 'unsupported' ? {} : { softApNearbyDiscovery: true }) } as any);
+      const f = await setup();
+      f.page.ssid = 'fixture-target'; f.page.password = 'fixture-target-password';
+      vi.mocked(WiFiProv.discoverNearbySoftAp).mockRejectedValueOnce({ code });
+      await f.page.discoverNearbySoftAp();
+      expect(WiFiProv.discoverNearbySoftAp).toHaveBeenCalledTimes(code === 'unsupported' ? 0 : 1);
+      expect(f.page.phase).toBe('idle'); expect(f.page.operationBusy).toBe(false);
+      expect(f.page.canUseFirstInstall).toBe(true);
+      expect(WiFiProv.requestPermissions).not.toHaveBeenCalled();
+      expect(WiFiProv.createDevice).not.toHaveBeenCalled();
+
+      f.page.editSoftApName('BLINKER_AAAAAAAAAAAA');
+      expect(f.page.ssid).toBe('fixture-target'); expect(f.page.password).toBe('fixture-target-password');
+      f.page.provisioningPoP = pop;
+      await f.page.connectFirstInstallSoftAp();
+      expect(f.page.phase).toBe('ready'); expect(f.page.firstInstallSoftAp).toBe(true);
+      // Discovery permission failure is not a connection grant: the explicit
+      // manual request still obtains the normal, matching native permissions.
+      expect(WiFiProv.requestPermissions).toHaveBeenCalledExactlyOnceWith({ transport: 'softap', softApConnectionMode: 'system-connected' });
+      expect(WiFiProv.createDevice).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+        name: 'BLINKER_AAAAAAAAAAAA', pop, softApPurpose: 'blinker-first-install',
+      }));
+      expect(WiFiProv.connect).toHaveBeenCalledOnce();
+      expect(WiFiProv.bootstrapBlinkerAccess).not.toHaveBeenCalled();
+      expect(WiFiProv.provisionBlinkerWifi).not.toHaveBeenCalled();
+
+      const local = await f.toLocal(); await local.resume(); await local.work; await turn();
+      expect(WiFiProv.bootstrapBlinkerAccess).toHaveBeenCalledOnce();
+      expect(WiFiProv.provisionBlinkerWifi).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+        ssid: 'fixture-target', password: 'fixture-target-password',
+      }));
+      expect(f.page.completion).toMatchObject({ officialReceipt: 'confirmed' });
+      noGenericWrites();
+    });
+
+  it('does not turn hotspot discovery fallback into a manual connection permission grant', async () => {
+    vi.mocked(WiFiProv.getCapabilities).mockResolvedValue({ ...capabilities, softApNearbyDiscovery: true } as any);
+    const f = await setup();
+    vi.mocked(WiFiProv.discoverNearbySoftAp).mockRejectedValueOnce({ code: 'SOFTAP_DISCOVERY_LOCATION_DISABLED' });
+    await f.page.discoverNearbySoftAp();
+    f.page.editSoftApName('BLINKER_AAAAAAAAAAAA'); f.page.provisioningPoP = pop;
+    vi.mocked(WiFiProv.requestPermissions).mockResolvedValueOnce({ ...permissions, location: 'denied' });
+    await f.page.connectFirstInstallSoftAp(); await turn();
+    expect(f.page.phase).toBe('error'); expect(f.page.statusMessage).toContain('权限');
+    expect(WiFiProv.requestPermissions).toHaveBeenCalledExactlyOnceWith({ transport: 'softap', softApConnectionMode: 'system-connected' });
+    expect(WiFiProv.createDevice).not.toHaveBeenCalled(); expect(WiFiProv.connect).not.toHaveBeenCalled();
+    expect(f.management.createDeviceKeyV2).not.toHaveBeenCalled();
+    expect(WiFiProv.bootstrapBlinkerAccess).not.toHaveBeenCalled(); expect(WiFiProv.provisionBlinkerWifi).not.toHaveBeenCalled();
+    noGenericWrites();
   });
 
   it('accepts a new PoP only on an explicit first-install click after the idle WLAN round trip', async () => {

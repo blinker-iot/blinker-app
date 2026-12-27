@@ -1034,6 +1034,22 @@ describe('DeviceSharePage sharing contract', () => {
     expect(f.page.activeShares).toHaveLength(0);
   });
 
+  it('keeps the permission draft after an offline save without retrying automatically', async () => {
+    const f = fixture();
+    f.data.share.byDevice = { 'device-one': { ...ownerList(), shares: [member] } };
+    f.sharing.updateShare.mockRejectedValueOnce(Error('offline'));
+    f.page.editPermissions(member);
+    f.page.permissionRole = 'viewer';
+    f.page.permissionEdit = true;
+    await f.page.savePermissions();
+    expect(f.page.permissionsOpen).toBe(true);
+    expect(f.page.permissionRole).toBe('viewer');
+    expect(f.page.permissionEdit).toBe(true);
+    expect(f.page.activeShares).toEqual([member]);
+    expect(f.sharing.updateShare).toHaveBeenCalledOnce();
+    expect(f.sharing.listDevice).not.toHaveBeenCalled();
+  });
+
   it('hides an unclaimable console invitation after switching to the shared pool', async () => {
     const f = fixture();
     f.data.share.byDevice = { 'device-one': { ...ownerList(), canGrantConsoleEdit: false } };

@@ -88,6 +88,52 @@ describe('device card presence evidence', () => {
     expect(h.card.status).toBe('reachable'); expect(h.card.statusText).toBe('局域网已连接');
   });
 
+  it('keeps a replacement card isolated from all three old device streams', () => {
+    const route = (activeTransport: 'cloud' | 'ble'): DeviceUiConnectivitySnapshot => ({
+      activeTransport, directConnectAllowed: true, bleAccess: true, bleAdapterEnabled: true,
+      bleNearby: false, bleState: 'ready', cloudSessionState: 'ready',
+    });
+    const state = (value: number) => ({ stateFresh: true, manifestAccepted: true, manifestRevision: 1,
+      manifestFingerprint: 'fixture-manifest', stateRevision: 1, endpoints: [{ id: 1, key: 'temperature',
+        role: 'property', valueType: 'number', manifestKind: 0, manifestType: 3,
+        readable: true, writable: false, value }] });
+    const first = { state: new BehaviorSubject(state(11)), connectivity: new BehaviorSubject(route('cloud')),
+      events: new Subject<any>() };
+    const second = { state: new BehaviorSubject(state(22)), connectivity: new BehaviorSubject(route('ble')),
+      events: new Subject<any>() };
+    let cleanup = () => {};
+    const markForCheck = vi.fn();
+    const card = new Deviceblock({
+      watchState: (id: string) => (id === 'first' ? first : second).state,
+      watchConnectivity: (id: string) => (id === 'first' ? first : second).connectivity,
+    } as any, { markForCheck } as any, { onDestroy: (callback: () => void) => { cleanup = callback; } } as any);
+    const control = vi.fn(); card.control.subscribe(control);
+    const device = (id: string, streams: typeof first) => ({ deviceName: id, name: id, cloudEnabled: id === 'first',
+      config: {}, data: { cloudReachable: true }, subject: streams.events }) as any;
+    try {
+      card.device = device('first', first);
+      expect(card.automaticMetrics[0]?.display).toBe('11');
+      card.device = device('second', second);
+      expect(card.automaticMetrics[0]?.display).toBe('22');
+      markForCheck.mockClear();
+      first.state.next(state(99));
+      first.connectivity.next({ ...route('cloud'), bleNearby: true });
+      first.events.next({ key: 'customName', value: 'obsolete-name' });
+      expect(markForCheck).not.toHaveBeenCalled();
+      expect(card.device.deviceName).toBe('second');
+      expect(card.device.config.customName).toBeUndefined();
+      expect(card.automaticMetrics[0]?.display).toBe('22');
+      expect(card.transportIcon).toBe('fa-brands fa-bluetooth-b');
+      expect(card.status).toBe('ready');
+      expect(control).not.toHaveBeenCalled();
+      second.state.next(state(23));
+      second.connectivity.next({ ...route('ble'), bleAdapterEnabled: false });
+      expect(card.automaticMetrics[0]?.display).toBe('23');
+      expect(card.status).toBe('offline');
+      expect(card.canControl).toBe(false);
+    } finally { cleanup(); }
+  });
+
   it('only consumes the tile event in editing mode and emits the selected binding key', () => {
     const h = harness(), configured = vi.fn();
     h.card.configure.subscribe(configured);

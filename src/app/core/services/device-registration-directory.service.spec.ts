@@ -550,6 +550,45 @@ describe('foreground Android lab registration directory', () => {
     h.directory.ngOnDestroy();
   });
 
+  it('requires fresh two-sided evidence after a committed account replacement and a late old read', async () => {
+    const h = fixture();
+    const oldRead = new Subject<ReturnType<typeof response>>();
+    const currentBle = new Subject<ReturnType<typeof response>>();
+    const currentCloud = new Subject<ReturnType<typeof response>>();
+    h.get.mockImplementation(() => oldRead);
+    const pending = h.refresh();
+    try {
+      const oldRequests = h.get.mock.calls.length;
+      expect(oldRequests).toBeGreaterThan(0);
+      expect(await h.data.setAuthData({ uuid: 'replacement-owner', accessToken: 'replacement-access',
+        refreshToken: 'replacement-refresh', tokenType: 'Bearer' })).toBe(true);
+      expect(h.data.isAuthCommitted).toBe(true);
+      oldRead.next(response(ble));
+      await pending;
+      expect(h.directory.project(ids)).toEqual(ids);
+      expect(h.directory.alternate(cloud)).toBeUndefined();
+      expect(h.get).toHaveBeenCalledTimes(oldRequests);
+
+      h.data.loadGatewayData({ id: 'replacement-owner' } as any, ids.map(id => ({ logicalDeviceId: id,
+        tenantId: 'same', state: 'active', name: id, cloudEnabled: id === cloud })) as any);
+      h.get.mockImplementation(url => url.includes(cloud) ? currentCloud : currentBle);
+      const refreshed = h.refresh();
+      currentBle.next(response(ble, { bindingRevision: 2 }));
+      await vi.waitFor(() => expect(h.get).toHaveBeenCalledTimes(oldRequests + 2));
+      expect(h.directory.project(ids)).toEqual(ids);
+      expect(h.directory.alternate(cloud)).toBeUndefined();
+      currentCloud.next(response(cloud, { bindingRevision: 2 }));
+      await refreshed;
+      expect(h.directory.project(ids)).toEqual([cloud]);
+      expect(h.directory.alternate(cloud)?.ble).toBe(ble);
+      expect(h.data.auth?.uuid).toBe('replacement-owner');
+    } finally {
+      h.directory.ngOnDestroy();
+      oldRead.complete(); currentBle.complete(); currentCloud.complete();
+      await pending;
+    }
+  });
+
   it('fails closed for foreign response fields or a hung endpoint', async () => {
     const h = fixture();
     vi.useFakeTimers();
