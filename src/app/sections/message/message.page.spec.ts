@@ -1,6 +1,6 @@
 import 'zone.js';
 
-import { Location } from '@angular/common';
+import { DatePipe, Location } from '@angular/common';
 import { Component, provideZoneChangeDetection } from '@angular/core';
 import { ComponentFixture, TestBed } from '@angular/core/testing';
 import { By } from '@angular/platform-browser';
@@ -74,6 +74,27 @@ describe('MessagePage', () => {
     expect(fixture.nativeElement.textContent).toContain(alarm.body);
     expect(page.categoryTone(message())).toBe('sharing');
     expect(page.categoryTone(message({ type: 'future.event', category: 'future' }))).toBe('generic');
+  });
+
+  it.each(['list', 'detail'])('reformats the same %s instant on resume without opening or reading the alert', view => {
+    const alarm = message({ type: 'device.alarm', category: 'device_alarm', createdAt: Date.UTC(2026, 11, 27, 23, 59) });
+    const format = vi.spyOn(DatePipe.prototype, 'transform');
+    try {
+      service.items = [alarm];
+      createFixture(() => { if (view === 'detail') page.detailItem = alarm; });
+      const time = fixture.nativeElement.querySelector('time');
+      expect(time).not.toBeNull();
+      format.mockClear();
+      fixture.detectChanges();
+      expect(format).not.toHaveBeenCalled();
+      active.next(false);
+      active.next(true);
+      fixture.detectChanges();
+      expect(fixture.nativeElement.querySelector('time')).toBe(time);
+      expect(format).toHaveBeenCalledWith(new Date(alarm.createdAt), view === 'detail' ? 'yyyy-MM-dd HH:mm' : 'MM-dd HH:mm');
+      expect(service.getMessage).not.toHaveBeenCalled();
+      expect(service.markRead).not.toHaveBeenCalled();
+    } finally { format.mockRestore(); }
   });
 
   it('distinguishes open and delete controls on simultaneous alarm cards with the same title', () => {
@@ -1130,6 +1151,41 @@ describe('MessagePage', () => {
     expect(service.loadMore).toHaveBeenCalledOnce();
     expect(infiniteTarget.complete).toHaveBeenCalledOnce();
     expect(infiniteTarget.disabled).toBe(true);
+  });
+
+  it('disables other alarm delete actions while only the pending row shows progress', async () => {
+    const alarm = message({ type: 'device.alarm', category: 'device_alarm', title: '设备报警' });
+    const first = { ...alarm, id: 'a' };
+    const second = { ...alarm, id: 'b' };
+    service.items = [first, second];
+    let finish!: () => void;
+    service.deleteMessage.mockReturnValueOnce(new Promise(resolve => {
+      finish = () => resolve({ id: first.id, deletedAt: 1234 });
+    }));
+    createFixture();
+
+    const write = page.deleteMessage(first);
+    fixture.detectChanges();
+    const element = fixture.nativeElement as HTMLElement;
+    const actions = element.querySelectorAll<HTMLButtonElement>('.delete-action');
+    expect(actions[0].disabled).toBe(true);
+    expect(actions[0].querySelector('ion-spinner')).not.toBeNull();
+    expect(actions[1].disabled).toBe(true);
+    expect(actions[1].querySelector('ion-spinner')).toBeNull();
+    actions[1].click();
+    expect(element.querySelectorAll<HTMLButtonElement>('.message-open')[1].disabled).toBe(false);
+
+    page.detailItem = second;
+    fixture.detectChanges();
+    const header = element.querySelector<HTMLElement & { disabled: boolean }>('ion-button[aria-label="删除当前消息"]')!;
+    expect(header.disabled).toBe(true);
+    expect(header.querySelector('ion-spinner')).toBeNull();
+    finish();
+    await write;
+    fixture.detectChanges();
+    expect(header.disabled).toBe(false);
+    expect(page.detailItem).toBe(second);
+    expect(service.deleteMessage).toHaveBeenCalledExactlyOnceWith(first.id);
   });
 
   it('removes a stale 404 detail without retrying delete', async () => {

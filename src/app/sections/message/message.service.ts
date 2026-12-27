@@ -225,6 +225,13 @@ export class MessageService {
     return error?.retry && 'filters' in error.retry ? error : null;
   }
 
+  // A row request can finish after the user has left its detail and failed
+  // to switch categories or load older rows. Keep that list retry actionable.
+  private get listRetry() {
+    const retry = this.currentError?.retry;
+    return retry && !('detailId' in retry) ? retry : undefined;
+  }
+
   private async loadFirstPage(filters: MessageListFilters, preserveSwitchRetry = false): Promise<void> {
     this.syncSession();
     if (!this.available || !this.dataService.auth) return;
@@ -384,7 +391,7 @@ export class MessageService {
         await this.bestEffortUnreadSummary();
         return null;
       }
-      this.currentError = { message: this.errorMessageFor(error), retry: { detailId: messageId } };
+      if (!this.listRetry) this.currentError = { message: this.errorMessageFor(error), retry: { detailId: messageId } };
       throw error;
     } finally {
       if (this.pendingDetail === pending) this.pendingDetail = undefined;
@@ -419,7 +426,7 @@ export class MessageService {
         await this.bestEffortUnreadSummary(owner);
         return null;
       }
-      if (owner === this.detailRevision) this.currentError = { message: this.errorMessageFor(error) };
+      if (owner === this.detailRevision && !this.listRetry) this.currentError = { message: this.errorMessageFor(error) };
       throw error;
     }
   }
@@ -437,7 +444,7 @@ export class MessageService {
       return null;
     }
 
-    if (!this.failedSwitch) this.currentError = null;
+    if (!this.listRetry) this.currentError = null;
     try {
       const response = await firstValueFrom(
         this.http.post<AilyResponse<MessageMarkAllReadResult>>(
@@ -466,9 +473,13 @@ export class MessageService {
       return this.isCurrent(context) ? result : null;
     } catch (error) {
       if (!this.isCurrent(context)) return null;
-      this.currentError = this.failedSwitch
-        ? { message: '请重试切换分类。全部已读状态待确认。', retry: this.failedSwitch.retry }
-        : { message: this.errorMessageFor(error) };
+      const retry = this.listRetry;
+      if (retry) {
+        const action = 'filters' in retry ? '切换分类' : '加载更早的消息';
+        this.currentError = { message: `请重试${action}。全部已读状态待确认。`, retry };
+      } else {
+        this.currentError = { message: this.errorMessageFor(error) };
+      }
       throw error;
     }
   }
@@ -498,7 +509,7 @@ export class MessageService {
         await this.bestEffortUnreadSummary(owner);
         return null;
       }
-      if (owner === this.detailRevision) this.currentError = { message: this.errorMessageFor(error) };
+      if (owner === this.detailRevision && !this.listRetry) this.currentError = { message: this.errorMessageFor(error) };
       throw error;
     }
   }
@@ -703,7 +714,7 @@ export class MessageService {
     if (!this.available || !this.dataService.auth) return null;
     const context = this.requestContext();
     const requestId = ++this.summaryRequestId;
-    if (!silent && owner === this.detailRevision && !this.failedSwitch) this.currentError = null;
+    if (!silent && owner === this.detailRevision && !this.listRetry) this.currentError = null;
     try {
       const summary = await this.fetchSummary();
       if (!this.isCurrent(context)) return null;
@@ -719,7 +730,7 @@ export class MessageService {
       if (!this.isCurrent(context)) return null;
       if (requestId === this.summaryRequestId) {
         if (this.counterUnavailable(error)) this.summaryUnavailable.set(true);
-        if (!silent && owner === this.detailRevision && !this.failedSwitch) this.currentError = { message: this.errorMessageFor(error) };
+        if (!silent && owner === this.detailRevision && !this.listRetry) this.currentError = { message: this.errorMessageFor(error) };
       }
       throw error;
     }

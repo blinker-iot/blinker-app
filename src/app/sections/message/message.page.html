@@ -40,7 +40,7 @@
         class="header-action"
         aria-label="删除当前消息"
 
-        [disabled]="isDeleting(detailItem)"
+        [disabled]="deletingMessageId !== null"
         (click)="deleteMessage(detailItem, $event)"
       >
         @if (isDeleting(detailItem)) {
@@ -136,7 +136,7 @@
         <span class="detail-category">{{ categoryLabel(detailItem) }}</span>
         <h1>{{ detailItem.title }}</h1>
         <time [attr.datetime]="detailItem.createdAt">
-          {{ detailItem.createdAt | date:'yyyy-MM-dd HH:mm' }}
+          {{ displayDate(detailItem) | date:'yyyy-MM-dd HH:mm' }}
         </time>
         <p>{{ detailBody }}</p>
 
@@ -202,7 +202,7 @@
           </span>
           <span class="message-meta">
             <time [attr.datetime]="message.createdAt">
-              {{ message.createdAt | date:'MM-dd HH:mm' }}
+              {{ displayDate(message) | date:'MM-dd HH:mm' }}
             </time>
 
             @if (message.unread) {
@@ -216,7 +216,7 @@
           class="delete-action"
 
           [attr.aria-label]="'删除消息：' + rowLabel"
-          [disabled]="isDeleting(message)"
+          [disabled]="deletingMessageId !== null"
           (click)="deleteMessage(message, $event)"
         >
           @if (isDeleting(message)) {

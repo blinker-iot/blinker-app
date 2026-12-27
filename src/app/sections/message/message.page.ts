@@ -210,6 +210,18 @@ export class MessagePage implements OnInit, DoCheck, OnDestroy {
     return this.messageService.items;
   }
 
+  // DatePipe is pure. Retained cards need a new Date on resume after a
+  // system time-zone change, but a stable reference during change detection.
+  private readonly displayDates = signal(new WeakMap<MessageItem, Date>());
+  displayDate(item: MessageItem): Date {
+    const dates = this.displayDates();
+    const cached = dates.get(item);
+    if (cached && cached.getTime() === item.createdAt) return cached;
+    const date = new Date(item.createdAt);
+    dates.set(item, date);
+    return date;
+  }
+
   get unreadTotal(): number {
     return this.messageService.unreadTotal;
   }
@@ -363,6 +375,7 @@ export class MessagePage implements OnInit, DoCheck, OnDestroy {
     this.visibilitySubscription = this.injector?.get(AppVisibilityService).active.subscribe(active => {
       this.foreground = active;
       if (active) {
+        this.displayDates.set(new WeakMap());
         this.scheduleExpiry();
         const pending = this.deferredRead;
         if (pending) void this.coordinateDetailRead(pending.item, pending.request, pending.epoch);
@@ -813,8 +826,11 @@ export class MessagePage implements OnInit, DoCheck, OnDestroy {
     } catch {
       if (this.destroyed || epoch !== this.messageService.sessionEpoch) return;
       const fallback = '删除失败，请稍后重试';
+      const retry = this.messageService.retryTarget;
       if (this.detailItem?.id === message.id) {
         this.detailError = this.messageService.errorMessage || fallback;
+      } else if (retry && !('detailId' in retry)) {
+        this.actionError = '删除状态待确认，请刷新后核对。';
       } else if (!this.messageService.errorMessage) {
         this.actionError = fallback;
       }

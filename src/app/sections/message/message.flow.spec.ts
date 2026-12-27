@@ -938,6 +938,77 @@ describe('MessagePage with MessageService', () => {
       } finally { page.ngOnDestroy(); f.service.reset(); }
     });
 
+  it.each(['detail', 'read', 'delete'] as const)('keeps a newer failed alarm filter when a previous %s fails late', async operation => {
+    const f = inbox(), page = f.enter(), late = new Subject<HttpEvent<unknown>>();
+    const categories: (string | null)[] = [];
+    try {
+      await tick();
+      f.server.override = req => {
+        if (req.url === api.COLLECTION) categories.push(req.params.get('category'));
+        if (req.url === (operation === 'read' ? api.READ('first') : api.DETAIL('first'))) return late;
+      };
+      const action = operation === 'delete' ? page.deleteMessage(page.messages[0]) : page.openMessage(page.messages[0]);
+      await tick();
+      expect(late.observed).toBe(true);
+      if (operation !== 'delete') page.closeDetail();
+      f.server.online = false;
+      await page.selectCategory('device_alarm');
+      expect(page.listError).toContain('设备报警');
+      late.error(new HttpErrorResponse({ status: 503 }));
+      await action;
+      expect(page.listError).toContain('设备报警');
+      if (operation === 'delete') expect(page.actionError).toContain('删除状态待确认');
+      expect(f.service.retryTarget).toEqual({ filters: { category: 'device_alarm', limit: 15 } });
+      expect(page.messages.map(row => row.id)).toEqual(['first']);
+      f.server.online = true;
+      f.server.items = [{ ...item('alarm'), type: 'device.alarm', category: 'device_alarm' }];
+      const retryStart = f.calls.length;
+      await page.loadFirst('list');
+      expect(categories).toEqual(['device_alarm', 'device_alarm']);
+      expect(page.messages.map(row => row.id)).toEqual(['alarm']);
+      expect(f.calls.slice(retryStart).map(c => [c.method, c.url])).toEqual([
+        ['GET', api.COLLECTION], ['GET', api.UNREAD_SUMMARY],
+      ]);
+    } finally { page.ngOnDestroy(); f.service.reset(); }
+  });
+
+  it.each(['delete success', 'delete failure', 'mark-all failure'])('keeps an offline history cursor after a pending %s', async outcome => {
+    const f = inbox(), late = new Subject<HttpEvent<unknown>>();
+    const cursors: (string | null)[] = [];
+    f.server.override = req => {
+      if (req.method === 'DELETE' || req.url === api.MARK_ALL_READ) return late;
+      if (req.url !== api.COLLECTION) return;
+      const cursor = req.params.get('cursor');
+      cursors.push(cursor);
+      if (f.server.online) return of(response(cursor ? { items: [item('older')], nextCursor: null }
+        : { items: [...f.server.items], nextCursor: 'older-page' }));
+    };
+    const page = f.enter();
+    try {
+      await tick();
+      const action = outcome === 'mark-all failure' ? page.markAllRead() : page.deleteMessage(page.messages[0]);
+      await tick();
+      expect(late.observed).toBe(true);
+      f.server.online = false;
+      await page.loadMoreMessages();
+      expect(f.service.retryTarget).toEqual({ cursor: 'older-page' });
+      f.server.online = true;
+      if (outcome === 'delete success') {
+        f.server.items = [];
+        late.next(response({ id: 'first', deletedAt: 2000 }));
+      } else late.error(new HttpErrorResponse({ status: 503 }));
+      await action;
+      expect(f.service.retryTarget).toEqual({ cursor: 'older-page' });
+      if (outcome === 'delete failure') expect(page.actionError).toContain('删除状态待确认');
+      if (outcome === 'mark-all failure') expect(page.listError).toContain('全部已读状态待确认');
+      const before = f.calls.length;
+      await page.loadFirst('list');
+      expect(cursors).toEqual([null, 'older-page', 'older-page']);
+      expect(f.calls.slice(before).map(c => [c.method, c.url])).toEqual([['GET', api.COLLECTION]]);
+      expect(page.messages.map(row => row.id)).toEqual(outcome === 'delete success' ? ['older'] : ['first', 'older']);
+    } finally { page.ngOnDestroy(); f.service.reset(); }
+  });
+
   it.each(['success', 'failure'] as const)('retains a failed filter retry through a later mark-all %s', async outcome => {
     const f = inbox(), page = f.enter(), categories: (string | null)[] = [];
     const post = new Subject<HttpEvent<unknown>>();
