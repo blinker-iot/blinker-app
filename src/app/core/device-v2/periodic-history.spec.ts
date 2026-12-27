@@ -18,6 +18,25 @@ function page(items = [row()]) {
     source: 'broker-telemetry', timeBasis: 'serverReceivedAt', timeQuality: 'receipt-only', recordedTypes: [1, 2, 3, 4] };
 }
 describe('Online periodic history bounded contract', () => {
+  it('preserves distinct field names through policy read, save and trend grouping', () => {
+    const keys = ['y', '\uFEFFy'];
+    const input = { ...detail(), fields: keys.map(key => ({ key, type: 2 })),
+      policy: { ...detail().policy, keys } };
+    const parsed = parsePeriodicHistoryDetail(input, id);
+    expect(parsed.fields.map(field => field.key)).toEqual(keys);
+    expect(periodicHistoryPolicyInput({
+      expectedRevision: 1, enabled: true, keys: parsed.policy!.keys, manifestFingerprint: hash,
+    }).keys).toEqual(keys);
+    const source = page(keys.map((key, index) => ({ ...row(12 - index), key })));
+    delete (source as any).limit;
+    const rows = parsePeriodicHistoryPage(source, id, query).items;
+    expect(periodicHistoryCurves(rows).map(curve => curve.key)).toEqual(keys);
+  });
+
+  it.each(['\uD800', '\uDC00', '\u0000x', '\uFEFF' + 'a'.repeat(62)])('rejects invalid or oversized keys %j', key => {
+    expect(() => periodicHistoryPolicyInput({ expectedRevision: 0, enabled: true, keys: [key],
+      manifestFingerprint: hash })).toThrow();
+  });
   it('parses independent policy/runtime facts and keeps unchanged-valued distinct samples', () => {
     expect(parsePeriodicHistoryDetail(detail(), id)).toEqual(detail());
     const value = page([row(11), row(10)]); delete (value as any).limit;

@@ -103,7 +103,14 @@ const ROUTED_KINDS = new Set<number>([
 ]);
 
 const textEncoder = new TextEncoder();
-const textDecoder = new TextDecoder('utf-8', { fatal: true });
+// CBOR strings are length-delimited. An initial U+FEFF is data, even in field keys.
+const textDecoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
+
+export function isDeviceV2FieldKey(value: unknown): value is string {
+  if (typeof value !== 'string' || !value || value.length > 64 || value.includes('\0')) return false;
+  const bytes = textEncoder.encode(value);
+  return bytes.length <= 64 && textDecoder.decode(bytes) === value;
+}
 
 function concat(...parts: Uint8Array[]): Uint8Array {
   const size = parts.reduce((total, part) => total + part.length, 0);

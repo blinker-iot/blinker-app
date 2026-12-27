@@ -1,3 +1,4 @@
+import { isDeviceV2FieldKey } from '../protocol/device-v2/codec';
 import { parseHistoryStateValue, StateHistoryQuery, StateHistoryValue, stateHistoryDeviceId, stateHistoryQuery } from './state-history';
 
 export const PERIODIC_HISTORY_INTERVAL_MS = 60000;
@@ -43,8 +44,7 @@ function uint(value: unknown, minimum = 1, maximum = 0xffffffff): asserts value 
 }
 function time(value: unknown): asserts value is number { assert(Number.isSafeInteger(value) && Number(value) >= 0 && Number(value) <= 8640000000000000); }
 function key(value: unknown): asserts value is string {
-  assert(typeof value === 'string' && value.length > 0 && new TextEncoder().encode(value).length <= 64
-    && !value.includes('\0') && new TextDecoder().decode(new TextEncoder().encode(value)) === value);
+  assert(isDeviceV2FieldKey(value));
 }
 function fingerprint(value: unknown): asserts value is string { assert(typeof value === 'string' && /^[a-f0-9]{64}$/.test(value)); }
 function keys(value: unknown): asserts value is string[] {

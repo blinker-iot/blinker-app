@@ -23,6 +23,15 @@ function result(items: any[] = [row]): any { return { logicalDeviceId: id, from:
 function base64(bytes: number[]) { return btoa(String.fromCharCode(...bytes)).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, ''); }
 
 describe('State history exact server contract', () => {
+  it('keeps leading U+FEFF in both the exact filter and a typed text value', () => {
+    const key = '\uFEFFy';
+    const state = { type: 5, cbor: base64([0x64, 0xef, 0xbb, 0xbf, 0x79]), value: key };
+    const source = result([{ ...row, key, type: 5, state }]);
+    const page = parseStateHistoryPage(source, id, { ...query, key });
+    expect(page.items[0].key).toBe(key);
+    expect(page.items[0].state.value).toBe(key);
+    expect(() => parseStateHistoryPage(source, id, { ...query, key: 'y' })).toThrow();
+  });
   it('parses a real typed record and half-open server time range without changing the source', () => {
     expect(parseStateHistoryPage(result(), id, query)).toEqual(result());
     expect(parseStateHistoryPage(result([]), id, query).items).toEqual([]);

@@ -1,4 +1,4 @@
-import { decodeStatePageBody } from '../protocol/device-v2/codec';
+import { decodeStatePageBody, isDeviceV2FieldKey } from '../protocol/device-v2/codec';
 
 export const STATE_HISTORY_MAX_AGE_MS = 30 * 24 * 60 * 60 * 1000;
 export const STATE_HISTORY_MAX_RECORDS = 10000;
@@ -58,7 +58,6 @@ export interface StateHistoryPage {
   recordedTypes: number[];
 }
 
-const encoder = new TextEncoder();
 const assert: (ok: unknown) => asserts ok = ok => {
   if (!ok) throw Error('STATE_HISTORY_RESPONSE_INVALID');
 };
@@ -76,9 +75,7 @@ export function stateHistoryDeviceId(value: unknown): asserts value is string {
   assert(typeof value === 'string' && /^[A-Za-z0-9_-]{1,128}$/.test(value));
 }
 function key(value: unknown): asserts value is string {
-  assert(typeof value === 'string' && value.length > 0 && encoder.encode(value).length <= 64
-    && !value.includes('\0')
-    && new TextDecoder().decode(encoder.encode(value)) === value);
+  assert(isDeviceV2FieldKey(value));
 }
 function cursor(value: unknown): asserts value is string {
   assert(typeof value === 'string' && /^[A-Za-z0-9_-]{1,512}$/.test(value));
