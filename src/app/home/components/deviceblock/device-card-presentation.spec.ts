@@ -1,7 +1,7 @@
 import type { BlinkerDevice } from '../../../core/model/device.model';
 import type { DeviceUiEndpoint, DeviceUiSnapshot } from '../../../core/device-v2/device-ui.port';
-import { deviceCardColumns, deviceCardMetrics, deviceCardRangeFits, homeCardBindingField, homeCardFields,
-  homeCardReadableFields, homeCardRow, homeCardSpan, legacyCardBindings } from './device-card-presentation';
+import { automaticDeviceCardMetrics, deviceCardColumns, deviceCardMetrics, deviceCardRangeFits, homeCardBindingField,
+  homeCardFields, homeCardReadableFields, homeCardRow, homeCardSpan, legacyCardBindings } from './device-card-presentation';
 import type { HomeCardBinding } from '../../device-card-preferences';
 
 const field = (key: string, value?: DeviceUiEndpoint['value'], extra: Partial<DeviceUiEndpoint> = {}): DeviceUiEndpoint => ({
@@ -87,6 +87,50 @@ describe('bounded single-row card presentation', () => {
     expect(metrics[1].display.length).toBeLessThan(8);
     expect(metrics[1].description).toBe('large：12345W');
     expect(metrics[2].description).toBe('big：1234567890123456789');
+  });
+
+  it.each([23.7, 23.9])('shows Float32 %s on automatic and bound cards without changing the sample', decimal => {
+    const raw = Math.fround(decimal);
+    const sample = field('temperature', raw, { step: 0.1, unit: '°C' });
+    const state = snapshot(sample);
+    const expected = { display: String(decimal), unit: '°C', description: `温度：${decimal}°C` };
+    expect(automaticDeviceCardMetrics(device(), state)[0]).toMatchObject(expected);
+    const bound = deviceCardMetrics(device(), state, [{ key: sample.key, kind: 0, type: 3 }])[0];
+    expect(bound).toMatchObject(expected);
+    expect(bound.field?.value).toBe(raw);
+    expect(sample.value).toBe(raw);
+  });
+
+  it('round-trips Float32 samples instead of snapping them to a step or a fixed decimal count', () => {
+    const state = snapshot(field('offset', Math.fround(0.149), { minimum: 0.05, step: 0.1 }),
+      field('tiny', Math.fround(-0.00125)), field('adjacent', 1 + 2 ** -23));
+    const metrics = automaticDeviceCardMetrics(device(), state);
+    expect(metrics.map(m => m.display)).toEqual(['0.149', '-0.00125', '1.0000001']);
+    metrics.forEach((metric, i) => expect(Math.fround(Number(metric.display))).toBe(state.endpoints[i].value));
+  });
+
+  it('still displays signed zero as zero and hides non-finite Float32 readings and their units', () => {
+    const state = snapshot(field('zero', -0, { unit: 'V' }), field('bad', Infinity, { unit: 'V' }));
+    const metrics = deviceCardMetrics(device(['zero', 'bad']), state);
+    expect(metrics[0]).toMatchObject({ display: '0', description: 'zero：0V' });
+    expect(metrics[0].field?.value).toBe(-0);
+    expect(metrics[1]).toMatchObject({ display: '—', unit: '', description: 'bad：—' });
+    expect(automaticDeviceCardMetrics(device(), state).map(m => m.key)).toEqual(['zero']);
+  });
+
+  it('keeps Float64, unrounded inputs and unsigned 64-bit descriptions exact', () => {
+    const sameDigits = Math.fround(23.7);
+    const precise = 0.12345678901234568;
+    const metrics = deviceCardMetrics(device(['double', 'precisionValue', 'raw', 'counter']), snapshot(
+      field('double', sameDigits, { manifestType: 4, step: 0.1, unit: '°C' }),
+      field('precisionValue', precise, { manifestType: 4 }),
+      field('raw', precise), field('counter', 18446744073709551615n, { manifestType: 2, valueType: 'integer' }),
+    ));
+    expect(metrics[0].display).toBe(String(sameDigits));
+    expect(metrics[0].description).toBe(`double：${sameDigits}°C`);
+    expect(metrics[1].display).toBe(String(precise));
+    expect(metrics[2].display).toBe(String(precise));
+    expect(metrics[3].description).toBe('counter：18446744073709551615');
   });
 
   it('distinguishes an absent personal binding from an explicitly empty row', () => {
