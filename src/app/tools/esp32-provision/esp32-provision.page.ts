@@ -939,11 +939,16 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
       const hotspots = await this.localDiagnosticStep('softap-discovery', () => readNearbySoftAp(WiFiProv));
       if (!this.current(generation)) return;
       this.nearbySoftAp = hotspots;
-      this.nearbySoftApMessage = hotspots.length ? '选择仅填写热点名，不会自动连接。'
-        : '未发现支持的 ESP32 热点。请确认设备已开启配网热点，或手动填写热点名。';
+      if (this.noHotspotConnection) {
+        this.nearbySoftApMessage = hotspots.length ? '此手机只能查看附近热点，无法通过热点配网。'
+          : '未发现支持的 ESP32 热点。请确认设备已开启配网热点。';
+      } else {
+        this.nearbySoftApMessage = hotspots.length ? '选择仅填写热点名，不会自动连接。'
+          : '未发现支持的 ESP32 热点。请确认设备已开启配网热点，或手动填写热点名。';
+      }
     } catch (error) {
       if (this.current(generation)) {
-        this.nearbySoftApMessage = nearbySoftApFailureText(error);
+        this.nearbySoftApMessage = nearbySoftApFailureText(error, !this.noHotspotConnection);
         this.nearbySettings = nearbySoftApSettingsTarget(error);
       }
     } finally {
@@ -968,11 +973,15 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
       ]);
       if (!this.current(generation)) return;
       if (!result?.status) throw Error('Settings unavailable');
-      this.nearbySoftApMessage = '返回后请手动重新扫描，或直接填写热点名。';
+      this.nearbySoftApMessage = this.noHotspotConnection
+        ? '返回后请手动重新扫描。' : '返回后请手动重新扫描，或直接填写热点名。';
     } catch {
-      if (this.current(generation)) this.nearbySoftApMessage = permission
-        ? '请从手机设置打开点灯的应用权限，允许精确位置，或直接填写热点名。'
-        : '请从手机设置打开系统定位，或直接填写热点名。';
+      if (this.current(generation)) {
+        const next = this.noHotspotConnection ? '后重新扫描。' : '，或直接填写热点名。';
+        this.nearbySoftApMessage = (permission
+          ? '请从手机设置打开点灯的应用权限，允许精确位置'
+          : '请从手机设置打开系统定位') + next;
+      }
     } finally {
       window.clearTimeout(timer);
       if (this.current(generation)) {
@@ -983,7 +992,8 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
   }
 
   chooseNearbySoftAp(ssid: string): void {
-    if (!this.canDiscoverNearbySoftAp || !this.nearbySoftAp.some(hotspot => hotspot.ssid === ssid)) return;
+    if (!this.canDiscoverNearbySoftAp || this.noHotspotConnection
+        || !this.nearbySoftAp.some(hotspot => hotspot.ssid === ssid)) return;
     this.softApNameAtFocus = undefined;
     this.nearbySoftApMessage = '已填写热点名。核对后，可手动连接。';
     this.replaceSoftApName(ssid, this.deviceName);

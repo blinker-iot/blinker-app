@@ -54,21 +54,23 @@ export function nearbySoftApSettingsTarget(error: unknown): 'permission' | 'loca
   }
 }
 
-export function nearbySoftApFailureText(error: unknown): string {
+export function nearbySoftApFailureText(error: unknown, canEnterName = true): string {
+  const fallback = canEnterName ? '，或手动填写热点名。' : '。';
   switch (nearbySoftApFailureCode(error)) {
     case 'SOFTAP_DISCOVERY_PERMISSION_REQUIRED':
-      return '扫描需要精确位置权限。请在应用设置的「权限」中选择「位置信息」，允许使用精确位置。也可直接手动填写热点名。';
+      return '扫描需要精确位置权限。请在应用设置的「权限」中选择「位置信息」，允许使用精确位置。'
+        + (canEnterName ? '也可直接手动填写热点名。' : '');
     case 'SOFTAP_DISCOVERY_LOCATION_DISABLED':
-      return '系统定位未开启。可在定位设置中开启后再扫描，或手动填写热点名。';
+      return '系统定位未开启。可在定位设置中开启后再扫描' + fallback;
     case 'SOFTAP_DISCOVERY_BUSY':
       return '手机还在处理上一次扫描或配网。请稍后再试，若仍提示占用，请退出配网页面后重新进入。';
     case 'SOFTAP_DISCOVERY_NOT_STARTED':
-      return '手机没有启动扫描。请稍后再试，或手动填写热点名。';
+      return '手机没有启动扫描。请稍后再试' + fallback;
     case 'SOFTAP_DISCOVERY_TIMEOUT':
-      return '未收到新的扫描结果。请稍后再试，或手动填写热点名。';
+      return '未收到新的扫描结果。请稍后再试' + fallback;
     case 'SOFTAP_DISCOVERY_CANCELLED':
-      return '扫描已取消。可以重新扫描，或手动填写热点名。';
+      return '扫描已取消。可以重新扫描' + fallback;
     default:
-      return '未能获取附近热点。仍可以手动填写热点名。';
+      return canEnterName ? '未能获取附近热点。仍可以手动填写热点名。' : '未能获取附近热点。请稍后再试。';
   }
 }

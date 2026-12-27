@@ -223,12 +223,19 @@
               @if (nearbySoftAp.length) {
                 <div class="device-list">
                   @for (hotspot of nearbySoftAp; track hotspot.ssid) {
-                    <button type="button" class="network-row" [class.selected]="deviceName === hotspot.ssid"
-                      [disabled]="!canDiscoverNearbySoftAp" [attr.aria-pressed]="deviceName === hotspot.ssid"
-                      (click)="chooseNearbySoftAp(hotspot.ssid)">
-                      <span><strong>{{ hotspot.ssid }}</strong></span>
-                      <b>{{ hotspot.rssi }} dBm</b>
-                    </button>
+                    @if (noHotspotConnection) {
+                      <div class="network-row">
+                        <span><strong>{{ hotspot.ssid }}</strong></span>
+                        <b>{{ hotspot.rssi }} dBm</b>
+                      </div>
+                    } @else {
+                      <button type="button" class="network-row" [class.selected]="deviceName === hotspot.ssid"
+                        [disabled]="!canDiscoverNearbySoftAp" [attr.aria-pressed]="deviceName === hotspot.ssid"
+                        (click)="chooseNearbySoftAp(hotspot.ssid)">
+                        <span><strong>{{ hotspot.ssid }}</strong></span>
+                        <b>{{ hotspot.rssi }} dBm</b>
+                      </button>
+                    }
                   }
                 </div>
               }
