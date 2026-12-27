@@ -30,6 +30,12 @@ import { environment } from 'src/environments/environment';
 import { API } from '../../../configs/api.config';
 import { waitForDevicePageBootstrap } from '../../../core/device-v2/device-page-bootstrap';
 
+// Keep this hint with the existing per-session, per-device history. A key
+// lives only as long as a reader still holds the replaced owner snapshot.
+export type OwnerInvitationHistory = ReturnType<typeof ownerInvitationHistory> & {
+  acceptedReplacements?: WeakMap<DeviceV2OwnerShares, DeviceV2OwnerShares>;
+};
+
 @Component({
   selector: 'device-share',
   templateUrl: 'device-share.html',
@@ -665,7 +671,7 @@ export class DeviceSharePage implements OnInit, OnDestroy {
       // The service verifies the ID and terminal state. A confirmed cancellation
       // still applies after navigation, but never to a different login.
       if (history !== ownerInvitationHistory(this.dataService, id)) return;
-      this.recordClosedInvitation(id, invitationId);
+      this.recordClosedInvitation(id, invitationId, invitation.state);
       if (!current()) return;
       await this.refresh();
       if (!current()) return;
@@ -674,14 +680,16 @@ export class DeviceSharePage implements OnInit, OnDestroy {
     });
   }
 
-  private recordClosedInvitation(id: string, invitationId: string): void {
-    const history = ownerInvitationHistory(this.dataService, id);
+  private recordClosedInvitation(id: string, invitationId: string, state: DeviceV2ShareInvitation['state']): void {
+    const history: OwnerInvitationHistory = ownerInvitationHistory(this.dataService, id);
     history.closed.add(invitationId);
     const share = this.dataService.share;
     const access = share.byDevice[id];
     if (access?.invitations?.some(row => row.invitationId === invitationId)) {
       const invitations = access.invitations.filter(row => row.invitationId !== invitationId);
-      this.dataService.share = { ...share, byDevice: { ...share.byDevice, [id]: { ...access, invitations } } };
+      const updated = { ...access, invitations };
+      if (state === 'accepted') (history.acceptedReplacements ??= new WeakMap()).set(access, updated);
+      this.dataService.share = { ...share, byDevice: { ...share.byDevice, [id]: updated } };
     }
     history.changed.next(invitationId);
   }
@@ -772,7 +780,7 @@ export class DeviceSharePage implements OnInit, OnDestroy {
       if (!current()) return;
       // A replay can confirm the original invitation was consumed even when
       // the directory still reports it as pending or cannot be refreshed.
-      if (invitation.state !== 'pending') this.recordClosedInvitation(deviceId, invitation.invitationId);
+      if (invitation.state !== 'pending') this.recordClosedInvitation(deviceId, invitation.invitationId, invitation.state);
       this.invitationDetails = null;
       const directory = await this.refresh();
 
@@ -1035,19 +1043,34 @@ export class DeviceSharePage implements OnInit, OnDestroy {
       const updated = this.withConfirmedPermissions(this.access, confirmed);
       if (updated !== this.access) this.storeAccess(updated);
     }
-    const current = this.scope(), before = this.access;
+    const current = this.scope();
+    let before = this.access;
     const generation = ++this.readGeneration, foreground = this.foregroundEpoch;
-    const applicable = () => current() && generation === this.readGeneration && this.access === before
-      && (!manual || (foreground === this.foregroundEpoch && this.visibility?.active.value !== false));
+    const sameRead = () => current() && generation === this.readGeneration;
+    const visible = () => foreground === this.foregroundEpoch && this.visibility?.active.value !== false;
+    const canConfirm = () => visible() && this.entered && !this.busyId && !this.permissionsOpen && !this.linkSettingsOpen;
+    let confirming = false;
+    const applicable = () => sameRead() && this.access === before
+      && (!manual || visible()) && (!confirming || canConfirm());
     this.membersLoading = true;
     this.membersError = '';
 
     try {
-      const access = await this.sharing.listDevice(this.id);
+      let access = await this.sharing.listDevice(this.id);
+      const latest = this.access;
+      if (before && latest && before !== latest && sameRead() && !confirmed && canConfirm()) {
+        const history: OwnerInvitationHistory = ownerInvitationHistory(this.dataService, this.id);
+        if (history.acceptedReplacements?.get(before) !== latest) return;
+        // A prior page's DELETE saw "accepted" during our GET. Neither the
+        // receipt nor the obsolete GET can establish current membership.
+        confirming = true;
+        before = latest;
+        access = await this.sharing.listDevice(this.id);
+      }
 
       if (!applicable()) return;
 
-      return this.storeAccess(confirmed ? this.withConfirmedPermissions(access, confirmed) : access, manual);
+      return this.storeAccess(confirmed ? this.withConfirmedPermissions(access, confirmed) : access, manual || confirming);
     } catch {
       if (applicable()) {
         this.membersError = '共享成员暂不可用，请重试。';

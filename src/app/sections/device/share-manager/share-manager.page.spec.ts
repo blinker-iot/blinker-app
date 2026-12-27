@@ -2,6 +2,7 @@ import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { HttpResponse } from '@angular/common/http';
 import { ShareManagerPage } from './share-manager.page';
+import { DeviceSharePage } from '../device-share/device-share';
 import { DataService } from '../../../core/services/data.service';
 import { installConsole } from '../../../core/services/device-console.service';
 import { DeviceV2SharingService } from '../../../core/services/device-v2-sharing.service';
@@ -858,6 +859,62 @@ describe('ShareManagerPage input and inventory', () => {
       expect(f.sharing.listDevice).not.toHaveBeenCalled();
     } finally { f.page.ngOnDestroy(); }
   });
+
+  it.each(['accepted', 'revoked', 'leave', 'tab', 'removed', 'new-account', 'permission', 'superseded', 'failed'])(
+    'rechecks a claim during overview entry only for the original visible device (%s)', async change => {
+      const f = fixture(), cancel = deferred<unknown>(), first = deferred<unknown>(), fresh = deferred<unknown>();
+      const started = deferred<void>(), invitation = { invitationId: 'pending', state: 'pending' };
+      const row = { logicalDeviceId: 'owned', shares: [], invitations: [invitation] };
+      const other = { logicalDeviceId: 'other', shares: [], invitations: [] };
+      const device = { config: { isShared: false } };
+      f.data.device = { list: ['owned', 'other'], dict: { owned: device, other: { config: {} } } };
+      f.data.share.byDevice = { owned: row };
+      const revokeInvitation = vi.fn(() => cancel.promise);
+      const detail = new DeviceSharePage({} as any, f.data, { revokeInvitation } as any, {} as any,
+        f.alerts as any, f.notices as any, {} as any, {} as any, f.cd as any);
+      detail.id = 'owned';
+      detail.device = device;
+      const cancelling = detail.cancelInvitation(invitation.invitationId);
+      detail.ngOnDestroy();
+      f.sharing.listDevice.mockReturnValueOnce(first.promise).mockResolvedValueOnce(other).mockImplementationOnce(() => {
+        started.resolve();
+        if (change === 'failed') return Promise.reject(Error('offline'));
+        return fresh.promise;
+      });
+      f.page.ionViewDidEnter();
+      try {
+        const loading = f.page.loadShares();
+        cancel.resolve({ ...invitation, state: change === 'revoked' ? 'revoked' : 'accepted' });
+        await cancelling;
+        expect(f.page.pendingShareCount('owned')).toBe(0);
+        if (change === 'leave') f.page.ionViewWillLeave();
+        if (change === 'tab') { f.page.changeTab('received'); f.page.changeTab('sharing'); }
+        if (change === 'removed') f.data.device.list = ['other'];
+        first.resolve({ ...row, invitations: [], shares: [{ state: 'active', shareId: 'stale' }] });
+        await Promise.race([loading, started.promise]);
+        const retry = !['revoked', 'leave', 'tab', 'removed'].includes(change);
+        expect(f.sharing.listDevice.mock.calls).toEqual(retry ? [['owned'], ['other'], ['owned']] : [['owned'], ['other']]);
+        expect(f.page.activeShareCount('owned')).toBe(0);
+        if (change === 'new-account') f.data.auth.uuid = 'changed';
+        if (change === 'permission') device.config.isShared = true;
+        const newer = { ...row, invitations: [] };
+        if (change === 'superseded') f.data.share.byDevice.owned = newer;
+        fresh.resolve({ ...row, shares: [{ state: 'active', shareId: 'confirmed' }] });
+        await loading;
+        expect(f.page.activeShareCount('owned')).toBe(change === 'accepted' ? 1 : 0);
+        expect(f.page.pendingShareCount('owned')).toBe(0);
+        if (change === 'accepted') {
+          expect(f.data.share.byDevice.owned.shares[0].shareId).toBe('confirmed');
+          expect(f.data.share.byDevice.other).toEqual(other);
+        }
+        if (change === 'superseded') expect(f.data.share.byDevice.owned).toBe(newer);
+        if (change === 'failed') expect(f.page.loadError).toBe(overview.PARTIAL);
+        expect(f.sharing.listDevice).toHaveBeenCalledTimes(retry ? 3 : 2);
+        expect(f.sharing.listReceived).toHaveBeenCalledOnce();
+        expect(revokeInvitation).toHaveBeenCalledOnce();
+        expect(f.notices.showToast).not.toHaveBeenCalled();
+      } finally { f.page.ngOnDestroy(); }
+    });
 
   it('preserves concurrent received and owner changes and skips a removed device during a full read', async () => {
     const f = fixture(), delayed = deferred<any[]>();

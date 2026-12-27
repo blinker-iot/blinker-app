@@ -1648,6 +1648,51 @@ describe('DeviceSharePage sharing contract', () => {
     } finally { f.page.ngOnDestroy(); }
   });
 
+  it.each(['accepted', 'revoked', 'leave', 'pause', 'permission', 'new-session', 'no-grant', 'superseded'])(
+    'rechecks a claim during detail entry only for the same live owner snapshot (%s)', async change => {
+      const f = fixture(), cancel = new Subject<unknown>(), first = new Subject<unknown>(), fresh = new Subject<unknown>();
+      const http = { delete: vi.fn(() => cancel), get: vi.fn().mockReturnValueOnce(first) };
+      const service = new DeviceV2SharingService(http as any);
+      f.sharing.revokeInvitation.mockImplementation(service.revokeInvitation.bind(service));
+      f.sharing.listDevice.mockImplementation(service.listDevice.bind(service));
+      f.data.share.byDevice = { 'device-one': ownerList(pending) };
+      f.page.ngOnInit();
+      try {
+        const cancelling = f.page.cancelInvitation(pending.invitationId);
+        f.page.ionViewWillLeave();
+        const entering = f.page.ionViewWillEnter();
+        expect(http.get).toHaveBeenCalledOnce();
+        const state = change === 'revoked' ? 'revoked' : 'accepted';
+        cancel.next({ status: 200, data: { ...pending, state, replayed: true } });
+        await cancelling;
+        expect(f.page.pendingShares).toEqual([]);
+        expect(f.page.sharedUserCount).toBe(0);
+        if (change === 'leave') f.page.ionViewWillLeave();
+        if (change === 'pause') { f.active.next(false); f.active.next(true); }
+        if (change === 'permission') f.device.config.isShared = true;
+        let started!: () => void;
+        const reread = new Promise<void>(resolve => { started = resolve; });
+        http.get.mockImplementationOnce(() => { started(); return fresh; });
+        // Even a stale active grant may not resurrect a revoked or absent member.
+        first.next({ status: 200, data: { ...ownerList(), shares: [{ ...member, shareId: 'stale' }] } });
+        await Promise.race([entering, reread]);
+        const retry = !['revoked', 'leave', 'pause', 'permission'].includes(change);
+        expect(http.get).toHaveBeenCalledTimes(retry ? 2 : 1);
+        expect(f.page.sharedUserCount).toBe(0);
+        if (change === 'new-session') f.data.sessionEpoch++;
+        const newer = { 'device-one': ownerList() };
+        if (change === 'superseded') f.data.share.byDevice = newer;
+        fresh.next({ status: 200, data: { ...ownerList(pending), shares: change === 'no-grant' ? [] : [member] } });
+        await entering;
+        expect(f.page.activeShares.map(row => row.shareId)).toEqual(change === 'accepted' ? [member.shareId] : []);
+        expect(f.page.pendingShares).toEqual([]);
+        if (change === 'superseded') expect(f.data.share.byDevice).toBe(newer);
+        expect(http.delete).toHaveBeenCalledOnce();
+        expect(http.get).toHaveBeenCalledTimes(retry ? 2 : 1);
+        if (change !== 'accepted') expect(f.notices.showToast).not.toHaveBeenCalled();
+      } finally { f.page.ngOnDestroy(); }
+    });
+
   it('withdraws a copied link when a prior page confirms its cancellation after re-entry', async () => {
     const f = fixture(), dismiss = vi.fn(async () => true);
     f.data.share.byDevice = { 'device-one': ownerList(pending) };

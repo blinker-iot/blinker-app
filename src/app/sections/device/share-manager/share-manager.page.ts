@@ -31,6 +31,7 @@ import { PublicConsoleBookmarksService } from 'src/app/core/services/public-cons
 import { NoticeService } from 'src/app/core/services/notice.service';
 import { UserService } from 'src/app/core/services/user.service';
 import { environment } from 'src/environments/environment';
+import type { OwnerInvitationHistory } from '../device-share/device-share';
 
 @Component({
   selector: 'app-share-manager',
@@ -966,6 +967,30 @@ export class ShareManagerPage implements OnInit, OnDestroy {
       ]);
 
       if (generation !== this.loadGeneration || !current()) return;
+
+      // A detached invitation cancellation may confirm a claim while the
+      // initial directory is loading. Reread only that owner's snapshot once.
+      const canConfirm = () => this.visible && this.tab === 'sharing' && this.visibleOwners === observed
+        && this.inboxPause === pause && this.visibility?.active.value !== false && !this.busyDeviceId;
+      const claims: { index: number; id: string; snapshot: DeviceV2OwnerShares }[] = [];
+      if (canConfirm()) {
+        owners.forEach((id, index) => {
+          const snapshot = this.shareData.byDevice[id];
+          if (!initial[id] || !snapshot || initial[id] === snapshot) return;
+          const history: OwnerInvitationHistory = ownerInvitationHistory(this.dataService, id);
+          if (history.acceptedReplacements?.get(initial[id]) === snapshot && this.shareableDeviceList.includes(id)) {
+            claims.push({ index, id, snapshot });
+          }
+        });
+      }
+      if (claims.length) {
+        const reads = await Promise.allSettled(claims.map(({ id }) => this.sharing.listDevice(id)));
+        if (generation !== this.loadGeneration || !current()) return;
+        if (canConfirm()) claims.forEach(({ index, id, snapshot }, i) => {
+          initial[id] = snapshot;
+          ownerShares[index] = reads[i];
+        });
+      }
 
       const visible = new Set(this.shareableDeviceList);
       for (const id of this.staleOwners) if (!visible.has(id)) this.staleOwners.delete(id);
