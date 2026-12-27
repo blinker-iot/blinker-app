@@ -114,9 +114,9 @@ describe('one share invitation flow', () => {
     expect(f.api.previewInvitation).toHaveBeenCalledOnce();
   });
 
-  it.each(['accept', 'decline'] as const)('retains one in-flight %s and its result through in-session renewals', async action => {
+  async function directedPreview() {
     const data = new DataService();
-    vi.spyOn(data as any, 'persistAuthData').mockResolvedValue(undefined);
+    const write = vi.spyOn(data as any, 'persistAuthData').mockResolvedValue(undefined);
     const pair = (n: number) => ({ accessToken: 'test-a-' + n, refreshToken: 'test-r-' + n, tokenType: 'Bearer' });
     data.auth = { ...pair(1), uuid: 'reader' };
     const id = 'A'.repeat(22);
@@ -124,6 +124,51 @@ describe('one share invitation flow', () => {
       acceptInvitation: vi.fn(), declineInvitation: vi.fn() };
     const flow = new DeviceV2ShareInvitationService(data, api as any);
     flow.stageDirected(id); await tick();
+    return { data, write, pair, id, api, flow };
+  }
+
+  it.each([
+    { action: 'accept', commit: true }, { action: 'accept', commit: false },
+    { action: 'decline', commit: true }, { action: 'decline', commit: false },
+  ] as const)('requires a new $action click after a pending token write (commit=$commit)', async ({ action, commit }) => {
+    const { data, write, pair, id, api, flow } = await directedPreview();
+    expect(flow.state().phase).toBe('preview');
+    let finish!: () => void;
+    write.mockImplementationOnce(() => new Promise<void>((resolve, reject) => {
+      finish = () => commit ? resolve() : reject(new Error('storage'));
+    }));
+    const rotating = data.replaceAuthData(pair(1), pair(2));
+    expect(data.isAuthCommitted).toBe(false);
+    await flow[action]();
+    await flow[action]();
+    expect(flow.state().phase).toBe('loading');
+    expect(flow.hasPending).toBe(true);
+    expect(api.previewInvitation).toHaveBeenCalledOnce();
+    expect(api.acceptInvitation).not.toHaveBeenCalled();
+    expect(api.declineInvitation).not.toHaveBeenCalled();
+
+    finish();
+    if (commit) await expect(rotating).resolves.toBe(true);
+    else await expect(rotating).rejects.toThrow('storage');
+    await tick();
+    expect(data.isAuthCommitted).toBe(true);
+    expect(api.previewInvitation).toHaveBeenCalledTimes(2);
+    expect(api.previewInvitation).toHaveBeenLastCalledWith({ invitationId: id });
+    expect(flow.state().phase).toBe('preview');
+    expect(api.acceptInvitation).not.toHaveBeenCalled();
+    expect(api.declineInvitation).not.toHaveBeenCalled();
+
+    api.acceptInvitation.mockResolvedValue({ logicalDeviceId: 'device-one', share: { state: 'active' } });
+    api.declineInvitation.mockResolvedValue({ state: 'declined' });
+    await flow[action]();
+    expect(api.acceptInvitation).toHaveBeenCalledTimes(action === 'accept' ? 1 : 0);
+    expect(api.declineInvitation).toHaveBeenCalledTimes(action === 'decline' ? 1 : 0);
+    expect(flow.state().phase).toBe(action === 'accept' ? 'accepted' : 'declined');
+    expect(flow.hasPending).toBe(false);
+  });
+
+  it.each(['accept', 'decline'] as const)('retains one in-flight %s and its result through in-session renewals', async action => {
+    const { data, pair, api, flow } = await directedPreview();
     let finish!: (value: unknown) => void;
     const call = action === 'accept' ? api.acceptInvitation : api.declineInvitation;
     call.mockReturnValue(new Promise(done => { finish = done; }));

@@ -192,11 +192,17 @@ export class DeviceV2ShareInvitationService {
     }
   }
 
+  // Rotation keeps the account and epoch. Until storage settles, resume only
+  // the preview and require a fresh decision, leaving in-flight writes alone.
+  private canDecide(): boolean {
+    return this.previewEpoch === this.data.sessionEpoch && !!this.data.auth?.uuid && this.data.isAuthCommitted;
+  }
+
   async accept(): Promise<void> {
     const view = this.state();
 
     if (view.phase !== 'preview' || view.preview?.state !== 'pending' || !this.reference) return;
-    if (this.previewEpoch !== this.data.sessionEpoch || !this.data.auth?.uuid) { await this.refresh(); return; }
+    if (!this.canDecide()) { await this.refresh(); return; }
 
     const reference = this.reference, epoch = this.data.sessionEpoch, generation = ++this.generation;
 
@@ -222,7 +228,7 @@ export class DeviceV2ShareInvitationService {
     const view = this.state();
 
     if (view.phase !== 'preview' || view.preview?.state !== 'pending' || !view.preview.targeted || !this.reference) return;
-    if (this.previewEpoch !== this.data.sessionEpoch || !this.data.auth?.uuid) { await this.refresh(); return; }
+    if (!this.canDecide()) { await this.refresh(); return; }
 
     const epoch = this.data.sessionEpoch, generation = ++this.generation;
 
