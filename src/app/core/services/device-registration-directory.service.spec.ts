@@ -8,6 +8,7 @@ import { DataService } from './data.service';
 import { DeviceRegistrationDirectoryService } from './device-registration-directory.service';
 import { DeviceblockListComponent } from '../../home/components/deviceblock-list/deviceblock-list';
 import { API } from '../../configs/api.config';
+import { GatewayHttpError } from '../model/response.model';
 import { bleControllerCredentialChanges, CapacitorBleControllerCredentialStore } from '../device-v2/ble-direct/credential-store';
 import { BleDirectCrypto } from '../device-v2/ble-direct/crypto';
 import { base64UrlEncode } from '../device-v2/ble-direct/wire';
@@ -497,6 +498,62 @@ describe('foreground Android lab registration directory', () => {
           expect(h.directory.project(h.data.device.list)).toEqual(h.data.device.list);
           expect(h.directory.alternate(cloud)).toBeUndefined();
         }
+      } finally { h.directory.ngOnDestroy(); }
+    });
+
+  it.each([ble, cloud])('keeps a separate verified pair when the gateway no longer sees %s', async missing => {
+    const h = fixture();
+    const otherBle = 'ble_' + base64UrlEncode(new Uint8Array(16).fill(3));
+    const otherCloud = 'device_22222222-2222-4222-8222-222222222222';
+    const list = [...ids, otherBle, otherCloud];
+    const rows = list.map(id => {
+      const wifi = id === cloud || id === otherCloud;
+      return { logicalDeviceId: id, name: id, tenantId: 'same', state: 'active',
+        deviceType: wifi ? 'diy' : 'ble', cloudEnabled: wifi, gatewayRouted: false,
+        cloudReachable: false, cloudLastSeenAt: null };
+    });
+    let absent = false;
+    h.get.mockImplementation(url => {
+      const id = url.split('/').at(-2)!;
+      if (absent && id === missing) return throwError(() => new GatewayHttpError({
+        httpStatus: 404, code: 'NOT_FOUND', message: 'Device access request failed',
+      }));
+      return of(response(id, ids.includes(id) ? {} : {
+        rootBindingId: base64UrlEncode(new Uint8Array(16).fill(4)), materialOwnerLogicalDeviceId: otherCloud,
+        sourceLogicalDeviceId: otherCloud, targetLogicalDeviceId: otherBle,
+        sourceProduct: 'cloud', targetProduct: 'ble_direct',
+      }));
+    });
+    try {
+      h.data.loadGatewayData({ id: 'owner' } as any, rows as any);
+      await h.refresh();
+      expect(h.directory.project(list)).toEqual([cloud, otherCloud]);
+      const old = h.directory.alternate(otherCloud);
+      // Another phone removed one registration after this inventory was read.
+      absent = true;
+      h.get.mockClear();
+      await h.refresh();
+      expect(h.directory.alternate(cloud)).toBeUndefined();
+      expect(h.directory.project(list)).toEqual([...ids, otherCloud]);
+      expect(h.directory.alternate(otherCloud)?.ble).toBe(otherBle);
+      expect(h.directory.alternate(otherCloud)).not.toBe(old);
+      expect(h.data.device.list).toEqual(list);
+      expect(h.get.mock.calls.filter(([url]) => url === API.DEVICE_V2.REGISTRATION_BINDING(missing))).toHaveLength(1);
+    } finally { h.directory.ngOnDestroy(); }
+  });
+
+  it.each([{ code: 'HTTP_404' }, { code: 'NOT_FOUND', retryAfterSeconds: 10 }])(
+    'stops discovery on a route 404 or a gateway backoff (%o)', async failure => {
+      const h = fixture(), other = 'device_33333333-3333-4333-8333-333333333333';
+      h.data.device.list.push(other);
+      h.data.device.dict[other] = { ...card(other), cloudEnabled: true };
+      h.get.mockReturnValueOnce(throwError(() => new GatewayHttpError({
+        httpStatus: 404, message: 'Not Found', ...failure,
+      })));
+      try {
+        await h.refresh();
+        expect(h.get).toHaveBeenCalledTimes(1);
+        expect(h.directory.alternate(cloud)).toBeUndefined();
       } finally { h.directory.ngOnDestroy(); }
     });
 

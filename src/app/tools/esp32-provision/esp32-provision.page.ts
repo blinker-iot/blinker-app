@@ -2596,19 +2596,35 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
     if ((transport === 'ble' || isolatedSoftApReconfiguration) && this.reconfigureTarget !== null && this.reconfigureContext
       && info.supportsAccessBootstrap && info.hasDeviceKey && info.hasAccessState
       && (!allocation || allocation.networkOnlyReconfiguration)) {
-      // An explicit network reset preserves the existing root. Do not resume a
-      // historical allocation/Admin checkpoint or access DeviceKey merely to change WiFi.
+      // Network-only: never resume CREATE/Bootstrap or retrieve a DeviceKey.
       const expected = allocationContext(this.reconfigureContext);
       if (isolatedSoftApReconfiguration) await this.accountStep(() => this.softApStages!.prepareCloud());
       else await this.accountStep(() => this.assertProvisioningCloudNetwork());
-      const resolved = (await this.accountStep(() => management.resolveDeviceInstanceV2(info.deviceInstanceId, 'cloud'))).data.device;
-      if (!resolved || !sameAllocationContext(expected, allocationContext(resolved))) {
+      const resolution = await this.accountStep(() => management.resolveDeviceInstanceV2(info.deviceInstanceId, 'cloud'));
+      const resolved = resolution.data.device;
+      let name: string;
+      if (resolved && sameAllocationContext(expected, allocationContext(resolved))) {
+        name = resolved.name;
+      } else if (resolved === null && resolution.status === 200 && resolution.data.wifiProvPending === 'wifi'
+        && resolution.data.wifiProvCreate === 'instance-v1' && expected.credentialVersion === 1 && info.accessEpoch === 1) {
+        // Before the first Cloud session the pending hint carries no identity.
+        // Require this phone's bound journal AND its acknowledged WiFiProv Admin.
+        const first = await this.accountStep(() => this.allocationStore.load(info.deviceInstanceId));
+        if (first?.wifiProvCreate !== 'instance-v1' || !first.context || first.wifiUnknown !== undefined
+          || !sameAllocationContext(expected, allocationContext(first.context))) {
+          throw new ProvisioningNotice('首次配网尚未确认，请用原手机和原账号核对原设备，勿重复添加。');
+        }
+        const ble = await this.accountStep(() => management.resolveDeviceInstanceV2(info.deviceInstanceId, 'ble_direct'));
+        if (ble.status !== 200 || ble.data.device !== null) throw new ProvisioningNotice('设备已有蓝牙接入记录，请先核对原设备。');
+        name = first.name;
+      } else {
         throw new ProvisioningNotice('扫描到的设备不是当前重新配网的原设备');
       }
-      const identity = await this.adminCoordinator(management).inspectExistingNetwork(expected, info);
+      const identity = await this.adminCoordinator(management).inspectExistingNetwork(expected, info,
+        resolved === null ? 'first-install' : 'resolved');
       this.rememberIdentity(identity, info);
       this.allocation!.networkOnlyReconfiguration = true;
-      this.blinkerDeviceName = resolved.name;
+      this.blinkerDeviceName = name;
       return;
     }
     if (allocation?.deviceKey === '') {
