@@ -197,6 +197,39 @@ describe('opening a linked 2.0 device from the home list', () => {
     expect(shell.originalDeviceHeader).toBe(false);
   });
 
+  it('keeps the current screen when an independent menu switch fails and lets the user retry', async () => {
+    const { root, child, detail, sendCommand, save } = await open(false);
+    detail.next({ status: 200, data: board('current') });
+    await vi.waitFor(() => expect(root.querySelector('[data-key="current"]')).toBeTruthy());
+    expect(child.canLinkHomeTheme).toBe(false);
+    const themes = TestBed.inject(LegacyDeviceThemeService);
+    const persist = vi.spyOn(themes, 'save').mockReturnValueOnce(false);
+    const editor = child.originalEditor;
+    root.querySelector<HTMLButtonElement>('.more')!.click();
+    const switchButton = () => root.querySelector<HTMLButtonElement>('.original-menu button.original-action');
+    await vi.waitFor(() => expect(switchButton()?.textContent).toContain('切换新版界面'));
+    switchButton()!.click();
+    await vi.waitFor(() => expect(root.querySelector('.original-menu [role="alert"]')?.textContent).toContain('未能保存主题'));
+    expect(persist).toHaveBeenCalledExactlyOnceWith(child.legacyRecord!, 'modern');
+    expect(child.originalEditor).toBe(editor);
+    expect(child.showOriginal).toBe(true);
+    expect(themes.read(source)).toBe('legacy');
+
+    switchButton()!.click();
+    await vi.waitFor(() => expect(root.querySelector('app-imported-layout')).toBeNull());
+    expect(themes.read(source)).toBe('modern');
+    expect(root.textContent).not.toContain('未能保存主题');
+    persist.mockReturnValueOnce(false);
+    expect(child.selectOriginalTheme()).toBe(false);
+    expect(child.showOriginal).toBe(false);
+    expect(themes.read(source)).toBe('modern');
+    expect(child.selectOriginalTheme()).toBe(true);
+    await vi.waitFor(() => expect(root.querySelector('[data-key="current"]')).toBeTruthy());
+    expect(themes.read(source)).toBe('legacy');
+    expect(sendCommand).not.toHaveBeenCalled();
+    expect(save).not.toHaveBeenCalled();
+  });
+
   it.each([false, true])('honors the saved modern theme with cached=%s', async cached => {
     const { root, shell, child, detail } = await open(cached, true);
     expect(shell.originalDeviceHeader).toBe(false);

@@ -1419,6 +1419,49 @@ describe('original Blinker document editing and safe endpoint binding', () => {
     expect(JSON.stringify(record)).toBe(raw);
   });
 
+  it.each(['manual', 'adopted'])('keeps the %s draft when a new linked layout arrives during AI preview', kind => {
+    const { page, record, data } = fixture();
+    const entries = originalAiArrangement([power], originalAiTiles([power]));
+    Object.assign(page, { devicePage: true, generationActive: true, generationScope: 'lamp-v1', endpoints: [power] });
+    page.edit();
+    if (kind === 'adopted') {
+      page.openStudio();
+      page.applyGenerated(page.studio!, entries);
+    }
+    page.cells[0].widget['t0'] = '保留此修改';
+    const draft = page.cells;
+    page.openStudio();
+    const pending = page.studio!;
+    expect(pending).toBeDefined();
+
+    page.layoutConflict = true;
+    page.applyGenerated(pending, entries);
+    expect(page.cells).toBe(draft);
+    page.ngOnChanges({ layoutConflict: {} as any });
+    expect(page.studio).toBeUndefined();
+    expect(page.canGenerate).toBe(false);
+    page.openStudio();
+    expect(page.studio).toBeUndefined();
+    page.applyGenerated(pending, entries);
+    page.save();
+    expect(page.editing).toBe(true);
+    expect(page.cells).toBe(draft);
+    expect(page.cells[0].widget['t0']).toBe('保留此修改');
+    expect(localStorage.getItem(originalDraftKey(record, data.auth)!)).toBeNull();
+
+    page.layoutConflict = false;
+    page.ngOnChanges({ layoutConflict: {} as any });
+    page.openStudio();
+    const fresh = page.studio!;
+    expect(fresh).toBeDefined();
+    page.applyGenerated(pending, entries);
+    expect(page.studio).toBe(fresh);
+    expect(page.cells).toBe(draft);
+    page.applyGenerated(fresh, entries);
+    expect(page.cells).not.toBe(draft);
+    expect(page.cells.map(c => c.widget.key)).toEqual(['power']);
+  });
+
   it('retires requests on backgrounding, permission, account and device changes, including already adopted edits', () => {
     const { page, data, record } = fixture();
     const entries = originalAiArrangement([power], originalAiTiles([power]));

@@ -35,6 +35,9 @@ export class OriginalAiStudioComponent implements OnChanges, OnDestroy {
   @Input() capabilityNames?: readonly CapabilityDisplayMetadata[];
   @Input({ required: true }) scopeKey = '';
   @Input() active = true;
+  // Switching formats keeps the proposal mounted, but only the visible
+  // studio should own a balance request.
+  @Input() previewVisible = true;
   @Input() backgrounded = false;
   @Input() offerApply = false;
   @Input() replacementWarning = '';
@@ -49,6 +52,7 @@ export class OriginalAiStudioComponent implements OnChanges, OnDestroy {
   @Input() deviceName = '';
   @Output() readonly accept = new EventEmitter<DraftEntry[]>();
   @Output() readonly closed = new EventEmitter<void>();
+  @Output() readonly previewChanged = new EventEmitter<void>();
 
   private readonly data = inject(DataService);
   private readonly service = inject(InterfaceGenerationService);
@@ -72,10 +76,12 @@ export class OriginalAiStudioComponent implements OnChanges, OnDestroy {
   confirmingReplacement?: DraftEntry[];
   get entries(): DraftEntry[] { return this.arrangement; }
   set entries(next: DraftEntry[]) {
+    const previous = this.arrangement;
     this.confirmingReplacement = undefined;
     this.arrangement = next;
     this.cells = next.map(cell);
     this.layoutRows = next.reduce((height, { widget }) => Math.max(height, widget.y + widget.rows), 0);
+    if (previous.length && previous !== next) this.previewChanged.emit();
   }
   values = new Map<string, unknown>();
   prompt = '';
@@ -84,7 +90,7 @@ export class OriginalAiStudioComponent implements OnChanges, OnDestroy {
   get renewing(): boolean { return this.active && !!this.paused; }
   get generated(): boolean { return this.entries !== this.basic; }
   get creditScope(): string | undefined {
-    return this.allowAi && this.active ? generationCreditScope(this.data) : undefined;
+    return this.previewVisible && this.allowAi && this.active ? generationCreditScope(this.data) : undefined;
   }
 
   // The local ids assigned to AI are positional. Retire a proposal if a

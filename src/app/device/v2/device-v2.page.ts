@@ -265,6 +265,7 @@ export class DeviceV2Page implements OnInit, OnChanges, OnDestroy {
   creatingOriginal = false;
   useModern = false;
   editingOriginal = false;
+  protected themeSaveFailed = false;
   protected pendingOriginal?: LegacyImportRecord;
 
   protected onOriginalEditingChange(editing: boolean): void {
@@ -311,6 +312,7 @@ export class DeviceV2Page implements OnInit, OnChanges, OnDestroy {
       || !!this.snapshot.accessInvalidated;
   }
   private restoreOriginalTheme(): void {
+    this.themeSaveFailed = false;
     const record = this.legacyRecord;
     this.savedCanvas = record && !this.hasOriginal && record.logicalDeviceId === this.logicalDeviceId
       && this.host.sessionVersion === this.linkedSession && this.legacyThemes?.hasLinkedCanvas?.(record) ? record : undefined;
@@ -349,7 +351,9 @@ export class DeviceV2Page implements OnInit, OnChanges, OnDestroy {
       ? scope === 'palette-applied' || this.themeLink!.selectDevice(mode === 'legacy' ? 'legacy' : this.layoutTheme ?? 'natural')
       : this.legacyRecord ? this.legacyThemes?.save(this.legacyRecord, mode) ?? false
         : this.legacyThemes?.saveNative(this.logicalDeviceId, mode) ?? false;
-    if (linked && !saved) return false;
+    this.themeSaveFailed = !saved && scope === 'picker';
+    // Only the independent first-device guide supports a temporary, unsaved selection.
+    if (!saved && (linked || scope !== 'guide')) return false;
     this.useModern = mode === 'modern';
     if (this.useModern) this.resetOriginalRead();
     this.creatingOriginal = !this.useModern && !this.hasOriginal;
@@ -1002,6 +1006,7 @@ export class DeviceV2Page implements OnInit, OnChanges, OnDestroy {
 
   private clearOriginal(): void {
     this.resetOriginalRead();
+    this.themeSaveFailed = false;
     this.openingLayout = undefined;
     this.legacyRecord = undefined;
     this.pendingOriginal = undefined;

@@ -78,6 +78,7 @@
         } @else {
           <span>{{ hasLegacyLayout(legacyRecord) ? '旧界面暂时无法读取，先显示新版界面。' : '已关联旧设备资料' }}</span>
         }
+        @if (themeSaveFailed) { <span role="alert">未能保存主题，请重试</span> }
         <a [routerLink]="legacyPath(legacyRecord)">查看旧设备资料</a>
       </section>
     }
@@ -126,6 +127,9 @@
           } @else { ({{ stateLabel }}) }
         </div>
         <button originalActions class="original-action" type="button" [disabled]="editingOriginal" (click)="selectModernTheme()">{{ canLinkHomeTheme ? '全部切换新版界面' : '切换新版界面' }}</button>
+        @if (themeSaveFailed) {
+          <p originalActions role="alert">未能保存主题，请重试</p>
+        }
         <button originalActions class="original-action" type="button" [disabled]="editingOriginal" (click)="legacyBoard.closeSettings(); themePickerRequested.emit()">设备主题</button>
         <a originalActions class="original-action" [routerLink]="['/device-manager', device.id || device.deviceName]">{{ canRevealAuthKey ? '设备设置与授权码' : '设备设置' }}</a>
         <div originalInfo class="original-links">

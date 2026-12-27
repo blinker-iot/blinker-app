@@ -360,7 +360,7 @@ export class ImportedLayoutComponent implements OnChanges, OnDestroy {
     if (this.editing && (this.shared || !this.editable || this.record.previewOnly)) this.cancel();
     if (this.generatedScope && this.generatedScope !== this.currentScope()) {
       this.cancel();
-    } else if (this.studio && (!this.generationActive || this.studio.scopeKey !== this.currentScope())) {
+    } else if (this.studio && (this.layoutConflict || !this.generationActive || this.studio.scopeKey !== this.currentScope())) {
       this.studio = undefined;
     } else if (this.studio && changes['endpoints']) {
       this.studio.endpoints = this.visibleEndpoints();
@@ -472,7 +472,8 @@ export class ImportedLayoutComponent implements OnChanges, OnDestroy {
   }
 
   get canGenerate(): boolean {
-    return this.generationActive && this.hasGenerationAccess() && !this.form && !this.choosingSkin
+    // A conflicting layout suspends replacement, without invalidating the draft already in the editor.
+    return !this.layoutConflict && this.generationActive && this.hasGenerationAccess() && !this.form && !this.choosingSkin
       && this.endpoints.some(field => !this.hiddenKeys.includes(field.key));
   }
 
@@ -536,7 +537,7 @@ export class ImportedLayoutComponent implements OnChanges, OnDestroy {
   }
 
   applyGenerated(request: StudioSession, entries: DraftEntry[]): void {
-    if (!request || this.studio !== request) return;
+    if (!request || this.studio !== request || this.layoutConflict) return;
     this.closeStudio(request);
     this.populateDraft(request.scopeKey, request.endpoints, entries);
   }
