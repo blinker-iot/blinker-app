@@ -87,7 +87,8 @@ export class DeviceTrendsPage implements OnDestroy {
     this.subscriptions.add(data.deviceDataLoader.subscribe(() => {
       if (this.visible && this.account && !this.available) {
         this.metadataDenied = true;
-        this.clear(); this.state.update(s => ({ ...s, error: '设备或访问权限已变化，请返回设备列表。' }));
+        this.clear(); this.readFailed = true;
+        this.state.update(s => ({ ...s, error: '设备或访问权限已变化，请返回设备列表。' }));
       }
     }));
   }
@@ -155,15 +156,30 @@ export class DeviceTrendsPage implements OnDestroy {
     return (field: { key: string; type: number }) => label(field.key, this.fieldLabel(field));
   }
   sampleLabelsFor(display: (field: { key: string; type: number }) => string) {
-    // Filters identify a key. Recorded series also include type, even for
-    // exact integers which only appear in the table and produce no curve.
+    // Filters identify a key. Series also identify a type and Manifest, even
+    // for exact integers that appear only in the table.
     const types = new Map<string, number | 'mixed'>();
-    for (const { key, type } of this.state().rows) {
+    const versions = new Map<string, Map<string, string>>();
+    const prefixes = new Map<string, number>();
+    for (const { key, type, manifestFingerprint } of this.state().rows) {
       if (!types.has(key)) types.set(key, type);
       else if (types.get(key) !== type) types.set(key, 'mixed');
+      const identity = `${type}:${key}`;
+      if (!versions.has(identity)) versions.set(identity, new Map<string, string>());
+      const labels = versions.get(identity)!;
+      if (labels.has(manifestFingerprint)) continue;
+      // Assign collision suffixes in page order so loading older pages never
+      // renumbers a version that is already visible.
+      const prefix = manifestFingerprint.slice(0, 8), token = `${prefix}:${identity}`;
+      const count = (prefixes.get(token) ?? 0) + 1;
+      prefixes.set(token, count);
+      labels.set(manifestFingerprint, count === 1 ? prefix : `${prefix}-${count}`);
     }
-    return (field: { key: string; type: number }) => types.get(field.key) === 'mixed'
-      ? `${display(field)} · ${SAMPLE_TYPES[field.type]}` : display(field);
+    return (field: Pick<PeriodicHistoryItem, 'key' | 'type' | 'manifestFingerprint'>) => {
+      const title = types.get(field.key) === 'mixed' ? `${display(field)} · ${SAMPLE_TYPES[field.type]}` : display(field);
+      const labels = versions.get(`${field.type}:${field.key}`)!;
+      return labels.size > 1 ? `${title} · 版本 ${labels.get(field.manifestFingerprint)}` : title;
+    };
   }
   utcDate(at: number): string { return new Date(at).toISOString(); }
   readonly reading = historyReading;
@@ -345,7 +361,8 @@ export class DeviceTrendsPage implements OnDestroy {
     } catch (error) {
       if (!this.current(request)) return;
       const denied = accessDenied(error);
-      if (denied) { this.metadataDenied = true; this.clear(); }
+      // Explicit denials wait for a manual read. Interrupted saves still reconcile on resume.
+      if (denied) { this.metadataDenied = true; this.clear(); this.readFailed = true; }
       this.state.update(s => ({ ...s, writeBlocked: true,
         error: error instanceof GatewayHttpError && error.httpStatus === 409
           ? '设置版本或设备能力已变化，请只读刷新后核对；旧版本禁止再次保存。'

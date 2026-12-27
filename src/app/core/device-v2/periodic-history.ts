@@ -128,15 +128,22 @@ export function parsePeriodicHistoryPage(value: unknown, id: string, input: Peri
 // than silently rounding it into a misleading curve; never bridge a gap/segment.
 export function periodicHistoryCurves(rows: PeriodicHistoryItem[]) {
   const groups = new Map<string, PeriodicHistoryItem[]>();
-  for (const row of rows.slice(0, PERIODIC_HISTORY_VIEW_LIMIT)) {
-    const identity = JSON.stringify([row.key, row.type]);
+  const samples = rows.slice(0, PERIODIC_HISTORY_VIEW_LIMIT).map(row => {
+    // Units are not archived. Never share an axis across Manifest versions.
+    const identity = JSON.stringify([row.key, row.type, row.manifestFingerprint]);
     if (!groups.has(identity)) groups.set(identity, []);
-    groups.get(identity)!.push(row);
+    return { row, values: groups.get(identity)! };
+  });
+  // Preserve first-seen chart order but split runs in insertion order. A→B→A
+  // must not reconnect the two A runs when B moves to its own chart.
+  const lastVersion = new Map<string, string>();
+  const starts = new Set<PeriodicHistoryItem>();
+  for (const { row, values } of samples.sort((a, b) => compareRecordIds(a.row.id, b.row.id))) {
+    if (lastVersion.get(row.key) !== row.manifestFingerprint) starts.add(row);
+    lastVersion.set(row.key, row.manifestFingerprint);
+    values.push(row);
   }
   return [...groups.values()].flatMap(values => {
-    // The server clock can move backwards. Preserve insertion order for gaps
-    // and use receipt times only for the axis and continuity checks.
-    values.sort((a, b) => compareRecordIds(a.id, b.id));
     const numbers = values.map(row => row.state.value)
       .filter((value): value is number => typeof value === 'number' && Number.isFinite(value));
     if (!numbers.length) return [];
@@ -157,13 +164,14 @@ export function periodicHistoryCurves(rows: PeriodicHistoryItem[]) {
       }
       const x = 4 + (row.receivedAt - from) / span * 292;
       const y = height === 0 ? 50 : 96 - (value / scale - low) / height * 92;
-      const continuous = previous && previous.segmentId === row.segmentId && previous.policyRevision === row.policyRevision
-        && previous.manifestFingerprint === row.manifestFingerprint && previous.receivedAt < row.receivedAt
+      const continuous = previous && !starts.has(row) && previous.segmentId === row.segmentId
+        && previous.policyRevision === row.policyRevision && previous.receivedAt < row.receivedAt
         && row.receivedAt - previous.receivedAt <= Math.max(180000, row.effectiveIntervalMs * 3);
       if (continuous) paths[paths.length - 1] += ` L${x},${y}`;
       else paths.push(`M${x},${y}`);
       dots.push({ x, y }); previous = row;
     }
-    return { key: values[0].key, type: values[0].type, paths, dots, from, to, min, max };
+    const { key, type, manifestFingerprint } = values[0];
+    return { key, type, manifestFingerprint, paths, dots, from, to, min, max };
   });
 }

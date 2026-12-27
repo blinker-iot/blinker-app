@@ -243,6 +243,32 @@ describe('Online trends page lifecycle and save confirmation', () => {
     await f.instance.refresh(); expect(f.instance.deviceName).toBe('客厅环境');
     f.instance.ngOnDestroy();
   });
+  it.each([403, 404, 'catalog'] as const)('requires explicit refresh after %s access loss even on foreground', async reason => {
+    const f = await opened();
+    try {
+      f.instance.changeKey('reading'); await settled(f.instance);
+      if (reason === 'catalog') {
+        f.device.config.disabled = true; f.data.deviceDataLoader.next(true);
+        f.device.config.disabled = false; f.data.deviceDataLoader.next(true);
+      } else {
+        draft(f);
+        f.history.save.mockRejectedValueOnce(new GatewayHttpError({ httpStatus: reason, code: 'DENIED', message: 'denied' }));
+        await f.instance.save();
+      }
+      const error = f.instance.state().error;
+      expect(error).toContain('权限');
+      f.visibility.active.next(false); f.visibility.active.next(true); await settled(f.instance);
+      expect(f.instance.canQuery).toBe(true);
+      expect(f.history.detail).toHaveBeenCalledTimes(2); expect(f.history.read).toHaveBeenCalledTimes(2);
+      expect(f.instance.state()).toMatchObject({ error, detail: null, rows: [], key: '', to: 0 });
+      expect(f.instance.canFilter).toBe(false); expect(f.instance.canSave).toBe(false);
+      await f.instance.refresh();
+      expect(f.history.detail).toHaveBeenCalledTimes(3); expect(f.history.read).toHaveBeenCalledTimes(3);
+      expect(f.history.read.mock.calls[2][1].key).toBeUndefined();
+      expect(f.instance.canFilter).toBe(true); expect(f.instance.state().error).toBe('');
+      expect(f.history.save).toHaveBeenCalledTimes(reason === 'catalog' ? 0 : 1);
+    } finally { f.instance.ngOnDestroy(); }
+  });
   it('keeps shares read-only even if cached ownership or the server hint disagrees', async () => {
     const f = await opened(); f.device.config.isShared = true; draft(f); await f.instance.save();
     expect(f.instance.canQuery).toBe(true); expect(f.instance.canConfigure).toBe(false); expect(f.history.save).not.toHaveBeenCalled();

@@ -108,7 +108,7 @@
     @if (state().rows.length && !series.length) {
       <p class="surface-card exact-only" role="status">已有归档样本。当前读数均为超出安全精度的大整数，以下仅显示原值，不绘制曲线。</p>
     }
-    @for (curve of series; track curve.key + ':' + curve.type) {
+    @for (curve of series; track curve.key + ':' + curve.type + ':' + curve.manifestFingerprint) {
       <section class="surface-card chart-card" aria-label="有界接收时间曲线">
         @let title = sampleLabel(curve);
         <h2>{{ title }}</h2><small>{{ reading(curve.type, curve.min) }} ～ {{ reading(curve.type, curve.max) }} · 已读取 {{ curve.dots.length }} 个点</small>

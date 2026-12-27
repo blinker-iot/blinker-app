@@ -66,6 +66,29 @@ describe('Online periodic history bounded contract', () => {
     const value = page([{ ...row(), ...patch }]); delete (value as any).limit;
     expect(() => parsePeriodicHistoryPage(value, id, { ...query, key: 'reading' })).toThrow();
   });
+  it('keeps the same key and numeric type on separate scales across Manifest versions', () => {
+    const old = hash.slice(0, 63) + 'b';
+    const source = page([
+      { ...row(2, 61000), policyRevision: 2, state: { type: 2, cbor: 'GEQ', value: 68 } },
+      { ...row(1, 1000), manifestFingerprint: old, state: { type: 2, cbor: 'FA', value: 20 } },
+    ]);
+    delete (source as any).limit;
+    const samples = parsePeriodicHistoryPage(source, id, { ...query, key: 'reading' }).items;
+    expect(periodicHistoryCurves(samples)).toMatchObject([
+      { key: 'reading', type: 2, manifestFingerprint: hash, min: 68, max: 68, paths: ['M4,50'] },
+      { key: 'reading', type: 2, manifestFingerprint: old, min: 20, max: 20, paths: ['M4,50'] },
+    ]);
+    expect(samples.map(s => s.state.value)).toEqual([68, 20]);
+  });
+  it('never joins the two occurrences of an earlier Manifest through an intervening version', () => {
+    const samples = [row(3, 121000), { ...row(2, 61000), manifestFingerprint: 'b'.repeat(64) }, row(1, 1000)];
+    for (const records of [samples, [...samples].reverse()]) {
+      expect(periodicHistoryCurves(records)).toMatchObject([
+        { manifestFingerprint: hash, paths: ['M4,50', 'M296,50'] },
+        { manifestFingerprint: 'b'.repeat(64), paths: ['M4,50'] },
+      ]);
+    }
+  });
   it('breaks the affected line at an exact integer without breaking another field', () => {
     const samples = [
       { ...row(5, 130000), state: { type: 2, cbor: 'Ag', value: 2 } },

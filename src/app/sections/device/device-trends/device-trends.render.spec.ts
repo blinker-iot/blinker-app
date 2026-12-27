@@ -346,6 +346,44 @@ describe('Online trends production template', () => {
     expect(f.history.read.mock.calls.at(-1)![1].key).toBe('retired');
     expect(f.history.save).not.toHaveBeenCalled();
   });
+  it('distinguishes versions even on a short fingerprint collision without changing the key filter', async () => {
+    const f = await render();
+    const sample = f.page.state().rows[0];
+    const older = { ...sample, id: '99', receivedAt: sample.receivedAt - 60000,
+      manifestFingerprint: hash.slice(0, 63) + 'b', state: { type: 2, cbor: 'FA', value: 20 } };
+    const current = { ...sample, state: { type: 2, cbor: 'GEQ', value: 68 } };
+    f.page.state.update(s => ({ ...s, rows: [current, older] }));
+    await f.fixture.whenStable();
+    const titles = ['数值别名 · 版本 aaaaaaaa', '数值别名 · 版本 aaaaaaaa-2'];
+    for (const selector of ['.chart-card h2', '.history-main strong']) {
+      expect([...f.element.querySelectorAll(selector)].map(el => el.textContent)).toEqual(titles);
+    }
+    expect([...f.element.querySelectorAll('.chart-card svg')].map(el => el.getAttribute('aria-label')))
+      .toEqual(titles.map(title => title + '服务器接收时间趋势'));
+    expect([...f.element.querySelectorAll('.history-main span')].map(el => el.textContent)).toEqual(['68', '20']);
+    const filter = f.element.querySelector<HTMLSelectElement>('.query-form select:not(.window-width)')!;
+    expect([...filter.options].filter(o => o.value === 'reading').map(o => o.textContent)).toEqual(['数值别名']);
+    expect(f.history.read).toHaveBeenCalledTimes(1);
+    filter.value = 'reading'; filter.dispatchEvent(new Event('change', { bubbles: true }));
+    await f.fixture.whenStable();
+    expect(f.history.read).toHaveBeenCalledTimes(2);
+    expect(f.history.read.mock.calls.at(-1)![1].key).toBe('reading');
+    expect(f.element.querySelector('.chart-card h2')?.textContent).toBe('数值别名');
+    expect(f.history.save).not.toHaveBeenCalled();
+  });
+  it('labels a version with only exact integers without borrowing the numeric chart from another version', async () => {
+    const f = await render(), sample = f.page.state().rows[0];
+    const old = { ...sample, id: '99', manifestFingerprint: 'b'.repeat(64),
+      state: { type: 2, cbor: 'G___________', encoding: 'uint64' as const, value: '18446744073709551615' } };
+    f.page.state.update(s => ({ ...s, rows: [sample, old] }));
+    await f.fixture.whenStable();
+    expect([...f.element.querySelectorAll('.history-main strong')].map(el => el.textContent))
+      .toEqual(['数值别名 · 版本 aaaaaaaa', '数值别名 · 版本 bbbbbbbb']);
+    expect(f.element.querySelectorAll('.chart-card')).toHaveLength(1);
+    expect(f.element.querySelector('.chart-card h2')?.textContent).toBe('数值别名 · 版本 aaaaaaaa');
+    expect(f.element.querySelectorAll('.history-main span')[1].textContent).toBe(old.state.value);
+    expect(f.history.save).not.toHaveBeenCalled();
+  });
   it('includes table-only types in conflicts and drops suffixes after a single-type refresh', async () => {
     const f = await render();
     const sample = f.page.state().rows[0];
