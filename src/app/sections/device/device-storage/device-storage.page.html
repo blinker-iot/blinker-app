@@ -63,7 +63,7 @@
               <small class="event-label">{{ row.event === 'baseline' ? '状态基线（不是操作）' : '状态变化' }} · {{ typeLabel(row) }}</small>
               <details>
                 <summary>记录详情</summary>
-                @if (blank) { <small>原文（转义显示）<code>{{ row.state.value | json }}</code></small> }
+                @if (blank) { <small>原文（转义显示）<code>{{ escapedBlankText(row) }}</code></small> }
                 <small>{{ row.key }} · 状态修订 {{ row.revision }}<br />Manifest {{ row.manifestFingerprint }}</small>
               </details>
             </article>

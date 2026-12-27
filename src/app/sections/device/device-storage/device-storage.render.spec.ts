@@ -130,6 +130,32 @@ describe('State history production template and read API', () => {
       .toEqual(fields.slice(0, 3).map(([value]) => JSON.stringify(value)));
     expect([...f.element.querySelectorAll('.history-main span')].map(el => el.textContent)).toEqual(['空文本', ' x ']);
   });
+  it('makes zero-width and control-only text legible without stripping joined emoji or HTML-like text', async () => {
+    const f = await render();
+    // NUL is rejected by the wire codec. Other C0 controls can reach the view.
+    const hidden = ['\u200b', '\u200d', '\u2060', ' \u200c\t\u200d', '\u0001\u001b', '\ufeff', '\u007f\u0085'];
+    const visible = ['👩🏽‍🔬e\u0301', 'a\u200bb', '仅含不可见字符', '<b>x</b>'];
+    const values = [...hidden, '\u3000\n', ...visible];
+    f.http.get.mockImplementationOnce((url: string) => {
+      const row = response(url).body.detail.items[0];
+      return of(response(url, values.map((value, i) => {
+        const bytes = new TextEncoder().encode(value);
+        const cbor = btoa(String.fromCharCode(0x60 + bytes.length, ...bytes))
+          .replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+        return { ...row, id: String(100 - i), key: 'note', type: 5, state: { type: 5, value, cbor } };
+      })));
+    });
+    await f.page.refresh(); await f.fixture.whenStable();
+    expect(f.page.state().rows.map(row => row.state.value)).toEqual(values);
+    expect([...f.element.querySelectorAll('.blank-text')].map(el => el.textContent))
+      .toEqual([...hidden.map(() => '仅含不可见字符'), '仅含空白']);
+    const escaped = [...f.element.querySelectorAll('.history-row code')].map(el => el.textContent!);
+    expect(escaped).toEqual(['"\\u200b"', '"\\u200d"', '"\\u2060"', '" \\u200c\\t\\u200d"',
+      '"\\u0001\\u001b"', '"\\ufeff"', '"\\u007f\\u0085"', '"\\u3000\\n"']);
+    expect(escaped.map(value => JSON.parse(value))).toEqual(values.slice(0, escaped.length));
+    expect([...f.element.querySelectorAll('.history-main span')].map(el => el.textContent)).toEqual(visible);
+    expect(f.element.querySelector('.history-main b')).toBeNull();
+  });
   it('disambiguates equal aliases in the picker and rows without querying the decorated text', async () => {
     const f = await render();
     const fields = f.data.device.dict[id].displayMetadata.capabilities;

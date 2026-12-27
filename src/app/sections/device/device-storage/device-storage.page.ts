@@ -139,8 +139,16 @@ export class DeviceStoragePage implements OnDestroy {
   typeLabel(row: StateHistoryItem): string { return TYPE_LABELS[row.type]; }
   blankTextLabel(row: StateHistoryItem): string {
     const value = row.state.value;
-    if (row.type !== 5 || typeof value !== 'string' || value.trim().length) return '';
-    return value.length ? '仅含空白' : '空文本';
+    if (row.type !== 5 || typeof value !== 'string') return '';
+    if (!value) return '空文本';
+    // Test the entire string. Never remove joiners from text or composed emoji.
+    if (!/^[\s\x01-\x1f\x7f-\x9f\u200b-\u200d\u2060]+$/.test(value)) return '';
+    return !value.trim() && !value.includes('\ufeff') ? '仅含空白' : '仅含不可见字符';
+  }
+  escapedBlankText(row: StateHistoryItem): string {
+    // JSON escapes C0 controls but leaves zero-width and non-ASCII spaces invisible.
+    return JSON.stringify(row.state.value ?? '').replace(/[^\x20-\x7e]/g,
+      char => '\\u' + char.charCodeAt(0).toString(16).padStart(4, '0'));
   }
   utcDate(at: number): string { return new Date(at).toISOString(); }
   localText(at: number): string { return historyLocalText(at); }
