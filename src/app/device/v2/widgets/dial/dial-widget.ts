@@ -54,9 +54,15 @@ export class DialWidgetComponent extends RangeWidgetBase {
     });
   }
 
+  protected override resetInput(): void {
+    this.pointerId = undefined;
+    super.resetInput();
+  }
+
   turnStart(event: PointerEvent): void {
-    if (this.card.disabled || this.dragging) return;
-    (event.currentTarget as Element).setPointerCapture(event.pointerId);
+    if (this.rangeBlocked || this.dragging) return;
+    try { (event.currentTarget as Element).setPointerCapture(event.pointerId); }
+    catch { return; }
     this.dragging = true;
     this.pointerId = event.pointerId;
     this.startValue = this.value;

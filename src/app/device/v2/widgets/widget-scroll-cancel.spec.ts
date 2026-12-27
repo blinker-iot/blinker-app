@@ -194,6 +194,85 @@ describe('QA5 scroll cancellation preserves explicit control actions', () => {
     expect(action).toHaveBeenCalledExactlyOnceWith({ kind: 'range', value: 80 });
   });
 
+  it.each(['stepper', 'dial'] as const)('steps %s once for the owner or a non-pointer click', kind => {
+    vi.useFakeTimers();
+    const { fixture, action, card } = setup(kind);
+    const plus = target(fixture.nativeElement.querySelector('button[aria-label="增加"],button[aria-label="升高"]'));
+    const minus: HTMLButtonElement = fixture.nativeElement.querySelector('button[aria-label="减少"],button[aria-label="降低"]');
+    pointer(plus, 'pointerdown');
+    pointer(plus, 'pointerdown', 20, 50, 8);
+    for (const type of ['pointerup', 'pointercancel', 'lostpointercapture']) pointer(plus, type, 20, 50, 8);
+    minus.click();
+    expect(action).not.toHaveBeenCalled();
+    vi.advanceTimersByTime(410);
+    pointer(plus, 'pointerup');
+    pointer(plus, 'lostpointercapture');
+    plus.dispatchEvent(new MouseEvent('click', { bubbles: true, detail: 1 }));
+    plus.dispatchEvent(Object.assign(new MouseEvent('click', { bubbles: true }), { pointerType: 'touch' }));
+    expect(action).toHaveBeenCalledExactlyOnceWith({ kind: 'range', value: 42 });
+    minus.click();
+    expect(action).toHaveBeenNthCalledWith(2, { kind: 'range', value: 41 });
+    plus.dispatchEvent(new MouseEvent('click', { bubbles: true, detail: 0 }));
+    expect(action).toHaveBeenNthCalledWith(3, { kind: 'range', value: 42 });
+    for (const blocked of [{ disabled: true }, { controlAvailable: false }]) {
+      fixture.componentRef.setInput('card', { ...card, ...blocked });
+      fixture.detectChanges();
+      expect(plus.hasAttribute('disabled')).toBe(true);
+      plus.dispatchEvent(new MouseEvent('click', { detail: 0 }));
+      pointer(plus, 'pointerdown');
+      pointer(plus, 'pointerup');
+    }
+    expect(action).toHaveBeenCalledTimes(3);
+  });
+
+  it('drops an old dial turn before a fresh button repeat and cancels a lost repeat', () => {
+    vi.useFakeTimers();
+    const { fixture, action, card } = setup('dial');
+    const arc = target(fixture.nativeElement.querySelector('.dl-svg'));
+    const plus = target(fixture.nativeElement.querySelector('button[aria-label="升高"]'));
+    pointer(arc, 'pointerdown', 20);
+    fixture.componentRef.setInput('card', { ...card, controlScope: 'other' });
+    fixture.detectChanges();
+    pointer(plus, 'pointerdown', 20, 50, 8);
+    pointer(arc, 'pointermove', 95);
+    pointer(arc, 'pointerup', 95);
+    expect(action).not.toHaveBeenCalled();
+    expect((fixture.componentInstance as DialWidgetComponent).value).toBe(41);
+    pointer(plus, 'lostpointercapture', 20, 50, 8);
+    vi.advanceTimersByTime(1000);
+    pointer(plus, 'pointerup', 20, 50, 8);
+    expect(action).not.toHaveBeenCalled();
+    expect((fixture.componentInstance as DialWidgetComponent).value).toBe(40);
+  });
+
+  it.each(['lost', 'offline', 'disabled', 'rebound'] as const)('retires a %s slide before the next gesture', reason => {
+    const { fixture, action, card } = setup('slide');
+    const knob = target(fixture.nativeElement.querySelector('.slide-knob'));
+    knob.parentElement!.style.paddingLeft = '4px';
+    Object.defineProperty(knob.parentElement, 'clientWidth', { value: 200 });
+    Object.defineProperty(knob, 'offsetWidth', { value: 48 });
+    const component = fixture.componentInstance as SlideWidgetComponent;
+    pointer(knob, 'pointerdown', 20);
+    pointer(knob, 'pointermove', 190);
+    pointer(knob, 'lostpointercapture', 190, 50, 8);
+    expect(component.position()).toBe(1);
+    if (reason === 'lost') pointer(knob, 'lostpointercapture');
+    else {
+      fixture.componentRef.setInput('card', { ...card, disabled: reason === 'disabled',
+        controlAvailable: reason !== 'offline', controlScope: reason === 'rebound' ? 'other' : undefined });
+      fixture.detectChanges();
+      fixture.componentRef.setInput('card', card);
+      fixture.detectChanges();
+    }
+    expect(component.position()).toBeNull();
+    pointer(knob, 'pointerdown', 20, 50, 8);
+    pointer(knob, 'pointermove', 190, 50, 8);
+    pointer(knob, 'pointerup', 190);
+    expect(action).not.toHaveBeenCalled();
+    pointer(knob, 'pointerup', 190, 50, 8);
+    expect(action).toHaveBeenCalledExactlyOnceWith({ kind: 'toggle', value: true });
+  });
+
   it.each(['stepper', 'dial'] as const)('cancels %s repeat without submission, late ticks or lost ownership', kind => {
     vi.useFakeTimers();
     const { fixture, action } = setup(kind);
@@ -222,6 +301,43 @@ describe('QA5 scroll cancellation preserves explicit control actions', () => {
       ? [[expect.objectContaining({ kind: 'toggle', value: true, hold: expect.objectContaining({ phase: 'press' }) })],
         [expect.objectContaining({ kind: 'toggle', value: false, hold: expect.objectContaining({ phase: 'release' }) })]]
       : [[{ kind: 'select', value: '前进' }], [{ kind: 'select', value: '停止' }]]);
+  });
+
+  it('only stops a momentary direction for the owning pointer, including while its press is pending', () => {
+    const { fixture, action, card } = setup('dpad');
+    const up = target(fixture.nativeElement.querySelector('.dp-key.up'));
+    pointer(up, 'pointerdown');
+    pointer(up, 'pointerdown', 20, 50, 8);
+    fixture.componentRef.setInput('card', { ...card, disabled: true, controlAvailable: true });
+    fixture.detectChanges();
+    for (const type of ['pointerup', 'pointercancel', 'lostpointercapture']) pointer(up, type, 20, 50, 8);
+    expect(action).toHaveBeenCalledExactlyOnceWith({ kind: 'select', value: '前进' });
+    pointer(up, 'lostpointercapture');
+    pointer(up, 'pointerup');
+    fixture.destroy();
+    expect(action).toHaveBeenCalledTimes(2);
+    expect(action).toHaveBeenLastCalledWith({ kind: 'select', value: '停止' });
+  });
+
+  it.each(['offline', 'device'] as const)('never sends a stale direction after %s', reason => {
+    const { fixture, action, card } = setup('dpad');
+    const up = target(fixture.nativeElement.querySelector('.dp-key.up'));
+    pointer(up, 'pointerdown');
+    fixture.componentRef.setInput('card', { ...card, controlAvailable: reason !== 'offline',
+      controlScope: reason === 'device' ? 'other' : undefined });
+    fixture.detectChanges();
+    if (reason === 'offline') {
+      pointer(up, 'pointerdown', 20, 50, 8);
+      fixture.nativeElement.querySelector('.dp-key.center').click();
+      fixture.componentRef.setInput('card', card);
+      fixture.detectChanges();
+    }
+    pointer(up, 'pointerup');
+    expect(action).toHaveBeenCalledExactlyOnceWith({ kind: 'select', value: '前进' });
+    pointer(up, 'pointerdown', 20, 50, 9);
+    fixture.destroy();
+    expect(action).toHaveBeenCalledTimes(3);
+    expect(action).toHaveBeenLastCalledWith({ kind: 'select', value: '停止' });
   });
 
   it('preserves an action-stepper draft when the next press becomes a scroll', () => {

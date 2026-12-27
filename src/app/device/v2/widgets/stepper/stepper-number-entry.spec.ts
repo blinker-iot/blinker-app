@@ -146,6 +146,33 @@ describe('stepper native numeric entry', () => {
     t.send(); expect(t.act).toHaveBeenCalledExactlyOnceWith({ kind: 'range', value: 70 });
   });
 
+  it.each(['property', 'action'] as const)('steps a focused %s draft once on assistive activation', role => {
+    const t = create(role);
+    t.focus(); t.type('72');
+    const less: HTMLButtonElement = t.fixture.nativeElement.querySelector('button[aria-label="减少"]');
+    less.click();
+    t.blur();
+    expect(t.component.value).toBe(71);
+    if (role === 'action') {
+      expect(t.act).not.toHaveBeenCalled();
+      t.send();
+    }
+    expect(t.act).toHaveBeenCalledExactlyOnceWith({ kind: 'range', value: 71 });
+  });
+
+  it('does not use a stale value for a click during composition or an invalid edit', () => {
+    const t = create();
+    const more: HTMLButtonElement = t.fixture.nativeElement.querySelector('button[aria-label="增加"]');
+    t.focus(); t.type('54');
+    t.input.dispatchEvent(new Event('compositionstart'));
+    more.click();
+    t.input.dispatchEvent(new Event('compositionend'));
+    t.type('101');
+    more.click();
+    expect(t.component.numberInvalid).toBe(true);
+    expect(t.act).not.toHaveBeenCalled();
+  });
+
   it('restores the original value if a typed step is cancelled by scrolling', () => {
     const t = create();
     t.focus(); t.type('74'); t.step('pointerdown'); t.blur(); t.step('pointercancel');

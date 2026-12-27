@@ -86,25 +86,37 @@ export class StepperWidgetComponent extends RangeWidgetBase implements OnDestroy
     return this.numberEditing && this.numberDraft !== this.numberStart ? this.parsedDraft ?? this.value : this.value;
   }
 
+  // Use the live draft as the starting point without submitting it first.
+  private takeStepBase(): number | undefined {
+    if (!this.numberEditing) return this.value;
+    const input = this.numberInput?.nativeElement;
+    if (!input || this.numberComposing) return undefined;
+    if (this.parsedDraft === undefined) {
+      this.finishNumber(input, true);
+      return undefined;
+    }
+    const base = this.stepBase;
+    this.cancelNumber(input, true);
+    return base;
+  }
+
+  override nudge(direction: number): void {
+    if (this.inputBlocked || this.dragging) return;
+    const base = this.takeStepBase();
+    if (base !== undefined) this.commit(base + direction * this.step);
+  }
+
   override repeatStart(event: PointerEvent, direction: number, hold = true): void {
     if (this.inputBlocked || this.dragging) return;
     if (!this.numberEditing) return super.repeatStart(event, direction, hold);
 
-    // Pointerdown precedes input blur. Consume the edit as the starting
-    // point of this gesture, without first submitting the unstepped value.
     event.preventDefault();
-    const input = this.numberInput?.nativeElement;
-    if (!input || this.numberComposing) return;
-    if (this.parsedDraft === undefined) {
-      this.finishNumber(input, true);
-      return;
-    }
-    const base = this.stepBase;
-    this.cancelNumber(input, true);
+    const base = this.takeStepBase();
+    if (base === undefined) return;
     // Capture the pre-edit value for cancellation and keep all subsequent
     // repeats at one step, even when the typed value was far away.
     super.repeatStart(event, direction, hold);
-    this.preview(base + direction * this.step);
+    if (this.dragging) this.preview(base + direction * this.step);
   }
 
   beginNumber(input: HTMLInputElement): void {

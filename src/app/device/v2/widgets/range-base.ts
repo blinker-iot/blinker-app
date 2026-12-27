@@ -48,7 +48,7 @@ export abstract class RangeWidgetBase extends WidgetBase implements OnChanges, O
     return present(this.displayedValue, { decimals, ...this.options }, this.card.field);
   }
 
-  private get rangeBlocked(): boolean {
+  protected get rangeBlocked(): boolean {
     return this.card.disabled || this.card.controlAvailable === false;
   }
 
@@ -95,6 +95,14 @@ export abstract class RangeWidgetBase extends WidgetBase implements OnChanges, O
 
   nudge(direction: number): void {
     this.commit(this.value + direction * this.step);
+  }
+
+  // Native button activation by keyboard or accessibility has no pointer.
+  // A physical press has already taken its step through repeatStart/Stop.
+  stepClick(event: MouseEvent, direction: number): void {
+    if (event.detail !== 0 || ('pointerType' in event && event.pointerType)
+      || this.dragging || this.rangeBlocked || (event.currentTarget as HTMLButtonElement).disabled) return;
+    this.nudge(direction);
   }
 
   key(event: KeyboardEvent): void {
@@ -172,7 +180,8 @@ export abstract class RangeWidgetBase extends WidgetBase implements OnChanges, O
   repeatStart(event: PointerEvent, direction: number, hold = true): void {
     if (this.rangeBlocked || this.dragging) return;
 
-    (event.currentTarget as HTMLElement).setPointerCapture(event.pointerId);
+    try { (event.currentTarget as HTMLElement).setPointerCapture(event.pointerId); }
+    catch { return; }
 
     this.dragging = true;
     this.repeater = { pointerId: event.pointerId, start: this.value, startLocal: this.local() };
