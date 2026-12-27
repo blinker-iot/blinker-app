@@ -71,6 +71,7 @@ export class MessagePage implements OnInit, DoCheck, OnDestroy {
   private expiryTimer?: ReturnType<typeof setTimeout>;
   private expiryChecked = false;
   private expiryRecovery?: Subscription;
+  private expiryRecoveryDue = false;
   readonly expiryUnconfirmed = signal(false);
   private readonly expiryCheck = signal<{ item: MessageItem } | null>(null);
   private destroyed = false;
@@ -99,6 +100,7 @@ export class MessagePage implements OnInit, DoCheck, OnDestroy {
   set detailItem(item: MessageItem | null) {
     this.cancelExpiry();
     this.expiryRecovery?.unsubscribe();
+    this.expiryRecoveryDue = false;
     this.expiryUnconfirmed.set(false);
     this.expiryChecked = false;
     this.currentDetail.set(item);
@@ -325,7 +327,18 @@ export class MessagePage implements OnInit, DoCheck, OnDestroy {
     if (!item || !this.expiryUnconfirmed() || !this.foreground || !this.visible || this.destroyed ||
         this.detailLoading || this.openingInvitation || (this.routeMessageId && this.routeMessageId !== item.id)) return;
     this.expiryRecovery?.unsubscribe();
+    this.expiryRecoveryDue = false;
     void this.checkExpiry(item, this.detailRequestId, this.detailEpoch);
+  }
+
+  private awaitExpiryRefresh(): void {
+    const item = this.detailItem;
+    if (!item || !this.expiryRecoveryDue || !this.visible || this.destroyed) return;
+    const request = this.detailRequestId, epoch = this.detailEpoch;
+    this.expiryRecovery?.unsubscribe();
+    this.expiryRecovery = this.messageService.inboxRefreshed$.pipe(take(1)).subscribe(() => {
+      if (this.currentRequest(request, epoch) && this.detailItem === item) this.retryExpiry();
+    });
   }
 
   private async checkExpiry(item: MessageItem, request: number, epoch: number): Promise<void> {
@@ -344,9 +357,8 @@ export class MessagePage implements OnInit, DoCheck, OnDestroy {
     if (missing === null && !retry) {
       // Share one recovery opportunity across resume, push and manual list
       // refresh. Subsequent failures leave only the explicit read-only check.
-      this.expiryRecovery = this.messageService.inboxRefreshed$.pipe(take(1)).subscribe(() => {
-        if (this.currentRequest(request, epoch) && this.detailItem === item) this.retryExpiry();
-      });
+      this.expiryRecoveryDue = true;
+      this.awaitExpiryRefresh();
     }
     if (!missing || (this.routeMessageId && this.routeMessageId !== item.id)) return;
     this.closeDetail();
@@ -455,6 +467,9 @@ export class MessagePage implements OnInit, DoCheck, OnDestroy {
     const link = this.linkOnEnter === this.detailRequestId ? this.currentLink : null;
     this.linkOnEnter = undefined;
     if (link) void this.openMessageById(link);
+    // A retained view dropped its subscription on leave. Only rebind the
+    // same detail's unused opportunity, never re-arm a dispatched retry.
+    else if (this.expiryRecoveryDue) this.awaitExpiryRefresh();
     else this.scheduleExpiry();
     const refresh = this.refreshOnEnter;
     this.refreshOnEnter = true;

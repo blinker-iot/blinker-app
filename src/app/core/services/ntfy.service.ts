@@ -19,6 +19,7 @@ import { AuthSessionScope, captureAuthSessionScope, getAuthSessionBinding, isAut
 import { DataService } from './data.service';
 import { normalizeMessageId } from './message-deep-link';
 import { recoverAndroidAlarm } from './android-alarm-recovery';
+import { listenForAlarmPreviews, previewAndroidAlarm, previewCard } from './android-alarm-preview';
 import { androidMessageAlerts } from './android-message-alerts';
 
 type InstallationState =
@@ -140,6 +141,7 @@ export class NtfyService {
   private interruptedStream: { credentials: NtfyCredentials; epoch: number } | null = null;
   private opening: { revision: number; epoch: number; credentials: NtfyCredentials; ids: Set<string>; recheck: boolean; wasLive: boolean } | null = null;
   private readonly tapReads = new Set<TapRead>();
+  private readonly previewTickets = new Set<string>();
   private alarmCheckRevision?: number;
   private tapReadSequence = 0;
   private lastDeliveredTap = 0;
@@ -247,6 +249,14 @@ export class NtfyService {
           if (listening) this.nativeStateChanged(status);
         }));
       } catch { /* Older shells can still recheck the subscription on foreground. */ }
+      // An optional display improvement must not delay connection or taps.
+      void listenForAlarmPreviews(value => {
+        if (listening) void this.handleAlarmPreview(value).catch(() => undefined);
+      }).then(async handle => {
+        if (!handle) return;
+        if (listening) this.listeners.push(handle);
+        else await handle.remove();
+      }).catch(() => undefined);
       // Restoration can complete between service construction and native init.
       // Do not treat that first restored epoch as a logout.
       this.observedSessionEpoch = this.dataService.sessionEpoch;
@@ -1413,6 +1423,32 @@ export class NtfyService {
     } finally {
       this.tapReads.delete(tap);
       tap.afterRead?.();
+    }
+  }
+
+  private async handleAlarmPreview(value: unknown): Promise<void> {
+    const record = this.storedInstallation;
+    const stream = this.verifiedStream;
+    if (!record?.scope || !record.ntfy || !record.serverInstallationId || !stream) return;
+    const { ownerAccountId, installationId, serverInstallationId, ntfy } = record;
+    const { baseUrl, topic } = ntfy;
+    const card = previewCard(value, topic);
+    if (!card || this.previewTickets.has(card.ticket) || this.previewTickets.size >= 8) return;
+    // A still-running background WebView may finish this read. Never infer
+    // ownership from a native event, paused stream or cached history alone.
+    const current = () => this.initialized && this.isAndroid() && NTFY_CONFIG.showNotifications
+      && !this.sessionCleanupInFlight && !this.revokeInFlight && !record.manualReviewRequired
+      && this.dataService.isAuthCommitted && this.isCurrentSession(ownerAccountId, stream.epoch)
+      && this.storedInstallation === record && record.state === 'active' && !!record.scope && this.matchesScope(record)
+      && record.installationId === installationId && record.serverInstallationId === serverInstallationId
+      && this.verifiedStream === stream && stream.credentials === ntfy && record.ntfy === ntfy
+      && ntfy.topic === topic && ntfy.baseUrl === baseUrl;
+    if (!current()) return;
+    this.previewTickets.add(card.ticket);
+    try {
+      await previewAndroidAlarm(this.http, { baseUrl, topic, installationId, serverInstallationId }, card, current);
+    } finally {
+      this.previewTickets.delete(card.ticket);
     }
   }
 

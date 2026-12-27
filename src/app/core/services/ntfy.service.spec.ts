@@ -104,6 +104,7 @@ describe('NtfyService backend installation', () => {
   let messageListener: ((message: NtfyMessage) => void) | null;
   let actionListener: (() => void) | null;
   let statusListener: ((status: NtfyStatus) => void) | null;
+  let previewListener: ((value: unknown) => void) | null;
 
   beforeEach(() => {
     // A rejected or short-circuited test must not export a queued bridge reply to the next installation.
@@ -112,6 +113,7 @@ describe('NtfyService backend installation', () => {
     messageListener = null;
     actionListener = null;
     statusListener = null;
+    previewListener = null;
     active = new BehaviorSubject(true);
     let auth: DataServiceDouble['auth'] = null;
     dataService = {
@@ -138,6 +140,7 @@ describe('NtfyService backend installation', () => {
       if (String(event) === 'messageReceived') messageListener = listener as unknown as (message: NtfyMessage) => void;
       if (event === 'notificationAction') actionListener = listener as () => void;
       if (String(event) === 'statusChanged') statusListener = listener as unknown as (status: NtfyStatus) => void;
+      if (String(event) === 'alarmPreviewRequested') previewListener = listener as unknown as (value: unknown) => void;
       return { remove: vi.fn().mockResolvedValue(undefined) } as PluginListenerHandle;
     });
     vi.mocked(Ntfy.getNotificationPermission).mockResolvedValue({ state: 'granted' });
@@ -209,6 +212,101 @@ describe('NtfyService backend installation', () => {
       await settle();
       httpTesting.expectNone(path);
     }
+
+    describe('posted alarm preview', () => {
+      const native = Ntfy as unknown as { applyAlarmPreview?: ReturnType<typeof vi.fn> };
+      const card = { topic, ...alarm, ticket: 'c2'.repeat(16) };
+      const text = '温室设备：31 C';
+      const preview = { ...alarm, text };
+      const endpoint = API.NOTIFICATION_INSTALLATIONS.DETAIL(installation) + '/alarm-preview';
+      beforeEach(() => { native.applyAlarmPreview = vi.fn().mockResolvedValue({ updated: true }); });
+      afterEach(() => { delete native.applyAlarmPreview; });
+
+      it.each(['foreground', 'background'])('updates only the posted card in %s without a receipt or a new post', async phase => {
+        await connect();
+        if (phase === 'background') active.next(false);
+        previewListener?.(card);
+        previewListener?.(card);
+        const req = httpTesting.expectOne(endpoint);
+        expect(req.request.context.get(GATEWAY_NO_AUTH_REPLAY)).toBe(true);
+        expect(req.request.body).toEqual({ installationId: 'client-installation', topic, ...alarm });
+        req.flush({ status: 200, data: { preview } }, { headers });
+        await settle();
+        expect(native.applyAlarmPreview).toHaveBeenCalledExactlyOnceWith({ baseUrl: credentials.baseUrl, ...card, text });
+        expect(bridge.showRecoveredAlarm).not.toHaveBeenCalled();
+        assertUntouched();
+      });
+
+      it('keeps a different in-flight detail and its unread state while the preview completes first', async () => {
+        await connect();
+        const inbox = new MessageService(TestBed.inject(HttpClient),
+          Object.assign(dataService, { authDataExpire: new Subject<boolean>() }) as unknown as DataService,
+          { active } as AppVisibilityService, service);
+        const id = '161efde9-69be-4f84-b3dd-73363d5b05eb';
+        const pending = inbox.getMessage(id);
+        const detail = httpTesting.expectOne(API.MESSAGE.DETAIL(id));
+        previewListener?.(card);
+        httpTesting.expectOne(endpoint).flush({ status: 200, data: { preview } }, { headers });
+        await settle();
+        expect(native.applyAlarmPreview).toHaveBeenCalledExactlyOnceWith({ baseUrl: credentials.baseUrl, ...card, text });
+        const other = { id, body: '另一台设备的详情', type: 'device.alarm', category: 'device_alarm', unread: true, readAt: null };
+        detail.flush({ status: 200, data: other });
+        expect(await pending).toMatchObject(other);
+        assertUntouched();
+      });
+
+      it.each(['switch', 'logout', 'disconnect', 'provider', 'message', 'control', 'cacheable', 'error'] as const)(
+        'retains generic text after %s', async reason => {
+          await connect();
+          previewListener?.({ ...card, topic: 'wrong' });
+          previewListener?.({ ...card, text: 'untrusted' });
+          previewListener?.(card);
+          const req = httpTesting.expectOne(endpoint);
+          if (reason === 'switch') dataService.sessionEpoch++;
+          if (reason === 'logout') dataService.auth = null;
+          if (reason === 'disconnect') statusListener?.({ ...disconnected, topics: [topic] });
+          const value = reason === 'provider' ? { ...preview, providerMessageId: 'other' }
+            : reason === 'message' ? { ...preview, messageId: installation }
+            : reason === 'control' ? { ...preview, text: 'line\nbreak' } : preview;
+          if (reason === 'error') req.flush({}, { status: 404, statusText: 'Not Found' });
+          else req.flush({ status: 200, data: { preview: value } }, reason === 'cacheable' ? {} : { headers });
+          await settle();
+          expect(native.applyAlarmPreview).not.toHaveBeenCalled();
+          assertUntouched();
+        },
+      );
+
+      it.each(['gateway', 'native'])('does not retry an unanswered %s preview operation', async stalled => {
+        vi.useFakeTimers();
+        await connect();
+        native.applyAlarmPreview!.mockReturnValueOnce(new Promise(() => {}));
+        previewListener?.(card);
+        const pending = httpTesting.expectOne(endpoint);
+        if (stalled === 'native') pending.flush({ status: 200, data: { preview } }, { headers });
+        await vi.advanceTimersByTimeAsync(9000);
+        if (stalled === 'gateway') expect(pending.cancelled).toBe(true);
+        expect(native.applyAlarmPreview).toHaveBeenCalledTimes(stalled === 'native' ? 1 : 0);
+        expect(bridge.showRecoveredAlarm).not.toHaveBeenCalled();
+        assertUntouched();
+      });
+
+      it.each(['accepted', 'still-empty', 'retired'])('rechecks the same late delivery once (%s)', async state => {
+        vi.useFakeTimers();
+        await connect();
+        previewListener?.(card);
+        httpTesting.expectOne(endpoint).flush({ status: 200, data: { preview: null } }, { headers });
+        await vi.advanceTimersByTimeAsync(499);
+        httpTesting.expectNone(endpoint);
+        if (state === 'retired') dataService.sessionEpoch++;
+        await vi.advanceTimersByTimeAsync(1);
+        if (state !== 'retired') {
+          httpTesting.expectOne(endpoint).flush({ status: 200, data: { preview: state === 'accepted' ? preview : null } }, { headers });
+        }
+        await vi.advanceTimersByTimeAsync(8000);
+        expect(native.applyAlarmPreview).toHaveBeenCalledTimes(state === 'accepted' ? 1 : 0);
+        assertUntouched();
+      });
+    });
 
     async function reconnect() {
       bridge.takeAlarmRecoveryWindow.mockResolvedValueOnce({ window: ticket });

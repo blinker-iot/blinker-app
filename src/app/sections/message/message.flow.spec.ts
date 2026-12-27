@@ -473,6 +473,37 @@ describe('MessagePage with MessageService', () => {
       } finally { f.close(); }
     });
 
+    it.each(['missing', 'unknown'] as const)('rebinds the unused expiry check once on retained re-entry (%s)', async result => {
+      const f = await expiredLink();
+      try {
+        const detail = api.DETAIL(f.revoked.id);
+        f.server.override = req => req.url === detail
+          ? throwError(() => result === 'missing' ? missing() : new HttpErrorResponse({ status: 0 })) : undefined;
+        f.page.ionViewWillLeave();
+        f.inboxRecovered$.next(() => true);
+        await vi.advanceTimersByTimeAsync(0);
+        expect(f.calls.some(c => c.url === detail)).toBe(false);
+        f.page.ionViewWillEnter();
+        f.active.next(false);
+        f.active.next(true);
+        await vi.advanceTimersByTimeAsync(0);
+        expect(f.calls.filter(c => c.url === detail)).toHaveLength(1);
+        if (result === 'missing') {
+          expect(f.page.detailItem).toBeNull();
+          expect(f.page.actionError).toContain('已不可用');
+        } else {
+          f.page.ionViewWillLeave();
+          f.page.ionViewWillEnter();
+          f.inboxRecovered$.next(() => true);
+          await vi.advanceTimersByTimeAsync(30000);
+          expect(f.page.expiryUnconfirmed()).toBe(true);
+          expect(f.page.detailBody).toBe(f.revoked.body);
+          expect(f.calls.filter(c => c.url === detail)).toHaveLength(1);
+        }
+        expect(f.calls.every(c => c.method === 'GET')).toBe(true);
+      } finally { f.close(); }
+    });
+
     it('keeps an inconclusive retry manual across more reconnects and never marks read', async () => {
       const f = await expiredLink();
       try {
