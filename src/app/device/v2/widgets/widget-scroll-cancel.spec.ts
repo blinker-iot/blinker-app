@@ -103,6 +103,86 @@ describe('QA5 scroll cancellation preserves explicit control actions', () => {
     expect(card).toEqual(original);
   });
 
+  it.each(['offline-release', 'reconnected-release', 'device', 'unavailable', 'pending'] as const)(
+    'retires an active slider on %s even when the reported value stays the same', boundary => {
+      const { fixture, action, card } = setup('gradient');
+      const component = fixture.componentInstance as GradientWidgetComponent;
+      const update = (next: PanelCard) => { fixture.componentRef.setInput('card', next); fixture.detectChanges(); };
+      const first = { ...card, controlScope: 'device-a', controlAvailable: true };
+      update(first);
+      const element = target(fixture.nativeElement.querySelector('.gs-track'));
+      pointer(element, 'pointerdown', 40);
+      pointer(element, 'pointermove', 80);
+      expect(component.value).toBe(80);
+      if (boundary === 'device') update({ ...first, controlScope: 'device-b' });
+      else if (boundary === 'pending') update({ ...first, disabled: true });
+      else update({ ...first, disabled: boundary !== 'unavailable', controlAvailable: false });
+      expect(component.local()).toBeNull();
+      expect(element.getAttribute('aria-valuenow')).toBe('40');
+      if (boundary !== 'device' && boundary !== 'offline-release') update(first);
+      pointer(element, 'pointermove', 90);
+      pointer(element, 'pointerup', 90);
+      if (boundary === 'offline-release') update(first);
+      expect(component.value).toBe(40);
+      expect(action).not.toHaveBeenCalled();
+      pointer(element, 'pointerdown', 65, 50, 8);
+      pointer(element, 'pointerup', 65, 50, 8);
+      expect(action).toHaveBeenCalledExactlyOnceWith({ kind: 'range', value: 65 });
+    });
+
+  it('keeps the live slider gesture across a report and a label change on the same binding', () => {
+    const { fixture, action, card } = setup('gradient');
+    const element = target(fixture.nativeElement.querySelector('.gs-track'));
+    pointer(element, 'pointerdown', 80);
+    fixture.componentRef.setInput('card', { ...card, value: 45, widget: { ...card.widget, title: '新标题' } });
+    fixture.detectChanges();
+    pointer(element, 'pointerup', 80);
+    expect(action).toHaveBeenCalledExactlyOnceWith({ kind: 'range', value: 80 });
+  });
+
+  it('retains submitted feedback while pending but clears the preview if control is lost', () => {
+    const { fixture, action, card } = setup('gradient');
+    const component = fixture.componentInstance as GradientWidgetComponent;
+    const element = target(fixture.nativeElement.querySelector('.gs-track'));
+    pointer(element, 'pointerdown', 80);
+    pointer(element, 'pointerup', 80);
+    fixture.componentRef.setInput('card', { ...card, disabled: true, controlAvailable: true });
+    fixture.detectChanges();
+    expect(component.value).toBe(80);
+    fixture.componentRef.setInput('card', { ...card, disabled: true, controlAvailable: false });
+    fixture.detectChanges();
+    expect(component.value).toBe(40);
+    expect(action).toHaveBeenCalledExactlyOnceWith({ kind: 'range', value: 80 });
+  });
+
+  it('drops late dial moves and release after a scope change', () => {
+    const { fixture, action, card } = setup('dial');
+    const element = target(fixture.nativeElement.querySelector('.dl-svg'));
+    pointer(element, 'pointerdown', 50, 0);
+    fixture.componentRef.setInput('card', { ...card, controlScope: 'other-device' });
+    fixture.detectChanges();
+    pointer(element, 'pointermove', 100, 50);
+    pointer(element, 'pointerup', 100, 50);
+    expect((fixture.componentInstance as DialWidgetComponent).value).toBe(40);
+    expect(action).not.toHaveBeenCalled();
+  });
+
+  it('stops dial auto-repeat and ignores the old release after rebinding', () => {
+    vi.useFakeTimers();
+    const { fixture, action, card } = setup('dial');
+    const component = fixture.componentInstance as DialWidgetComponent;
+    const element = target(fixture.nativeElement.querySelector('button[aria-label="升高"]'));
+    pointer(element, 'pointerdown');
+    vi.advanceTimersByTime(450);
+    expect(component.value).toBe(42);
+    fixture.componentRef.setInput('card', { ...card, controlScope: 'other-device' });
+    fixture.detectChanges();
+    vi.advanceTimersByTime(1000);
+    pointer(element, 'pointerup');
+    expect(component.value).toBe(40);
+    expect(action).not.toHaveBeenCalled();
+  });
+
   it('does not cancel another active range pointer', () => {
     const { fixture, action } = setup('gradient');
     const element = target(fixture.nativeElement.querySelector('.gs-track'));

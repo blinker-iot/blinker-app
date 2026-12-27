@@ -35,7 +35,7 @@ import { variantOf, type PanelCard, type WidgetAct } from '../widgets/widget-kit
     TrendWidgetComponent, UptimeWidgetComponent, MemoryWidgetComponent,
   ],
   templateUrl: './page-widget.html',
-  styles: [':host { display: flex; flex: 1; min-width: 0; min-height: 0; flex-direction: column; }'],
+  styleUrls: ['./page-widget.scss'],
   host: { '[attr.inert]': 'interactive ? null : ""' },
 })
 
@@ -46,7 +46,15 @@ export class PageWidgetComponent {
 
   readonly variantOf = variantOf;
 
+  // Without a reported value an offline control's default thumb, off state
+  // or colour would look like a reading. Editors have no controlAvailable.
+  get awaitingReading(): boolean {
+    const { field, value, controlAvailable, widget } = this.card;
+    return controlAvailable === false && value == null && field.role === 'property' && field.readable
+      && (widget.type === 'switch' || widget.type === 'slider' || widget.type === 'color');
+  }
+
   emit(act: WidgetAct): void {
-    if (this.interactive) this.action.emit(act);
+    if (this.interactive && !this.awaitingReading) this.action.emit(act);
   }
 }

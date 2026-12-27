@@ -24,6 +24,7 @@ interface LinearDrag {
 export abstract class RangeWidgetBase extends WidgetBase implements OnChanges, OnDestroy {
   readonly local = signal<number | null>(null);
   protected dragging = false;
+  private rangeBinding?: string;
   private reported?: number;
   private timer?: ReturnType<typeof setTimeout>;
   private linear?: LinearDrag;
@@ -47,7 +48,18 @@ export abstract class RangeWidgetBase extends WidgetBase implements OnChanges, O
     return present(this.displayedValue, { decimals, ...this.options }, this.card.field);
   }
 
+  private get rangeBlocked(): boolean {
+    return this.card.disabled || this.card.controlAvailable === false;
+  }
+
   ngOnChanges(): void {
+    // A pending command can temporarily disable its own card. Preserve its
+    // feedback, but never carry a live gesture across a disabled interval.
+    const binding = JSON.stringify([this.controlBinding, this.min, this.max, this.step, this.card.controlAvailable !== false]);
+    if ((this.rangeBinding !== undefined && this.rangeBinding !== binding) || (this.dragging && this.rangeBlocked)) {
+      this.resetInput();
+    }
+    this.rangeBinding = binding;
     const reported = numeric(this.card.value);
 
     if (reported !== this.reported) {
@@ -60,11 +72,14 @@ export abstract class RangeWidgetBase extends WidgetBase implements OnChanges, O
   }
 
   preview(raw: number): void {
+    // A dial can still receive captured pointer events after reset. Only
+    // stateless action steppers also preview an explicit keyboard draft.
+    if (this.rangeBlocked || (!this.dragging && this.card.field.role !== 'action')) return;
     this.setLocal(quantize(raw, this.min, this.max, this.step) ?? null);
   }
 
   commit(raw: number): void {
-    if (this.card.disabled || !Number.isFinite(raw)) return;
+    if (this.rangeBlocked || !Number.isFinite(raw)) return;
 
     const value = quantize(raw, this.min, this.max, this.step);
     if (value === undefined) return;
@@ -97,7 +112,7 @@ export abstract class RangeWidgetBase extends WidgetBase implements OnChanges, O
   // Linear drag. Absolute: the pointer position is the value. Relative: the
   // drag distance moves the value, so a tap never jumps it.
   dragStart(event: PointerEvent, relative = false, vertical = false): void {
-    if (this.card.disabled || this.dragging) return;
+    if (this.rangeBlocked || this.dragging) return;
 
     const element = event.currentTarget as HTMLElement;
 
@@ -155,7 +170,7 @@ export abstract class RangeWidgetBase extends WidgetBase implements OnChanges, O
   // − / + held down: steps on screen while held, one command on release.
   // Without `hold` each press is a single step.
   repeatStart(event: PointerEvent, direction: number, hold = true): void {
-    if (this.card.disabled || this.dragging) return;
+    if (this.rangeBlocked || this.dragging) return;
 
     (event.currentTarget as HTMLElement).setPointerCapture(event.pointerId);
 
@@ -199,20 +214,22 @@ export abstract class RangeWidgetBase extends WidgetBase implements OnChanges, O
     }, delay);
   }
 
-  // Explicitly retire a binding's local input. Other range consumers keep
-  // their existing update policy unless they opt into this reset.
+  // Drop both in-flight gestures and the previous binding's settle timer.
   protected resetInput(): void {
     clearTimeout(this.timer);
     this.timer = undefined;
     clearTimeout(this.repeater?.timer);
     this.repeater = undefined;
     this.linear = undefined;
+    this.dragging = false;
     this.displayed.set(undefined);
-    this.discardInteraction(null);
+    this.setLocal(null);
   }
 
   // Ends any drag: commit a changed value, otherwise drop the preview.
   protected settle(startValue: number): void {
+    if (!this.dragging) return;
+    if (this.rangeBlocked) { this.resetInput(); return; }
     this.dragging = false;
 
     const value = this.local();
@@ -222,6 +239,7 @@ export abstract class RangeWidgetBase extends WidgetBase implements OnChanges, O
   }
 
   protected discardInteraction(local: number | null): void {
+    if (!this.dragging) return;
     this.dragging = false;
     this.setLocal(local);
   }

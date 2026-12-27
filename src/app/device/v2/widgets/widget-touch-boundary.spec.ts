@@ -15,6 +15,38 @@ describe('UI3 remaining touch families retain the shared preview boundary', () =
   afterEach(() => vi.unstubAllGlobals());
 
   it.each([
+    ['switch', 'toggle', false], ['slider', 'level', 0], ['color', 'picker', 0],
+  ] as const)('keeps an unread %s distinct from a real false or zero on a cached panel', (type, variant, reported) => {
+    const card: PanelCard = {
+      widget: { widgetId: 'saved', type, variant, endpointKey: 'out',
+        title: '客厅灯', grid: { x: 0, y: 0, width: 4, height: 2 } },
+      field: { id: 2, key: 'out', role: 'property', readable: true, writable: true, notifies: true,
+        valueType: type === 'switch' ? 'boolean' : 'integer', minimum: 0, maximum: 0xffffff, step: 1 },
+      value: undefined, disabled: true, controlAvailable: false, display: '', error: '', draft: '',
+    };
+    const fixture = TestBed.createComponent(PageWidgetComponent);
+    const host: HTMLElement = fixture.nativeElement;
+    const update = (model: PanelCard) => {
+      fixture.componentRef.setInput('card', model);
+      fixture.detectChanges();
+    };
+    fixture.componentRef.setInput('interactive', true);
+    update(card);
+    expect(host.textContent).toContain('客厅灯');
+    expect(host.textContent).toContain('—');
+    expect(host.querySelector('button, input, [role="slider"], [role="switch"]')).toBeNull();
+    expect(host.textContent).not.toMatch(/已关闭|#3482FF|\b0\b/);
+    update({ ...card, value: reported });
+    expect(host.querySelector('app-' + variant + '-widget')).not.toBeNull();
+    update({ ...card, value: null });
+    expect(host.textContent).toContain('—');
+    // Editor previews have no live availability and must retain the actual widget.
+    update({ ...card, controlAvailable: undefined });
+    expect(host.querySelector('app-' + variant + '-widget')).not.toBeNull();
+    fixture.destroy();
+  });
+
+  it.each([
     ['keys', KeysWidgetComponent, 'button'], ['levels', LevelsWidgetComponent, 'slider'],
     ['picker', PickerWidgetComponent, 'color'], ['dial', DialWidgetComponent, 'slider'],
   ] as const)('keeps %s inert unless explicitly interactive, without changing its saved card', (variant, component, type) => {

@@ -1,4 +1,10 @@
-@switch (variantOf(card.widget)) {
+@switch (awaitingReading ? 'awaiting' : variantOf(card.widget)) {
+  @case ('awaiting') {
+    <div class="awaiting" [class.compact]="card.widget.grid.height === 1">
+      <span>{{ card.widget.title || card.field.key }}</span>
+      <span class="reading" aria-label="等待读数">—</span>
+    </div>
+  }
   @case ('tile') { <app-tile-widget [card]="card" (act)="emit($event)" /> }
 
   @case ('toggle') { <app-toggle-widget [card]="card" (act)="emit($event)" /> }

@@ -53,6 +53,32 @@ describe('QA5 confirmation ownership', () => {
     t.click(); expect(t.action.mock.calls).toEqual([[{ kind: 'toggle', value: true }]]);
   });
 
+  it.each(['tile', 'toggle'] as const)('requires two fresh %s taps when only the control scope changes', variant => {
+    const t = create(variant);
+    t.update({ ...t.model, controlScope: 'device-a' });
+    t.click();
+    expect(t.fixture.componentInstance.armed()).toBe(true);
+    t.update({ ...t.model, controlScope: 'device-b' });
+    expect(t.fixture.componentInstance.armed()).toBe(false);
+    t.click();
+    expect(t.action).not.toHaveBeenCalled();
+    t.click();
+    expect(t.action).toHaveBeenCalledExactlyOnceWith({ kind: 'toggle', value: true });
+  });
+
+  it('does not arm or carry confirmation through a loss of control availability', () => {
+    const t = create();
+    t.click();
+    t.update({ ...t.model, controlAvailable: false });
+    t.click();
+    expect(t.fixture.componentInstance.armed()).toBe(false);
+    t.update({ ...t.model, controlAvailable: true });
+    t.click();
+    expect(t.action).not.toHaveBeenCalled();
+    t.click();
+    expect(t.action).toHaveBeenCalledExactlyOnceWith({ kind: 'toggle', value: true });
+  });
+
   it.each(['widget', 'endpoint', 'field-id'] as const)('invalidates only the old %s confirmation on rebinding', binding => {
     const t = create(); t.click();
     const model = t.model;
