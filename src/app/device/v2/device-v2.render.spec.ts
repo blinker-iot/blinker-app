@@ -150,7 +150,8 @@ describe('embedded DeviceV2 asynchronous status rendering', () => {
     expect(root.textContent).not.toContain('字段不兼容');
     const child: DeviceV2Page = fixture.debugElement.query(By.directive(DeviceV2Page)).componentInstance;
     expect(child.showOriginal).toBe(true);
-    records.next({ ...record, previewOnly: true, snapshot: { ...record.snapshot, disabled: true } } as any);
+    const preview = { ...record, previewOnly: true, snapshot: { ...record.snapshot, disabled: true } };
+    records.next(preview);
     await vi.waitFor(() => expect(root.textContent).toContain('本机预览'));
     expect(root.querySelector('.original-reconnect')).toBeNull();
     child.reconnectOriginal();
@@ -167,7 +168,27 @@ describe('embedded DeviceV2 asynchronous status rendering', () => {
     expect(refreshLinkedLayout).toHaveBeenCalledExactlyOnceWith('test-device');
     finish();
     await vi.waitFor(() => expect(refresh.disabled).toBe(false));
+    expect(refresh.textContent).toContain('仍为本机预览 · 重试');
+    refresh.click();
+    fixture.detectChanges();
+    expect(refresh.textContent).toContain('读取中');
+    const finishPrevious = finish;
+    // Reassigning the source while a read is pending must release the button.
+    // Returning to the same source must not let the first read settle the next.
+    records.next({ ...preview, sourceId: 'd'.repeat(24) });
+    const currentButton = () => root.querySelector<HTMLButtonElement>('.original-state button')!;
+    await vi.waitFor(() => expect(currentButton().textContent).toContain('本机预览 · 重新读取'));
+    records.next(preview);
+    fixture.detectChanges();
+    currentButton().click();
+    expect(refreshLinkedLayout).toHaveBeenCalledTimes(3);
+    finishPrevious();
+    await Promise.resolve();
+    fixture.detectChanges();
+    expect(currentButton().disabled).toBe(true);
+    expect(currentButton().textContent).toContain('读取中');
     records.next(record);
+    finish();
     await vi.waitFor(() => expect(root.textContent).not.toContain('本机预览'));
     expect(root.querySelector('.device-page .original-header')).toBeTruthy();
     root.querySelector<HTMLButtonElement>('.more')!.click();
@@ -248,6 +269,19 @@ describe('embedded DeviceV2 asynchronous status rendering', () => {
       expect(child.canRevealAuthKey).toBe(false);
       expect(child.originalEditor!.endpoints).toEqual([]);
       expect(child.originalEditor!.controlEnabled).toBe(false);
+      const refresh = () => root.querySelector<HTMLButtonElement>('.original-state button')!;
+      const before = get.mock.calls.length;
+      // A rejected inventory read and a successful list with a cached detail
+      // both leave this board in preview, even with a ready direct carrier.
+      refresh().click();
+      await vi.waitFor(() => expect(refresh().textContent).toContain('仍为本机预览 · 重试'));
+      expect(get).toHaveBeenCalledTimes(before + 1);
+      const summary = { ...source, snapshot: { displayName: 'Lamp', layout: { format: 'layouter' } } };
+      get.mockReturnValueOnce(of({ status: 200, data: { items: [summary], nextCursor: null } }));
+      refresh().click();
+      await vi.waitFor(() => expect(get).toHaveBeenCalledTimes(before + 3));
+      await vi.waitFor(() => expect(refresh().textContent).toContain('仍为本机预览 · 重试'));
+      expect(child.originalEditor!.controlEnabled).toBe(false);
       child.onOriginalCommand({ field: state.value.endpoints[0], widget, value: true, scope: child.controlScope });
       expect(port.sendCommand).not.toHaveBeenCalled();
       expect(child.selectModernTheme()).toBe(true);
@@ -258,6 +292,7 @@ describe('embedded DeviceV2 asynchronous status rendering', () => {
       child.viewActive = true;
       expect(themes.read(source)).toBe('legacy');
       await vi.waitFor(() => expect(tile()).toBeTruthy());
+      expect(refresh().textContent).toContain('本机预览 · 重新读取');
       expect(child.originalEditor!.editable).toBe(false);
       const disabled = { ...record, snapshot: { ...record.snapshot, disabled: true } };
       get.mockReturnValueOnce(of({ status: 200, data: { items: [disabled], nextCursor: null } }))

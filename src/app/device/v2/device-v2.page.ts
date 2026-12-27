@@ -235,6 +235,7 @@ export class DeviceV2Page implements OnInit, OnChanges, OnDestroy {
   @Input() get viewActive(): boolean { return this.viewEnabled; }
 
   set viewActive(active: boolean) {
+    if (!active) this.resetOriginalRead();
     if (active && !this.viewEnabled && this.logicalDeviceId && !this.editingOriginal && !this.panelEditSession) {
       // Ionic may retain both pages while AI saves the same source's local edit.
       // A fresh input reference reloads that draft, without any server lookup.
@@ -350,6 +351,7 @@ export class DeviceV2Page implements OnInit, OnChanges, OnDestroy {
         : this.legacyThemes?.saveNative(this.logicalDeviceId, mode) ?? false;
     if (linked && !saved) return false;
     this.useModern = mode === 'modern';
+    if (this.useModern) this.resetOriginalRead();
     this.creatingOriginal = !this.useModern && !this.hasOriginal;
     this.requestRender();
     return saved;
@@ -416,17 +418,25 @@ export class DeviceV2Page implements OnInit, OnChanges, OnDestroy {
   readonly legacyPath = legacyImportPath;
   readonly hasLegacyLayout = hasLegacyLayout;
   private originalRead?: symbol;
+  protected originalPreviewRetained = false;
+  private resetOriginalRead(): void {
+    this.originalRead = undefined;
+    this.originalPreviewRetained = false;
+  }
   get refreshingOriginal(): boolean { return !!this.originalRead; }
   async refreshOriginal(): Promise<void> {
-    if (this.refreshingOriginal || !this.legacyImports || !this.showOriginal || !this.legacyRecord?.previewOnly
+    if (!this.viewActive || this.refreshingOriginal || !this.legacyImports || !this.showOriginal || !this.legacyRecord?.previewOnly
       || this.editingOriginal || !this.host.authenticated || this.host.sessionVersion !== this.linkedSession
       || this.destroyed) return;
     const attempt = this.originalRead = Symbol();
+    this.originalPreviewRetained = false;
     try { await this.legacyImports.refreshLinkedLayout(this.logicalDeviceId); }
     catch { /* The inventory stream selects a read-only preview or removes the association. */ }
     finally {
       if (this.originalRead === attempt) {
         this.originalRead = undefined;
+        // A successful inventory read may still resolve to a cached detail.
+        this.originalPreviewRetained = !this.destroyed && !!this.legacyRecord?.previewOnly && this.showOriginal;
         this.requestRender();
       }
     }
@@ -991,7 +1001,7 @@ export class DeviceV2Page implements OnInit, OnChanges, OnDestroy {
   }
 
   private clearOriginal(): void {
-    this.originalRead = undefined;
+    this.resetOriginalRead();
     this.openingLayout = undefined;
     this.legacyRecord = undefined;
     this.pendingOriginal = undefined;
@@ -1107,6 +1117,9 @@ export class DeviceV2Page implements OnInit, OnChanges, OnDestroy {
             this.requestRender();
             return;
           }
+        } else {
+          // Retire the old attempt even if the same preview is later linked again.
+          this.resetOriginalRead();
         }
         this.installLinkedLayout(next);
       }));

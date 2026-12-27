@@ -116,8 +116,8 @@
         <ion-back-button originalBack text="" defaultHref="/home/device" aria-label="返回"></ion-back-button>
         <div originalState class="original-state">
           @if (legacyRecord?.previewOnly) {
-            <button type="button" (click)="refreshOriginal()" [disabled]="refreshingOriginal || editingOriginal">
-              {{ refreshingOriginal ? '读取中' : '本机预览 · 重新读取' }}
+            <button type="button" aria-live="polite" (click)="refreshOriginal()" [disabled]="refreshingOriginal || editingOriginal">
+              {{ refreshingOriginal ? '读取中' : originalPreviewRetained ? '仍为本机预览 · 重试' : '本机预览 · 重新读取' }}
             </button>
           } @else if (savedCanvasReadOnly) {
             本机预览 · 仅查看
