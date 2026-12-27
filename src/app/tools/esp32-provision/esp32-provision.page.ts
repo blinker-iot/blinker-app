@@ -848,7 +848,9 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
     }
     // Preserve public intent only at a proven, idle handoff. Every old await
     // and owner still retires; returning cannot resume its continuation.
-    this.suspendedHandoff = preserveHandoff ? this.captureHandoff() : undefined;
+    // A second trip to Settings cannot recapture the already cancelled stage.
+    // Keep its unconsumed device check until fresh GetInfo or an explicit reset.
+    this.suspendedHandoff = preserveHandoff ? (this.captureHandoff() ?? this.suspendedHandoff) : undefined;
     this.firstInstallPort?.retire();
     this.wifiReconfigurePort?.retire();
     this.retireSoftApDraft(preserveHandoff);
@@ -1178,7 +1180,7 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
         const code = (error as { code?: unknown } | null)?.code;
         // Android's BLE connection deadline always calls failConnect(..., true).
         // Permission and service failures before SDK dispatch can be retried.
-        if (code === 'WIFIPROV_SCOPE_QUARANTINED' || (code === 'WIFIPROV_CONNECT_TIMEOUT'
+        if (this.androidSessionRetired(error) || code === 'WIFIPROV_SCOPE_QUARANTINED' || (code === 'WIFIPROV_CONNECT_TIMEOUT'
           && this.selectedDevice?.transport === 'ble' && Capacitor.getPlatform() === 'android')) {
           this.quarantineBleSession();
         }
@@ -1380,6 +1382,13 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
         this.manualPreparing = false; this.manualPreparation = undefined;
       }
     }
+  }
+
+  private androidSessionRetired(error: unknown): boolean {
+    // A failed call alone does not distinguish pre-dispatch denial from a
+    // permanent SDK fence. Keep ordinary failures retryable on the same page.
+    return Capacitor.getPlatform() === 'android'
+      && (error as { data?: { nativeRestartRequired?: unknown } } | null)?.data?.nativeRestartRequired === true;
   }
 
   private quarantineBleSession(): void {
@@ -3703,6 +3712,7 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
   }
 
   private scanFailed(error: unknown, fallback: string): void {
+    if (this.androidSessionRetired(error)) this.quarantineBleSession();
     this.clearScanTimer();
     this.emptyScanMessage = '';
     this.devices = [];
@@ -3767,6 +3777,12 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
         : undefined;
       const close = foreign ? [] : [WiFiProv.stopBleScan(), this.stageClosing ?? this.retireSoftApLocal(pending)];
       const results = await Promise.allSettled([...close, ...this.listeners.map(listener => listener.remove())]);
+      // Only the native close calls can retire the SDK. A listener error
+      // still prevents lease release, but cannot force an app restart.
+      if (results.slice(0, close.length).some(result =>
+        result.status === 'rejected' && this.androidSessionRetired(result.reason))) {
+        this.quarantineBleSession();
+      }
       // Only a known isolated session with all other cleanup already confirmed
       // may finish its missing step. Never infer release from a timeout or a new page.
       if (pending && results[1]?.status === 'rejected' && this.retryableCloseError(pending, results[1].reason)

@@ -631,6 +631,71 @@ describe('AR-4n explicit first-install Page on the original identity/stage chain
     noGenericWrites();
   });
 
+  async function pauseHandoffTwice(stage: 'cloud' | 'local') {
+    const f = await setup(); await f.connect();
+    const work = tracked(f.page.provision()); await turn();
+    expect(f.page.handoffWaiting).toBe('cloud');
+    if (stage === 'local') {
+      f.page.continueHandoff();
+      await vi.waitFor(() => expect(f.page.handoffWaiting).toBe('local'));
+    }
+    for (const sequence of [1, 4]) {
+      f.visibility.transitions.next({ reason: 'pause', sequence });
+      f.visibility.active.next(false);
+      f.visibility.transitions.next({ reason: 'stop', sequence: sequence + 1 });
+      await work; await turn();
+      f.visibility.transitions.next({ reason: 'resume', sequence: sequence + 2 });
+      f.visibility.active.next(true); await turn();
+    }
+    expect(f.page.deviceName).toBe('BLINKER_FIXTURE');
+    expect(f.page.provisioningPoP).toBe('');
+    expect(f.page.canOperate).toBe(false);
+    expect(WiFiProv.createDevice).toHaveBeenCalledOnce();
+    expect(WiFiProv.bootstrapBlinkerAccess).not.toHaveBeenCalled();
+    expect(WiFiProv.provisionBlinkerWifi).not.toHaveBeenCalled();
+    return f;
+  }
+
+  it.each(['cloud', 'local'] as const)('rejects a different instance on the same hotspot after two Settings trips at %s', async stage => {
+    const f = await pauseHandoffTwice(stage);
+    const record = f.record();
+    await f.page.startOver(); await f.connect();
+    expect(f.page.sessionReady).toBe(true);
+    f.model.instance = 2;
+    const reads = vi.mocked(WiFiProv.readBlinkerConfigInfo).mock.calls.length;
+    const retry = tracked(f.page.provision()); await turn();
+    expect(WiFiProv.readBlinkerConfigInfo).toHaveBeenCalledTimes(reads + 1);
+    expect(f.state()).toBe('cancelled');
+    await retry;
+    expect(f.page.phase).toBe('error');
+    expect(f.page.handoffWaiting).toBeUndefined();
+    expect(f.record()).toBe(record);
+    expect(f.management.createDeviceKeyV2).toHaveBeenCalledTimes(stage === 'cloud' ? 0 : 1);
+    expect(WiFiProv.bootstrapBlinkerAccess).not.toHaveBeenCalled();
+    expect(WiFiProv.provisionBlinkerWifi).not.toHaveBeenCalled();
+    noGenericWrites();
+  });
+
+  it('allows one fresh first install for the same instance after two Settings trips', async () => {
+    const f = await pauseHandoffTwice('cloud');
+    await f.page.startOver(); await f.connect();
+    const local = await f.toLocal();
+    expect((f.page as any).suspendedHandoff).toBeUndefined();
+    await local.resume(); await local.work;
+    expect(f.management.createDeviceKeyV2).toHaveBeenCalledOnce();
+    expect(WiFiProv.bootstrapBlinkerAccess).toHaveBeenCalledOnce();
+    expect(WiFiProv.provisionBlinkerWifi).toHaveBeenCalledOnce();
+    expect(f.page.completion).toMatchObject({ officialReceipt: 'confirmed', cloud: 'online', outcome: 'ready' });
+    noGenericWrites();
+  });
+
+  it('discards the pending device check on explicit page exit even after two Settings trips', async () => {
+    const f = await pauseHandoffTwice('cloud');
+    expect((f.page as any).suspendedHandoff?.checkpoint.stage).toBe('cloud');
+    f.page.ionViewWillLeave();
+    expect((f.page as any).suspendedHandoff).toBeUndefined();
+  });
+
   it('still requires an explicit restart after submission and cancellation on the same page', async () => {
     const f = await setup(); await f.connect();
     const work = tracked(f.page.provision()); await turn();

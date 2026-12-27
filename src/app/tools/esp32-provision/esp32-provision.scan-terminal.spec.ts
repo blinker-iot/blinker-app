@@ -150,6 +150,84 @@ describe('normal provisioning scan terminal boundaries', () => {
     expect(WiFiProv.provision).not.toHaveBeenCalled();
   });
 
+  it.each([
+    ['WIFIPROV_CONNECT_LOST', true, true],
+    ['WIFIPROV_CONNECT_FAILED', true, true],
+    ['WIFIPROV_CONNECT_FAILED', undefined, false],
+    ['WIFIPROV_CONNECT_FAILED', 'true', false],
+  ] as const)('uses Android process isolation evidence for %s (marker %j)', async (code, marker, required) => {
+    vi.spyOn(Capacitor, 'getPlatform').mockReturnValue('android');
+    const f = setup(); await f.page['bindPluginEvents']();
+    const data = marker === undefined ? {} : { data: { nativeRestartRequired: marker } };
+    vi.mocked(WiFiProv.connect).mockRejectedValueOnce(Object.assign(Error('connect failed'), { code, ...data }));
+    await f.page.selectBleDevice(device);
+    f.callbacks.get('connectionState')!({ state: 'failed' });
+    expect(f.page.nativeRestartRequired).toBe(required);
+    expect(f.page.canOperate).toBe(!required);
+    if (required) {
+      expect(f.page.statusMessage).toContain('重新打开 App');
+      expect(f.page.selectedDevice).toBeUndefined();
+      await f.page.startOver(); await f.page.startBleScan(); await f.page.selectBleDevice(device);
+      expect(WiFiProv.startBleScan).not.toHaveBeenCalled();
+      expect(WiFiProv.selectDevice).toHaveBeenCalledOnce();
+    }
+    expect(WiFiProv.connect).toHaveBeenCalledOnce();
+    expect(WiFiProv.scanWifiNetworks).not.toHaveBeenCalled();
+  });
+
+  it('keeps the process fence first reported by Android cleanup across cached reentry', async () => {
+    vi.spyOn(Capacitor, 'getPlatform').mockReturnValue('android');
+    const f = setup(), release = vi.fn();
+    vi.mocked(bleScanner.acquireExclusive).mockResolvedValueOnce(release);
+    await f.page.startBleScan();
+    vi.mocked(WiFiProv.stopBleScan).mockRejectedValueOnce(Error('BLE_SCAN_CLOSE_FAILED'));
+    vi.mocked(WiFiProv.clearState).mockRejectedValueOnce({
+      code: 'WIFIPROV_CLOSE_UNCONFIRMED', data: { nativeRestartRequired: true },
+    });
+    f.page.ionViewWillLeave();
+    await expect(f.page['releasePlugin']()).rejects.toThrow('BLE_SCAN_CLOSE_FAILED');
+    await f.page.ionViewWillEnter();
+    expect(f.page.nativeRestartRequired).toBe(true);
+    expect(f.page.statusMessage).toContain('重新打开 App');
+    await f.page.startOver(); await f.page.startBleScan();
+    expect(f.page.canOperate).toBe(false);
+    expect(release).not.toHaveBeenCalled();
+    expect(WiFiProv.clearState).toHaveBeenCalledOnce();
+    expect(WiFiProv.startBleScan).toHaveBeenCalledOnce();
+  });
+
+  it('reports an existing Android process fence on the first scan in a new view', async () => {
+    vi.spyOn(Capacitor, 'getPlatform').mockReturnValue('android');
+    const f = setup();
+    vi.mocked(WiFiProv.startBleScan).mockRejectedValueOnce({
+      code: 'WIFIPROV_SCOPE_QUARANTINED', data: { nativeRestartRequired: true },
+    });
+    await f.page.startBleScan();
+    expect(f.page.nativeRestartRequired).toBe(true);
+    expect(f.page.statusMessage).toContain('重新打开 App');
+    await f.page.startBleScan();
+    expect(WiFiProv.startBleScan).toHaveBeenCalledOnce();
+  });
+
+  it('retains the lease without forcing process restart for an unmarked Android stop timeout', async () => {
+    vi.spyOn(Capacitor, 'getPlatform').mockReturnValue('android');
+    const f = setup(), release = vi.fn();
+    vi.mocked(bleScanner.acquireExclusive).mockResolvedValueOnce(release);
+    await f.page.startBleScan();
+    const waiting = { code: 'WIFIPROV_CLOSE_UNCONFIRMED' };
+    vi.mocked(WiFiProv.stopBleScan).mockRejectedValueOnce(waiting);
+    expect(await f.page.stopBleScan()).toBe(false);
+    vi.mocked(WiFiProv.stopBleScan).mockRejectedValueOnce(waiting);
+    vi.mocked(WiFiProv.clearState).mockRejectedValueOnce(waiting);
+    f.page.ionViewWillLeave();
+    await expect(f.page['releasePlugin']()).rejects.toThrow('BLE_SCAN_CLOSE_FAILED');
+    await f.page.ionViewWillEnter();
+    expect(f.page.nativeRestartRequired).toBe(false);
+    expect(f.page.canOperate).toBe(false);
+    expect(release).not.toHaveBeenCalled();
+    expect(WiFiProv.clearState).toHaveBeenCalledOnce();
+  });
+
   it.each(['permissions', 'scanning', 'softap'] as const)('ignores a late failed BLE connection during %s', async stage => {
     const f = setup();
     await f.page['bindPluginEvents']();
