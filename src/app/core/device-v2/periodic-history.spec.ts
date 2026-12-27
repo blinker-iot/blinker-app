@@ -80,6 +80,40 @@ describe('Online periodic history bounded contract', () => {
     expect(curves.find(c => c.key === 'other')?.paths).toEqual(['M4,50 L296,50']);
     expect(samples[2].state.value).toBe('18446744073709551615');
   });
+  it('keeps an exact integer gap in insertion order when the server clock moves backwards', () => {
+    const samples = [
+      { ...row(3, 70000), state: { type: 2, cbor: 'Ag', value: 2 } },
+      { ...row(2, 130000), state: { type: 2, cbor: 'G___________', value: '18446744073709551615', encoding: 'uint64' as const } },
+      row(1, 10000),
+    ];
+    expect(periodicHistoryCurves(samples)[0]).toMatchObject({
+      from: 10000, to: 130000, paths: ['M4,96', 'M150,4'], dots: [{ x: 4, y: 96 }, { x: 150, y: 4 }],
+    });
+    expect(samples.map(sample => sample.id)).toEqual(['3', '2', '1']);
+  });
+  it('breaks at clock rollback and resumes in exact record order beyond safe integer precision', () => {
+    const input = page([
+      { ...row(4, 70000), id: '9223372036854775807' },
+      { ...row(3, 10000), id: '9223372036854775806' },
+      { ...row(2, 130000), id: '9223372036854775805' },
+      { ...row(1, 70000), id: '9223372036854775804' },
+    ]);
+    delete (input as any).limit;
+    const samples = parsePeriodicHistoryPage(input, id, query).items;
+    expect(periodicHistoryCurves(samples)[0]).toMatchObject({
+      from: 10000, to: 130000, paths: ['M150,50 L296,50', 'M4,50 L150,50'],
+    });
+    input.items[0].id = '9223372036854775808';
+    expect(() => parsePeriodicHistoryPage(input, id, query)).toThrow();
+  });
+  it('keeps a single sample visible and starts a new path at equal receipt times', () => {
+    expect(periodicHistoryCurves([row(9, 10000)])[0]).toMatchObject({
+      from: 10000, to: 10000, paths: ['M4,50'], dots: [{ x: 4, y: 50 }],
+    });
+    const curve = periodicHistoryCurves([row(11, 70000), row(10, 10000), row(9, 10000)])[0];
+    expect(curve.paths).toEqual(['M4,50', 'M4,50 L296,50']);
+    expect(curve.dots).toHaveLength(3);
+  });
   it('rejects overlap/order and duplicate pages, but preserves exact uint64 values as text', () => {
     const value = page([row(10), row(11)]); delete (value as any).limit;
     expect(() => parsePeriodicHistoryPage(value, id, query)).toThrow();

@@ -43,6 +43,10 @@ function uint(value: unknown, minimum = 1, maximum = 0xffffffff): asserts value 
   assert(Number.isInteger(value) && Number(value) >= minimum && Number(value) <= maximum);
 }
 function time(value: unknown): asserts value is number { assert(Number.isSafeInteger(value) && Number(value) >= 0 && Number(value) <= 8640000000000000); }
+// Record IDs are positive decimal strings without leading zeros, up to signed int64.
+function compareRecordIds(a: string, b: string): number {
+  return a.length - b.length || (a < b ? -1 : a > b ? 1 : 0);
+}
 function key(value: unknown): asserts value is string {
   assert(isDeviceV2FieldKey(value));
 }
@@ -105,7 +109,7 @@ export function parsePeriodicHistoryPage(value: unknown, id: string, input: Peri
   const items = record['items'].map(value => {
     const row = object(value, ['id', 'segmentId', 'key', 'type', 'state', 'policyRevision', 'manifestFingerprint',
       'streamId', 'epoch', 'sampleSequence', 'monotonicMs', 'effectiveIntervalMs', 'receivedAt']);
-    assert(typeof row['id'] === 'string' && /^[1-9][0-9]{0,18}$/.test(row['id']) && BigInt(row['id']) <= 9223372036854775807n
+    assert(typeof row['id'] === 'string' && /^[1-9][0-9]{0,18}$/.test(row['id']) && compareRecordIds(row['id'], '9223372036854775807') <= 0
       && typeof row['segmentId'] === 'string' && /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/.test(row['segmentId']));
     key(row['key']); uint(row['type'], 1, 4); fingerprint(row['manifestFingerprint']);
     for (const name of ['policyRevision', 'streamId', 'epoch', 'sampleSequence']) uint(row[name]);
@@ -114,7 +118,7 @@ export function parsePeriodicHistoryPage(value: unknown, id: string, input: Peri
     return { ...row, state: parseHistoryStateValue(row['state'], row['key'], row['type']) } as unknown as PeriodicHistoryItem;
   });
   assert(new Set(items.map(row => row.id)).size === items.length && (record['nextCursor'] === null || items.length > 0)
-    && items.every((row, index) => index === 0 || BigInt(row.id) < BigInt(items[index - 1].id)));
+    && items.every((row, index) => index === 0 || compareRecordIds(row.id, items[index - 1].id) < 0));
   return { logicalDeviceId: id, from: query.from, to: query.to, items, nextCursor: record['nextCursor'] as string | null,
     retention: { maxAgeMs: PERIODIC_HISTORY_MAX_AGE_MS, maxRecords: PERIODIC_HISTORY_MAX_RECORDS },
     source: 'broker-telemetry', timeBasis: 'serverReceivedAt', timeQuality: 'receipt-only', recordedTypes: [1, 2, 3, 4] };
@@ -130,11 +134,14 @@ export function periodicHistoryCurves(rows: PeriodicHistoryItem[]) {
     groups.get(identity)!.push(row);
   }
   return [...groups.values()].flatMap(values => {
-    values.sort((a, b) => a.receivedAt - b.receivedAt || (BigInt(a.id) < BigInt(b.id) ? -1 : 1));
+    // The server clock can move backwards. Preserve insertion order for gaps
+    // and use receipt times only for the axis and continuity checks.
+    values.sort((a, b) => compareRecordIds(a.id, b.id));
     const numbers = values.map(row => row.state.value)
       .filter((value): value is number => typeof value === 'number' && Number.isFinite(value));
     if (!numbers.length) return [];
-    const from = values[0].receivedAt, span = Math.max(1, values.at(-1)!.receivedAt - from);
+    const times = values.map(row => row.receivedAt);
+    const from = Math.min(...times), to = Math.max(...times), span = Math.max(1, to - from);
     const min = Math.min(...numbers), max = Math.max(...numbers);
     const scale = Math.max(1, Math.abs(min), Math.abs(max));
     const low = min / scale, height = max / scale - low;
@@ -157,6 +164,6 @@ export function periodicHistoryCurves(rows: PeriodicHistoryItem[]) {
       else paths.push(`M${x},${y}`);
       dots.push({ x, y }); previous = row;
     }
-    return { key: values[0].key, type: values[0].type, paths, dots, from, to: values.at(-1)!.receivedAt, min, max };
+    return { key: values[0].key, type: values[0].type, paths, dots, from, to, min, max };
   });
 }
