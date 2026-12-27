@@ -7,6 +7,48 @@ type StartupPort = Pick<AppUpdaterPort, 'current'> & {
   notifyAppReady(): Promise<{ bundle: AppBundle }>;
 };
 
+const HIDDEN = '.ion-page-hidden,.ion-page-invisible,[hidden],[inert],[aria-hidden="true"]';
+const ROUTE_CONTROLS = 'input:not([type="hidden"]),button,select,textarea,ion-input,ion-button,' +
+  'ion-select,ion-toggle,ion-textarea,ion-searchbar,ion-checkbox,ion-radio,ion-range,' +
+  'canvas,video[controls],iframe[src],iframe[srcdoc]';
+
+function inViewport(rect: DOMRect, view: Window): boolean {
+  return rect.width > 0 && rect.height > 0 && rect.right > 0 && rect.bottom > 0 &&
+    rect.left < view.innerWidth && rect.top < view.innerHeight;
+}
+
+function shown(element: Element, view: Window): boolean {
+  const style = view.getComputedStyle(element);
+  return style.visibility === 'visible' && Number(style.opacity) !== 0 && style.display !== 'none';
+}
+
+// An outlet can already fill the screen while its only child is a scroll
+// mask or a hidden login form. Stop at the first painted piece of the route.
+function hasContent(target: Element, view: Window): boolean {
+  const doc = target.ownerDocument;
+  const { Node, NodeFilter } = doc.defaultView!;
+  const walker = doc.createTreeWalker(target, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT, {
+    acceptNode(node) {
+      if (node.nodeType === Node.TEXT_NODE) {
+        if (!node.nodeValue?.trim()) return NodeFilter.FILTER_SKIP;
+        const range = doc.createRange();
+        range.selectNodeContents(node);
+        return typeof range.getBoundingClientRect === 'function' && inViewport(range.getBoundingClientRect(), view)
+          ? NodeFilter.FILTER_ACCEPT : NodeFilter.FILTER_SKIP;
+      }
+      const el = node as Element;
+      if (el.matches(`${HIDDEN},.ion-page,script,style,template,noscript`) || !shown(el, view)) {
+        return NodeFilter.FILTER_REJECT;
+      }
+      const image = el.localName === 'img' && (el as HTMLImageElement).naturalWidth > 0;
+      if ((image || el.matches(ROUTE_CONTROLS)) &&
+          inViewport(el.getBoundingClientRect(), view)) return NodeFilter.FILTER_ACCEPT;
+      return NodeFilter.FILTER_SKIP;
+    },
+  });
+  return !!walker.nextNode();
+}
+
 export function renderedRoute(doc: Document): Element | undefined {
   const view = doc.defaultView;
   if (!view || doc.visibilityState !== 'visible') return;
@@ -16,21 +58,13 @@ export function renderedRoute(doc: Document): Element | undefined {
     // The home tabs share a persistent outer page. Its first descendant can
     // belong to an invisible or departing tab that still has layout boxes.
     for (const target of Array.from(page.querySelectorAll('ion-content,main,form'))) {
-      if (target.closest('.ion-page') !== page || !target.childElementCount ||
-          target.closest('.ion-page-hidden,.ion-page-invisible,[hidden],[inert],[aria-hidden="true"]') ||
-          !target.getClientRects().length) continue;
-      const rect = target.getBoundingClientRect();
-      if (rect.width <= 0 || rect.height <= 0 || rect.right <= 0 || rect.bottom <= 0 ||
-          rect.left >= view.innerWidth || rect.top >= view.innerHeight) continue;
+      if (target.closest('.ion-page') !== page || !target.hasChildNodes() || target.closest(HIDDEN) ||
+          !target.getClientRects().length || !inViewport(target.getBoundingClientRect(), view)) continue;
       // Opacity is not inherited. A fully transparent parent hides the
       // content even when getComputedStyle(target).opacity is still "1".
       let element: Element | null = target;
-      while (element) {
-        const style = view.getComputedStyle(element);
-        if (style.visibility !== 'visible' || Number(style.opacity) === 0 || style.display === 'none') break;
-        element = element.parentElement;
-      }
-      if (element) continue;
+      while (element && shown(element, view)) element = element.parentElement;
+      if (element || !hasContent(target, view)) continue;
       if (visible) return; // The two participants in a route transition are still on screen.
       visible = page;
       break;
@@ -48,8 +82,10 @@ function paintedPage(signal: AbortSignal): Promise<Element | undefined> {
   return new Promise(resolve => {
     let previous: Element | undefined;
     let frame = 0;
+    let retry: ReturnType<typeof setTimeout> | undefined;
     const stop = () => {
       cancelAnimationFrame(frame);
+      clearTimeout(retry);
       previous = undefined;
     };
     const finish = (page?: Element) => {
@@ -63,7 +99,10 @@ function paintedPage(signal: AbortSignal): Promise<Element | undefined> {
       const page = renderedRoute(document);
       if (page && page === previous) return finish(page);
       previous = page;
-      frame = requestAnimationFrame(sample);
+      // Keep consecutive frames for confirmation, but don't walk a blank
+      // document on every frame while waiting for a route to load.
+      if (page) frame = requestAnimationFrame(sample);
+      else retry = setTimeout(watch, 100);
     };
     // A background reload can be frozen for longer than the ready timeout.
     // Match native's foreground window and never count frames across visits.
