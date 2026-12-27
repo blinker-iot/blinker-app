@@ -356,7 +356,6 @@ i {
     + button { border-top: 1px solid $border-color; }
     &[aria-selected='true'], &:active {
       background: rgba(var(--ion-color-primary-rgb), 0.1);
-      color: $accent;
     }
 
     @media (hover: hover) {
