@@ -313,6 +313,28 @@ describe('Esp32ProvisionPage existing-device flow', () => {
     expect(first.allocations.complete).not.toHaveBeenCalled();
   });
 
+  it.each(['other cloud card', 'BLE-only card', 'lookup unavailable'] as const)(
+    'blocks a reset board before touching the original card when instance resolution reports %s', async conflict => {
+      const h = harness();
+      await expect((h.page as any).loadReconfigureContext()).resolves.toBe(true);
+      h.management.resolveDeviceInstanceV2.mockImplementation(async (_instance: Uint8Array, product: string) => {
+        if (conflict === 'lookup unavailable') throw Error('offline');
+        const other = { logicalDeviceId: 'device_22222222-2222-4222-8222-222222222222', name: 'Hybrid light' };
+        return { status: 200, data: { device: conflict === 'BLE-only card' && product === 'cloud' ? null : other } };
+      });
+      await expect((h.page as any).installBlinkerIdentity()).rejects.toThrow();
+      expect(h.management.resolveDeviceInstanceV2.mock.calls.map(call => call[1])).toEqual(
+        conflict === 'BLE-only card' ? ['cloud', 'ble_direct'] : ['cloud']);
+      expect(h.management.resolveDeviceInstanceV2).toHaveBeenCalledWith(info().slice(4, 20), 'cloud');
+      expect(h.credentials.save).not.toHaveBeenCalled();
+      expect(h.management.createDeviceKeyV2).not.toHaveBeenCalled();
+      expect(h.management.revealDeviceKeyV2).not.toHaveBeenCalled();
+      expect(h.management.rotateDeviceKeyV2).not.toHaveBeenCalled();
+      expect(h.management.registerDirectAdminV2).not.toHaveBeenCalled();
+      expect(h.management.resetDirectAdminV2).not.toHaveBeenCalled();
+      expect(h.requests.map(request => request[1])).toEqual([BlinkerConfigOperation.GetInfo]);
+    });
+
   it('rotates the original logical device only after reset was verified', async () => {
     const { page, management, credentials, requests } = harness();
     management.rotateDeviceKeyV2.mockResolvedValue({

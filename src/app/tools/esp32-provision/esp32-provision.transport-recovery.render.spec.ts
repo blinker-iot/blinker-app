@@ -896,6 +896,15 @@ describe('same-device BLE and SoftAP recovery on the production page', () => {
     f.buttons()[1].click(); await f.settle();
     expect(!!f.element.querySelector('#discover-softap')).toBe(mode === 'discovery');
     expect(!!f.element.querySelector('#system-connected-help')).toBe(mode === 'manual');
+    if (mode === 'manual') {
+      const help = f.element.querySelector('#system-connected-help')!.textContent;
+      const view = f.element.querySelector<HTMLButtonElement>('button[aria-describedby="system-connected-help"]')!;
+      expect(view.disabled).toBe(false);
+      expect(view.textContent?.trim()).toBe('已连接热点，只读查看');
+      expect(help).toContain('已连接热点，只读查看');
+      expect(help).not.toContain('重新开始');
+      expect(f.restart()).toBeNull();
+    }
     expect(f.element.textContent?.includes('系统 WLAN')).toBe(mode === 'manual');
     expect(!!f.element.querySelector('#device-name')).toBe(automatic);
     expect(f.automatic()?.disabled === false).toBe(automatic);

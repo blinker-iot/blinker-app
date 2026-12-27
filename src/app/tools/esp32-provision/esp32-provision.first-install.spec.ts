@@ -808,6 +808,41 @@ describe('AR-4n explicit first-install Page on the original identity/stage chain
     noGenericWrites();
   });
 
+  it('bounds a stuck listener removal after cancellation without treating a pending native close as released', async () => {
+    const late = deferred<void>(), native = deferred<void>();
+    vi.mocked(WiFiProv.addListener).mockImplementation(async () => ({ remove: vi.fn(async () => {}) }));
+    const f = await setup(); await f.connect();
+    const work = tracked(f.page.provision()); await turn();
+    expect(f.page.handoffWaiting).toBe('cloud');
+    const remove = vi.mocked(f.page['listeners'][0].remove).mockReturnValueOnce(late.promise);
+    vi.mocked(WiFiProv.stopBleScan).mockReturnValueOnce(native.promise);
+    f.page.cancelHandoff(); await turn();
+    const released = vi.fn(), failed = vi.fn();
+    void f.page['releasePlugin']().then(released, failed);
+    try {
+      expect(remove).toHaveBeenCalledOnce();
+      await vi.advanceTimersByTimeAsync(15_001);
+      expect(released).not.toHaveBeenCalled();
+      expect(failed).not.toHaveBeenCalled();
+      native.resolve(undefined); await turn();
+      expect(failed).toHaveBeenCalledOnce();
+      expect(f.page.statusMessage).toContain('关闭尚未确认');
+      expect(f.page.canOperate).toBe(false);
+      await f.page.startOver();
+      expect(remove).toHaveBeenCalledTimes(2);
+      expect(f.page.phase).toBe('idle');
+      late.resolve(undefined); await turn();
+      expect(f.page.canOperate).toBe(true);
+      expect(released).not.toHaveBeenCalled();
+      expect(WiFiProv.createDevice).toHaveBeenCalledOnce();
+      expect(f.management.createDeviceKeyV2).not.toHaveBeenCalled();
+      expect(WiFiProv.provisionBlinkerWifi).not.toHaveBeenCalled();
+      noGenericWrites();
+    } finally {
+      native.resolve(undefined); late.resolve(undefined); await work; await turn();
+    }
+  });
+
   it('keeps an unconfirmed close after cancelling a handoff until the user explicitly restarts', async () => {
     const f = await setup(); await f.connect();
     const work = tracked(f.page.provision()); await turn();
@@ -950,6 +985,36 @@ describe('AR-4n explicit first-install Page on the original identity/stage chain
     expect(f.page.canProvision).toBe(true);
     f.page.selectNetwork(unknown);
     expect(f.page.canProvision).toBe(true);
+  });
+
+  it('keeps the chosen WPA2 password limit across a target refresh before creating an identity', async () => {
+    const f = await setup(); await f.connect();
+    const secured = { ssid: 'protected', security: 'wifiAuthWpa2Psk', rssi: -40 };
+    f.page.networks = [secured];
+    f.page.selectNetwork(secured);
+    f.page.editTargetPassword('1234567');
+    expect(f.page.canProvision).toBe(false);
+
+    const refreshed = { ...secured, rssi: -53 };
+    vi.mocked(WiFiProv.scanWifiNetworks).mockResolvedValueOnce({ networks: [refreshed] });
+    await f.page.scanWifiNetworks();
+    expect(f.page.selectedTargetNetwork).toBe(refreshed);
+    expect(f.page.targetPasswordError).toContain('8');
+    expect(f.page.canProvision).toBe(false);
+    await f.page.provision();
+    expect(f.store.prepareNew).not.toHaveBeenCalled();
+    expect(f.management.createDeviceKeyV2).not.toHaveBeenCalled();
+    expect(WiFiProv.provisionBlinkerWifi).not.toHaveBeenCalled();
+    f.page.editTargetPassword('12345678');
+    expect(f.page.canProvision).toBe(true);
+
+    vi.mocked(WiFiProv.scanWifiNetworks).mockResolvedValueOnce({
+      networks: [refreshed, { ...refreshed, security: 'wifiAuthOpen' }],
+    });
+    await f.page.scanWifiNetworks();
+    expect(f.page.selectedTargetNetwork).toBeUndefined();
+    expect(f.page.targetChoiceNotice).toContain('开放');
+    expect(f.page.canProvision).toBe(false);
   });
 
   it('rejects an oversized target SSID before creating a device identity and lets the user correct it in place', async () => {

@@ -1435,6 +1435,7 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
     if (!this.canOperate || !this.sessionReady || this.operationBusy || this.isScanning) return;
     const generation = this.generation;
     this.finishTargetSsidEdit();
+    const picked = this.pickedNetwork;
     this.retireTargetChoices();
     this.scanningNetworks = true;
     this.reportNetworkScan('正在让 ESP32 扫描附近 Wi-Fi…');
@@ -1443,6 +1444,14 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
       const response = await this.localStep(() => this.localDiagnosticStep('wifi-scan', () => WiFiProv.scanWifiNetworks()));
       if (!this.current(generation)) return;
       this.networks = [...response.networks].sort((a, b) => b.rssi - a.rssi);
+      // A rescan replaces row objects. Keep the explicit password rules only
+      // for the same unambiguous SSID/security, never for a typed name alone.
+      if (picked && picked.ssid === this.ssid && !this.isOpenNetwork(picked.security)) {
+        const matches = this.networks.filter(row => row.ssid === picked.ssid);
+        if (matches.length && matches.every(row => row.security === picked.security)) {
+          this.pickedNetwork = matches[0];
+        }
+      }
       this.reportNetworkScan(this.networks.length
         ? `ESP32 发现 ${this.networks.length} 个 Wi-Fi 网络`
         : this.readOnlySoftAp ? 'ESP32 未返回 Wi-Fi 扫描结果' : 'ESP32 未返回 Wi-Fi 列表，也可以手动输入 SSID');
@@ -2651,6 +2660,18 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
       assertWiFiProvCloudTransport(transport);
     }
     const admin = this.adminCoordinator(management);
+    if (!allocation && this.reconfigureContext && !info.hasDeviceKey && !info.hasAccessState) {
+      // A reset board can still have a Cloud association. Check it before
+      // resuming a checkpoint or preparing a rotation for the selected card.
+      const original = this.reconfigureContext.logicalDeviceId;
+      const cloud = await this.accountStep(() => management.resolveDeviceInstanceV2(info.deviceInstanceId, 'cloud'));
+      if (cloud.data.device === null) {
+        const ble = await this.accountStep(() => management.resolveDeviceInstanceV2(info.deviceInstanceId, 'ble_direct'));
+        if (ble.data.device !== null) throw this.cloudRegistrationCapabilityRequired();
+      } else if (cloud.data.device.logicalDeviceId !== original) {
+        throw new ProvisioningNotice('扫描到的设备不是当前重新配网的原设备');
+      }
+    }
     if (isolatedAccess && !allocation && info.hasAccessState) {
       // Do not use resume(): a pending checkpoint can replay registration,
       // rotation or Bootstrap. This check has no device or Cloud write effect.
@@ -3791,6 +3812,19 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
     if (!this.canOperate) throw new ProvisioningNotice('配网页面已关闭');
   }
 
+  private async removePluginListener(listener: PluginListenerHandle): Promise<void> {
+    // Only bound the wait for this handle. A timeout leaves the close failed
+    // and the lease held until an explicit retry confirms removal.
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await Promise.race([listener.remove(), new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error('WIFIPROV_LISTENER_REMOVE_TIMEOUT')), 15_000);
+      })]);
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
+    }
+  }
+
   private async releasePluginNow(): Promise<void> {
     // A late SDK start must finish before native close and lease release.
     await this.initializing?.catch(() => undefined);
@@ -3813,7 +3847,7 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
         ? { attempt: this.completionAttempt, lease: this.softApCloudLease, owner: this.softApIsolatedOwner, cleared: false, finish }
         : undefined;
       const close = foreign ? [] : [WiFiProv.stopBleScan(), this.stageClosing ?? this.retireSoftApLocal(pending)];
-      const results = await Promise.allSettled([...close, ...this.listeners.map(listener => listener.remove())]);
+      const results = await Promise.allSettled([...close, ...this.listeners.map(listener => this.removePluginListener(listener))]);
       // Only the native close calls can retire the SDK. A listener error
       // still prevents lease release, but cannot force an app restart.
       if (results.slice(0, close.length).some(result =>
