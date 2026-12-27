@@ -26,6 +26,7 @@ export class DeviceV2ShareInvitationService {
   private generation = 0;
   private previewEpoch = -1;
   private deferredPreview?: { generation: number; epoch: number };
+  private resumeLink?: { visit: object; epoch: number; url?: string };
 
   constructor(private readonly data: DataService, private readonly sharing: DeviceV2SharingService) {
     let account = data.auth?.uuid;
@@ -69,6 +70,20 @@ export class DeviceV2ShareInvitationService {
   get hasPending(): boolean { return this.reference !== null; }
   get code(): string | null { return typeof this.reference === 'string' ? this.reference : null; }
 
+  // Android can deliver a link on either side of the foreground event.
+  // Keep at most one until the visible page has rechecked its old preview.
+  holdNativeLinkUntilRecheck(): (resume?: boolean) => void {
+    const visit = {};
+    this.resumeLink = { visit, epoch: this.data.sessionEpoch };
+    return (resume = false) => {
+      const held = this.resumeLink;
+      if (!held || held.visit !== visit) return;
+      this.resumeLink = undefined;
+      if (resume && held.url && held.epoch === this.data.sessionEpoch && this.data.isAuthCommitted &&
+          this.preparePastedInvitation(held.url, 'native')) void this.refresh();
+    };
+  }
+
   // Pasted and native invitations stay out of URLs, history and logs.
   // The receiving page loads the preview after navigation succeeds.
   preparePastedInvitation(input: string, source: 'home' | 'manual' | 'native' = 'home'): (() => void) | undefined {
@@ -77,7 +92,14 @@ export class DeviceV2ShareInvitationService {
     // Explicit native links and manual input may continue through login.
     // Never bind a paste to a replacement account still being saved.
     const anonymous = (source === 'manual' || source === 'native') && !this.data.auth;
-    if (!code || this.busy || (!anonymous && (!this.data.isAuthCommitted || !this.data.auth?.uuid))) return;
+    if (!code || (!anonymous && (!this.data.isAuthCommitted || !this.data.auth?.uuid))) return;
+    const held = this.resumeLink;
+    if (source === 'native' && held && held.epoch === this.data.sessionEpoch && this.reference &&
+        code !== this.reference && (this.state().phase === 'preview' || this.state().phase === 'loading')) {
+      held.url ??= input;
+      return;
+    }
+    if (this.busy) return;
     if (this.reference && (source !== 'native' || code === this.reference || !this.canReplaceInvitation())) return;
     return this.reserveNavigation(code);
   }
@@ -118,6 +140,7 @@ export class DeviceV2ShareInvitationService {
   private reserveNavigation(reference: ShareInvitationReference): () => void {
     // Early page entry can start and finish a preview before navigation settles.
     // Keep the visit distinct across refreshes and retries with the same code.
+    this.resumeLink = undefined;
     const visit = this.navigation = {};
     this.generation++;
     this.reference = reference;
@@ -131,6 +154,7 @@ export class DeviceV2ShareInvitationService {
   private stageReference(reference: ShareInvitationReference): boolean {
     if (JSON.stringify(this.reference) === JSON.stringify(reference) && this.busy) return true;
 
+    this.resumeLink = undefined;
     this.navigation = undefined;
     this.generation++;
 
@@ -146,6 +170,7 @@ export class DeviceV2ShareInvitationService {
   private get busy(): boolean { return ['loading', 'accepting', 'declining'].includes(this.state().phase); }
 
   clear(): void {
+    this.resumeLink = undefined;
     this.navigation = undefined;
     this.deferredPreview = undefined;
     this.generation++;

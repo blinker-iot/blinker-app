@@ -195,11 +195,14 @@ describe('Online trends production template', () => {
     f.element.querySelector<HTMLButtonElement>('.refresh-action')!.click(); await f.fixture.whenStable();
     expect(f.element.querySelector('[role="alert"]')!.textContent).toContain('手动刷新');
     expect(f.page.state().writeBlocked).toBe(true);
+    expect(f.element.querySelector('.runtime-phase')?.textContent).toContain('尚未确认');
+    expect(f.element.querySelector('.policy-note')).toBeNull();
     expect(f.page.state().draftKeys).toEqual(['reading', 'humidity']);
     expect(f.history.read).toHaveBeenCalledTimes(2); expect(f.history.detail).toHaveBeenCalledTimes(2);
     f.element.querySelector<HTMLButtonElement>('.refresh-action')!.click(); await f.fixture.whenStable();
     expect(f.page.state().draftEnabled).toBe(false); expect(f.page.state().draftKeys).toEqual(['reading', 'humidity']);
     expect(f.page.state().writeBlocked).toBe(false);
+    expect(f.element.querySelector('.runtime-phase')?.textContent).toContain('已收到归档样本');
     expect(f.history.read).toHaveBeenCalledTimes(3); expect(f.history.detail).toHaveBeenCalledTimes(3);
     expect(f.history.save).not.toHaveBeenCalled();
   });
@@ -310,6 +313,25 @@ describe('Online trends production template', () => {
     expect(f.element.querySelector('fieldset')).toBeNull();
     expect(f.element.querySelectorAll('.chart-card')).toHaveLength(0); expect(f.element.querySelector('.history-row')).toBeNull();
   });
+  it('does not diagnose missing sampling from a stale Manifest when the new history read fails', async () => {
+    const f = await render({ fields: false, phase: 'unavailable', empty: true });
+    expect(f.element.querySelector('.sampling-help')).not.toBeNull();
+    const updated = { ...f.detail, manifestFingerprint: 'b'.repeat(64), fields: [{ key: 'reading', type: 2 }],
+      runtime: { phase: 'manifest-changed', failures: 0 } };
+    f.history.detail.mockResolvedValue(updated);
+    f.history.read.mockRejectedValueOnce(Error('history timeout'));
+    await f.page.refresh(); await f.fixture.whenStable();
+    expect(f.page.state().writeBlocked).toBe(true);
+    expect(f.element.querySelector('.runtime-phase')?.textContent).toContain('尚未确认');
+    expect(f.element.querySelector('.policy-card .empty-state, .sampling-help, .unavailable-fields')).toBeNull();
+    expect(f.element.querySelector('.history-link')).not.toBeNull();
+    f.element.querySelector<HTMLButtonElement>('.refresh-action')!.click(); await f.fixture.whenStable();
+    expect(f.element.querySelector('.runtime-phase')?.textContent).toContain('设备能力已变化');
+    expect(f.element.querySelector('fieldset input')).not.toBeNull();
+    expect(f.page.state().writeBlocked).toBe(false);
+    expect(f.history.save).not.toHaveBeenCalled();
+  });
+
   it('offers history instead of unusable recording controls and distinguishes an absent manifest', async () => {
     const f = await render({ fields: false, phase: 'disabled', empty: true });
     f.page.state.update(s => ({ ...s, detail: { ...s.detail!, policy: null } }));
