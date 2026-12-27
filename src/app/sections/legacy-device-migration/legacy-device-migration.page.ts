@@ -809,7 +809,10 @@ export class LegacyDeviceMigrationPage implements OnDestroy {
   ionViewWillLeave(): void {
     this.themeVisit++;
     this.picture = undefined;
-    if (!this.detail && !this.busy && !this.savingBatch && this.accountReady && this.preview) {
+    // Only a confirmed page can resume. The server can return that next
+    // preview page again, but a pending save must never be replayed here.
+    if (!this.detail && !this.savingBatch && this.accountReady && this.preview
+      && (!this.busy || (!this.syncResult && !this.preview.previewComplete && this.preview.nextPage !== null))) {
       this.imports.rememberInterrupted?.(this.preview, this.syncResult, this.previewNames);
     }
     if (!this.returningHome && this.step >= 3) {

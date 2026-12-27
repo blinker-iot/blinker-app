@@ -1425,6 +1425,43 @@ describe('legacy device automatic import', () => {
     page.ngOnDestroy();
   });
 
+  it('resumes the last confirmed preview page after leaving during the next read, only on user action', async () => {
+    const { page, imports, data } = harness();
+    const continuation = new LegacyImportService({} as any, data as any);
+    Object.assign(imports, {
+      rememberInterrupted: continuation.rememberInterrupted.bind(continuation),
+      takeInterrupted: continuation.takeInterrupted.bind(continuation),
+      clearInterrupted: continuation.clearInterrupted.bind(continuation),
+    });
+    const delayed = new Subject<unknown>();
+    imports.preview.mockResolvedValueOnce(previewPage(1)).mockReturnValueOnce(firstValueFrom(delayed))
+      .mockResolvedValueOnce(previewPage(null));
+    imports.sync.mockResolvedValue({ results: [], nextOffset: null, summary: { saved: 0, failed: 1 } });
+    try {
+      const running = page.sync();
+      await vi.waitFor(() => expect(imports.preview).toHaveBeenCalledTimes(2));
+      page.ionViewWillLeave();
+      expect(page.preview).toBeUndefined();
+      expect(page.phone).toBe('');
+      expect(page.password).toBe('');
+      await page.ionViewWillEnter();
+      delayed.next(previewPage(null));
+      await running;
+      expect(page.step).toBe(2);
+      expect(page.preview?.nextPage).toBe(1);
+      expect(page.preview?.items).toEqual([]);
+      expect(continuation.takeInterrupted()).toBeUndefined();
+      expect(imports.preview).toHaveBeenCalledTimes(2);
+      expect(imports.sync).not.toHaveBeenCalled();
+      await page.sync();
+      expect(imports.preview.mock.calls[2][0]).toEqual({ authorization: 'opaque', page: 1 });
+      expect(imports.sync.mock.calls).toEqual([['opaque', 0]]);
+    } finally {
+      continuation.clearInterrupted();
+      page.ngOnDestroy();
+    }
+  });
+
   it('resumes an interrupted read without saving before the last page', async () => {
     const { page, imports } = harness();
     imports.preview.mockResolvedValueOnce(previewPage(1)).mockRejectedValueOnce(new Error('offline'));

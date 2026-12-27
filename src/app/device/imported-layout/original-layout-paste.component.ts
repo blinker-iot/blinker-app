@@ -55,7 +55,7 @@ export function pastedCells(paste: OriginalLayoutPaste): Cell[] {
             <summary>核对组件名称和尺寸</summary>
             <ul aria-label="布局组件预览">
               @for (widget of preview.document.dashboard; track $index) {
-                <li>{{ widget['t0'] || widget.key || widget.type }} · {{ widget.type }} · {{ widget.cols }} × {{ widget.rows }}</li>
+                <li>{{ widget['t0'] ?? (widget.key || widget.type) }} · {{ widget.type }} · {{ widget.cols }} × {{ widget.rows }}</li>
               }
             </ul>
           </details>

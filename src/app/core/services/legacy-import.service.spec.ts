@@ -585,6 +585,29 @@ describe('legacy source inventory', () => {
     expect(restored[2].key).toBe('');
   });
 
+  it('keeps later 2.0 tab slots on a cold offline open without restoring cleared labels or live selections', async () => {
+    const dashboard = [
+      { type: 'tab', key: 'mode', tex2: '通风', tex3: '浇水 // Pump', tex4: '全部',
+        icon1: 'fal fa-lightbulb', icon3: 'fal fa-bolt', icon4: 'fal fa-power-off', val: '11111' },
+      { type: 'tab', key: 'other', t2: '', tex2: '已清空', ico4: '', icon4: 'fal fa-lock',
+        tex3: 'https://private.invalid', icon2: '//private.invalid', tex4: 0 },
+      { type: 'num', key: 'temp', tex3: '非选项', icon2: 'fal fa-lock' },
+    ];
+    const record = { ...summary, snapshot: { ...summary.snapshot, layout: { format: 'layouter', data: { dashboard } } } };
+    const online = harness(vi.fn().mockReturnValue(of({ status: 200, data: record })));
+    await online.service.detail(source);
+    const key = previewKey(online.data.auth, API.ACCOUNT.LEGACY_IMPORTS)!;
+    expect(localStorage.getItem(key)).not.toMatch(/已清空|非选项|fa-lock|private|11111/);
+    const cold = harness(vi.fn().mockImplementation(offline));
+    const preview = await cold.service.detail(source, true);
+    expect(preview.previewOnly).toBe(true);
+    const restored = readOriginalDocument(preview.snapshot.layout)!.dashboard;
+    expect(restored[0]).toMatchObject({ t2: '通风', t3: '浇水 // Pump', t4: '全部',
+      ico1: 'fal fa-lightbulb', ico3: 'fal fa-bolt', ico4: 'fal fa-power-off' });
+    expect(restored[1]).toMatchObject({ t2: '', ico4: '', t4: 0 });
+    expect(restored[0]['val']).toBeUndefined();
+  });
+
   it('keeps the bundled skin and tile typography on a cold offline open without caching arbitrary settings', async () => {
     const background = { img: 'assets/img/bg/4.jpg', isFull: false };
     const label = { type: 'tex', key: 'mode', bg: 2, size: 14, col: '#222', tex: '工作模式', tex1: '手动' };

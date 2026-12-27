@@ -515,7 +515,7 @@ describe('original layout generation from visible capabilities', () => {
     t.http.expectNone(() => true);
   });
 
-  it.each(['account', 'scopeKey', 'active', 'endpoints', 'cancel', 'destroy'])('retires outstanding generation on %s', async reason => {
+  it.each(['account', 'scopeKey', 'active', 'endpoints', 'allowAi', 'cancel', 'destroy'])('retires outstanding generation on %s', async reason => {
     const t = await mount();
     const pending = t.page.generate();
     const request = t.http.expectOne(API.INTERFACE_GENERATE);
@@ -531,6 +531,44 @@ describe('original layout generation from visible capabilities', () => {
     await pending;
     expect(t.page.busy).toBe(false);
     expect(t.page.generated).toBe(false);
+    expect(t.adopt).not.toHaveBeenCalled();
+    t.http.expectNone(API.INTERFACE_GENERATE);
+  });
+
+  it('keeps a manual retry busy when the cancelled request finishes rejecting', async () => {
+    const t = await mount();
+    const first = t.page.generate();
+    t.http.expectOne(API.INTERFACE_GENERATE).error(new ProgressEvent('error'));
+    t.page.cancel();
+    t.http.expectNone(API.INTERFACE_GENERATE);
+    const retry = t.page.generate();
+    const current = t.http.expectOne(API.INTERFACE_GENERATE);
+    await first;
+    expect(t.page.busy).toBe(true);
+    expect(t.page.message).toBe('');
+    current.flush(JSON.stringify(proposed));
+    await retry;
+    expect(t.page.busy).toBe(false);
+    expect(t.page.generated).toBe(true);
+    expect(t.adopt).not.toHaveBeenCalled();
+    t.http.expectNone(API.INTERFACE_GENERATE);
+  });
+
+  it('keeps only the free layout when AI access changes after a response but before its adoption', async () => {
+    const t = await mount();
+    await generateOnce(t);
+    t.page.prompt = '仅保留开关';
+    const pending = t.page.generate();
+    t.http.expectOne(API.INTERFACE_GENERATE).flush(JSON.stringify(proposed));
+    t.set('allowAi', false);
+    expect(t.page.creditScope).toBeUndefined();
+    const denied = t.page.generate();
+    t.set('allowAi', true);
+    await Promise.all([pending, denied]);
+    expect(t.page.prompt).toBe('');
+    expect(t.page.busy).toBe(false);
+    expect(t.page.generated).toBe(false);
+    expect(t.page.entries.map(x => x.widget.key)).toEqual([sw.key, num.key, txt.key]);
     expect(t.adopt).not.toHaveBeenCalled();
     t.http.expectNone(API.INTERFACE_GENERATE);
   });

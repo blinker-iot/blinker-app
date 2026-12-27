@@ -87,6 +87,25 @@ describe('OriginalBackgroundPickerComponent', () => {
     expect(c.customUrl).toBe('');
   });
 
+  it('can confirm the selected preset after a failed original preview without validating an empty URL', () => {
+    const images = observePictures();
+    const c = new OriginalBackgroundPickerComponent();
+    const confirmed = vi.fn();
+    c.confirmed.subscribe(confirmed);
+    c.select('assets/img/bg/2.jpg');
+    c.originalPicture = { ...originalSkin(), background: { img: 'https://example.org/bg?sig=fixture', isFull: true } };
+    c.confirmingOriginal = true;
+    c.previewOriginal();
+    images[0].dispatchEvent(new Event('error'));
+    expect(c.customError).toBeTruthy();
+    expect(c.customUrl).toBe('');
+    c.position(true);
+    c.confirm();
+    expect(confirmed).toHaveBeenCalledOnce();
+    expect(confirmed.mock.calls[0][0].background).toEqual({ img: 'assets/img/bg/2.jpg', isFull: true });
+    expect(images).toHaveLength(1);
+  });
+
   it('copies input and emits separate preview/confirmation snapshots', () => {
     const c = new OriginalBackgroundPickerComponent(), input = originalSkin();
     c.skin = input;
