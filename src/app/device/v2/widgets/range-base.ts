@@ -1,4 +1,5 @@
 import { Directive, OnChanges, OnDestroy, signal } from '@angular/core';
+import { deviceUiRange } from '../../../core/device-v2/endpoint-control';
 import { WidgetBase } from './widget-base';
 import { AnimatedNumber } from './animated-number';
 import { clamp, decimalsOf, numeric, present, quantize, ratio } from './widget-kit';
@@ -26,6 +27,7 @@ export abstract class RangeWidgetBase extends WidgetBase implements OnChanges, O
   protected dragging = false;
   private rangeBinding?: string;
   private reported?: number;
+  private reportedStep?: number;
   private timer?: ReturnType<typeof setTimeout>;
   private linear?: LinearDrag;
   private repeater?: { pointerId: number; start: number; startLocal: number | null; timer?: ReturnType<typeof setTimeout> };
@@ -36,7 +38,28 @@ export abstract class RangeWidgetBase extends WidgetBase implements OnChanges, O
   get step(): number { return this.card.field.step && this.card.field.step > 0 ? this.card.field.step : 1; }
 
   get value(): number {
-    return this.local() ?? clamp(numeric(this.card.value) ?? this.min, this.min, this.max);
+    return this.local() ?? this.reportedStep ?? clamp(numeric(this.card.value) ?? this.min, this.min, this.max);
+  }
+
+  // Use the same decimal step for the gesture start and its preview. Never
+  // reinterpret local edits, telemetry overrides or stateless action drafts.
+  private readbackStep(): number | undefined {
+    const { field, value, controlAvailable } = this.card;
+    if (controlAvailable !== true || field.manifestType !== 3 || field.valueType !== 'number'
+      || typeof value !== 'number' || value !== field.value || !Number.isFinite(value)
+      || Math.fround(value) !== value) return undefined;
+    const range = deviceUiRange(field);
+    if (!range || value < range.minimum || value > range.maximum) return undefined;
+    const { minimum, maximum, step } = range;
+    const candidate = quantize(value, minimum, maximum, step);
+    if (candidate === undefined || Math.fround(candidate) !== value) return undefined;
+    for (const adjacent of [candidate - step, candidate + step]) {
+      if (adjacent === candidate) return undefined;
+      // At an endpoint quantize can return the candidate itself.
+      const neighbour = quantize(adjacent, minimum, maximum, step);
+      if (neighbour === undefined || neighbour !== candidate && Math.fround(neighbour) === value) return undefined;
+    }
+    return candidate;
   }
 
   protected get displayedValue(): number { return this.displayed.value() ?? this.value; }
@@ -53,6 +76,7 @@ export abstract class RangeWidgetBase extends WidgetBase implements OnChanges, O
   }
 
   ngOnChanges(): void {
+    this.reportedStep = this.readbackStep();
     // A pending command can temporarily disable its own card. Preserve its
     // feedback, but never carry a live gesture across a disabled interval.
     const binding = JSON.stringify([this.controlBinding, this.min, this.max, this.step, this.card.controlAvailable !== false]);

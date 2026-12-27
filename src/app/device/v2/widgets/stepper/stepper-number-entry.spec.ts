@@ -43,6 +43,47 @@ describe('stepper native numeric entry', () => {
     };
   }
 
+  function liveFloat(card: PanelCard, sample: number, overrides: Partial<PanelCard['field']> = {}): PanelCard {
+    const value = Math.fround(sample);
+    return { ...card, controlAvailable: true, value, field: { ...card.field, value, manifestKind: 0,
+      manifestType: 3, minimum: 0, maximum: 30, step: 0.1, ...overrides } };
+  }
+
+  it('does not send when the same decoded Float32 step is re-entered, even with trailing zeroes', () => {
+    const t = create();
+    t.update(liveFloat(t.model, 23.7));
+    t.focus(); t.type('23.70'); t.blur();
+    expect(t.act).not.toHaveBeenCalled();
+    expect(t.input.value).toBe('23.7');
+    expect(t.input.getAttribute('aria-valuenow')).toBe('23.7');
+    expect(t.model.value).toBe(Math.fround(23.7));
+    t.focus(); t.type('24.2');
+    t.update(liveFloat(t.model, 23.9));
+    expect(t.input.value).toBe('24.2');
+    t.key('Enter'); t.blur();
+    expect(t.act).toHaveBeenCalledExactlyOnceWith({ kind: 'range', value: 24.2 });
+  });
+
+  it('disables plus at a Float32 upper step and decrements once from the confirmed step', () => {
+    const t = create();
+    t.update(liveFloat(t.model, 23.9, { maximum: 23.9 }));
+    expect(t.fixture.nativeElement.querySelector('button[aria-label="增加"]').disabled).toBe(true);
+    t.step('pointerdown', '减少'); t.step('pointerup', '减少');
+    expect(t.act).toHaveBeenCalledExactlyOnceWith({ kind: 'range', value: 23.8 });
+  });
+
+  it('does not infer a Float32 step from unavailable, mismatched, off-grid or ambiguous samples', () => {
+    const t = create();
+    const field = liveFloat(t.model, 23.7);
+    for (const next of [liveFloat(t.model, 23.7, { manifestType: 4 }), liveFloat(t.model, 23.75),
+      liveFloat(t.model, 23.7, { step: 1e-7 }), liveFloat(t.model, 23.7, { step: undefined }),
+      liveFloat(t.model, 23.7, { value: Math.fround(23.9) }), { ...field, controlAvailable: false }]) {
+      t.update(next);
+      expect(t.component.value).toBe(next.value);
+    }
+    expect(t.act).not.toHaveBeenCalled();
+  });
+
   it('isolates invalid drafts and starts clean after destruction', () => {
     const a = create(), b = create();
     a.focus(); a.type('101'); a.key('Enter');

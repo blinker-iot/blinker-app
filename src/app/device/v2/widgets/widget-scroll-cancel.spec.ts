@@ -1,5 +1,6 @@
 import type { Type } from '@angular/core';
 import { TestBed } from '@angular/core/testing';
+import { decodeStatePageBody, encodeCommandBody, type DeviceV2ManifestField } from '../../../core/protocol/device-v2';
 import { DialWidgetComponent } from './dial/dial-widget';
 import { DpadWidgetComponent } from './dpad/dpad-widget';
 import { GradientWidgetComponent } from './gradient/gradient-widget';
@@ -128,6 +129,40 @@ describe('QA5 scroll cancellation preserves explicit control actions', () => {
       pointer(element, 'pointerdown', 65, 50, 8);
       pointer(element, 'pointerup', 65, 50, 8);
       expect(action).toHaveBeenCalledExactlyOnceWith({ kind: 'range', value: 65 });
+    });
+
+  it.each([['level', '.lvl-track'], ['gradient', '.gs-track']] as const)(
+    'does not resend the decoded Float32 step on %s and preserves a drag across a new report', (kind, selector) => {
+      const { fixture, action, card } = setup(kind);
+      const field: DeviceV2ManifestField = { id: 1, key: 'original', kind: 0, type: 3, access: 3,
+        constraints: { minimum: 0, maximum: 30, step: 0.1, unit: '°C' } };
+      const report = (sample: number, revision: number) => {
+        const encoded = encodeCommandBody(field, sample);
+        const page = decodeStatePageBody(Uint8Array.of(0xa5, 0, revision, 1, 0, 2, 1, 3, 1, 4, ...encoded), [field]);
+        const value = page.values[field.key].value;
+        expect(value).toBe(Math.fround(sample));
+        const next: PanelCard = { ...card, value, controlAvailable: true,
+          widget: { ...card.widget, options: { orientation: 'horizontal' } },
+          field: { ...card.field, ...field.constraints, value, manifestType: field.type,
+            manifestKind: field.kind, valueType: 'number' } };
+        fixture.componentRef.setInput('card', next);
+        fixture.detectChanges();
+        return next;
+      };
+      const original = report(23.7, 1);
+      const track = target(fixture.nativeElement.querySelector(selector));
+      track.getBoundingClientRect = () => new DOMRect(0, 0, 300, 100);
+      pointer(track, 'pointerdown', 237); pointer(track, 'pointerup', 237);
+      expect(action).not.toHaveBeenCalled();
+      expect(track.getAttribute('aria-valuenow')).toBe('23.7');
+      expect(original.field.value).toBe(Math.fround(23.7));
+
+      pointer(track, 'pointerdown', 237, 50, 8); pointer(track, 'pointermove', 242, 50, 8);
+      report(23.9, 2);
+      expect(track.getAttribute('aria-valuenow')).toBe('24.2');
+      expect(action).not.toHaveBeenCalled();
+      pointer(track, 'pointerup', 242, 50, 8);
+      expect(action).toHaveBeenCalledExactlyOnceWith({ kind: 'range', value: 24.2 });
     });
 
   it('keeps the live slider gesture across a report and a label change on the same binding', () => {
