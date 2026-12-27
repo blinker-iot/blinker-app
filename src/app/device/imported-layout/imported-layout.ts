@@ -272,6 +272,8 @@ export class ImportedLayoutComponent implements OnChanges, OnDestroy {
   studio?: StudioSession;
   private generatedScope?: string;
   private clearedDraft = false;
+  protected confirmingClear = false;
+  private clearUndo?: { empty: Cell[]; entries: DraftEntry[] };
   private example?: { scopeKey: string; entries: DraftEntry[] };
   private storageKey?: string;
   // Only advance alongside the displayed document or our own successful write.
@@ -381,6 +383,7 @@ export class ImportedLayoutComponent implements OnChanges, OnDestroy {
   private resetBoard(editing: boolean): void {
     this.replacingUnavailableDraft = false;
     this.clearedDraft = false;
+    this.clearUndo = undefined;
     this.example = undefined;
     this.relocationFor = undefined;
     this.studio = this.generatedScope = undefined;
@@ -616,6 +619,56 @@ export class ImportedLayoutComponent implements OnChanges, OnDestroy {
     this.saved = entries;
     this.customized = true;
     return undefined;
+  }
+
+  protected get canManageComponents(): boolean {
+    return !this.destroyed && this.devicePage && !this.allowBlank && !!this.original && !this.shared
+      && !this.layoutConflict && !this.form && !this.studio && !this.choosingSkin && this.canPasteInEditor;
+  }
+
+  async clearComponents(): Promise<void> {
+    if (!this.canManageComponents || !this.cells.length || this.confirmingClear || this.exitConfirmation || !this.exitAlerts) return;
+    const cells = this.cells, session = this.editSession;
+    // Gridster can move an item without replacing the array while the prompt is opening.
+    const geometry = cells.map(item => positions(item.grid));
+    const current = () => this.canManageComponents && !this.exitConfirmation && session === this.editSession
+      && this.cells === cells && cells.length === geometry.length && cells.every(({ grid }, i) => {
+        const p = geometry[i];
+        return p && grid.x === p.x && grid.y === p.y && grid.cols === p.cols && grid.rows === p.rows;
+      });
+    this.confirmingClear = true;
+    try {
+      const alert = await this.exitAlerts.create({
+        header: '清空全部组件？', message: '仅清空当前组件草稿，保留背景。点保存后生效。',
+        buttons: [{ text: '取消', role: 'cancel' }, { text: '清空组件', role: 'clear' }],
+      });
+      if (!current()) { alert.remove(); return; }
+      await alert.present();
+      const result = await alert.onDidDismiss();
+      if (result.role !== 'clear' || !current()) return;
+      const entries = cells.map(({ index, widget }, i) => ({ index, widget: { ...widget, ...geometry[i] } }));
+      this.cells = [];
+      this.clearUndo = { empty: this.cells, entries };
+      this.clearedDraft = true;
+      this.status = '背景已保留，可点左上角撤销清空。保存后生效。';
+    } catch {
+      if (current()) this.status = '未能确认清空，原草稿已保留。';
+    } finally {
+      this.confirmingClear = false;
+      if (!this.destroyed) this.changeDetector?.markForCheck();
+    }
+  }
+
+  // An added component, a pasted layout (even []) or a restore owns a new
+  // array. Never let an old undo overwrite that replacement.
+  protected get canUndoClear(): boolean { return this.clearUndo?.empty === this.cells; }
+
+  undoClear(): void {
+    if (!this.canManageComponents || !this.clearUndo || !this.canUndoClear) return;
+    this.cells = this.clearUndo.entries.map(cell);
+    this.clearUndo = undefined;
+    this.clearedDraft = false;
+    this.status = '已撤销清空。';
   }
 
   restore(): void {

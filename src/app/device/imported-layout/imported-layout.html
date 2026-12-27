@@ -22,6 +22,15 @@
           @if (!studio && !choosingSkin) {
             <button type="button" class="toggle-keys" aria-label="显示组件键名" [attr.aria-pressed]="showKeys"
               (click)="showKeys = !showKeys"><i [class]="showKeys ? 'original-icons icon-eye-open' : 'original-icons icon-eye-close'"></i></button>
+            @if (canManageComponents) {
+              @if (canUndoClear) {
+                <button type="button" class="undo-clear" aria-label="撤销清空" title="撤销清空"
+                  (click)="undoClear()"><i class="fal fa-undo" aria-hidden="true"></i></button>
+              } @else if (cells.length) {
+                <button type="button" class="clear-components" aria-label="清空组件" title="清空组件"
+                  [disabled]="confirmingClear" (click)="clearComponents()"><i class="original-icons icon-trash" aria-hidden="true"></i></button>
+              }
+            }
           }
         </div>
       } @else {

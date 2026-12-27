@@ -283,6 +283,107 @@ describe('original Blinker document editing and safe endpoint binding', () => {
     return { data, record, view, root, board, send, generate, key, click, enterEditor };
   }
 
+  it('clears only draft components after confirmation, supports undo and preserves the chosen background on reopen', async () => {
+    let role = 'cancel';
+    const alerts = { create: vi.fn(async () => ({ present: async () => {}, onDidDismiss: async () => ({ role }) })) };
+    const { root, view, board, record, key, send, click, enterEditor } = await mountPasteEditor(alerts);
+    const original = JSON.stringify(record);
+    try {
+      enterEditor();
+      click('.edit-background');
+      click('.popup [aria-label="全屏背景 3"]');
+      click('.popup .actions button:last-child');
+      const picture = { img: 'assets/img/bg/f3.jpg', isFull: true };
+      expect(board.skin.background).toEqual(picture);
+      board.cells[0].grid.x = 2;
+      expect(root.querySelector('.clear-components')).not.toBeNull();
+      expect(root.querySelector('nav .restore')?.textContent).toContain('恢复原版');
+      click('.clear-components');
+      await view.whenStable();
+      expect(alerts.create).toHaveBeenCalledOnce();
+      expect(board.cells[0].grid.x).toBe(2);
+      role = 'clear';
+      click('.clear-components');
+      await vi.waitFor(() => expect(board.cells).toEqual([]));
+      view.detectChanges();
+      expect(board.skin.background).toEqual(picture);
+      expect(board.hasUnsavedChanges).toBe(true);
+      expect(localStorage.getItem(key)).toBeNull();
+      role = 'cancel';
+      expect(await board.canDeactivate()).toBe(false);
+      click('.undo-clear');
+      expect(board.cells[0].grid.x).toBe(2);
+      expect(board.cells[0].widget.key).toBe('old');
+      expect(board.skin.background).toEqual(picture);
+      role = 'clear';
+      click('.clear-components');
+      await vi.waitFor(() => expect(board.cells).toEqual([]));
+      click('.save-layout');
+      expect(JSON.parse(localStorage.getItem(key)!).items).toEqual([]);
+      view.componentRef.setInput('record', { ...record });
+      view.detectChanges();
+      expect(board.cells).toEqual([]);
+      expect(board.skin.background).toEqual(picture);
+      enterEditor();
+      expect(root.querySelector('.clear-components, .undo-clear')).toBeNull();
+      click('nav .restore');
+      expect(board.cells[0].widget.key).toBe('old');
+      click('.cancel-layout');
+      expect(board.cells).toEqual([]);
+      expect(board.skin.background).toEqual(picture);
+      expect(JSON.stringify(record)).toBe(original);
+      expect(send).not.toHaveBeenCalled();
+    } finally { view.destroy(); }
+  });
+
+  it('preserves a pending paste on clear and retires undo when that paste replaces the empty draft', async () => {
+    const alerts = { create: async () => ({ present: async () => {}, onDidDismiss: async () => ({ role: 'clear' }) }) };
+    const { root, view, board, key, click, enterEditor } = await mountPasteEditor(alerts);
+    try {
+      enterEditor();
+      const input = root.querySelector<HTMLTextAreaElement>('.paste-source')!;
+      input.value = '[]';
+      input.dispatchEvent(new Event('input'));
+      click('.parse-paste');
+      click('.clear-components');
+      await vi.waitFor(() => expect(board.cells).toEqual([]));
+      click('.save-layout');
+      expect(input.value).toBe('[]');
+      expect(root.querySelector('.draft-paste .paste-warning[role="alert"]')).not.toBeNull();
+      expect(root.querySelector('.undo-clear')).not.toBeNull();
+      click('.confirm-paste');
+      expect(root.querySelector('.undo-clear')).toBeNull();
+      board.undoClear();
+      expect(board.cells).toEqual([]);
+      click('.cancel-layout');
+      expect(board.cells[0].widget.key).toBe('old');
+      expect(localStorage.getItem(key)).toBeNull();
+    } finally { view.destroy(); }
+  });
+
+  it.each(['cancel', 'session', 'conflict', 'move', 'destroy'])(
+    'ignores a late clear-components confirmation after %s', async reason => {
+      let dismiss!: (role: { role: string }) => void;
+      const alerts = { create: vi.fn(async () => ({ present: async () => {},
+        onDidDismiss: () => new Promise<{ role: string }>(resolve => { dismiss = resolve; }) })) };
+      const { page, data } = fixture(alerts);
+      page.devicePage = true;
+      page.edit();
+      const pending = page.clearComponents();
+      await vi.waitFor(() => expect(dismiss).toBeDefined());
+      if (reason === 'cancel') { page.cancel(); page.edit(); }
+      if (reason === 'session') data.sessionEpoch++;
+      if (reason === 'conflict') page.layoutConflict = true;
+      if (reason === 'move') page.cells[0].grid.x = 4;
+      if (reason === 'destroy') page.ngOnDestroy();
+      dismiss({ role: 'clear' });
+      await pending;
+      expect(page.cells).toHaveLength(3);
+      expect(page.cells[0].grid.x).toBe(reason === 'move' ? 4 : 0);
+      expect(localStorage.length).toBe(0);
+      if (reason !== 'destroy') page.ngOnDestroy();
+    });
+
   it('keeps an edited caption mounted but isolates duplicate keys, replacements and cancelled drafts', async () => {
     const { root, view, board, enterEditor, click, send } = await mountPasteEditor();
     const tiles = () => Array.from(root.querySelectorAll('gridster-item'));
