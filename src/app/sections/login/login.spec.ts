@@ -1548,6 +1548,124 @@ describe('Login code production template and lifecycle', () => {
     expect(interval).not.toHaveBeenCalled(); expect(f.page.countdown).toBe(0);
   });
 
+  it.each(['resume', 'registration re-entry'])('keeps an untouched code expired across clock rollback on %s', async step => {
+    const f = await render();
+    const steady = vi.spyOn(performance, 'now').mockReturnValue(1_000);
+    const cached = step === 'registration re-entry';
+    if (cached) { f.page.setRegistration(true); f.page.registrationAgreed = true; await f.settle(); }
+    f.button.click();
+    (await f.issuedEmailRequest()).flush({ status: 200, data: { expires_in: 30 } }); await f.settle();
+    f.enter('code', '0123'); await f.settle();
+    if (cached) f.page.ionViewWillLeave();
+    else f.active.next(false);
+    // 31 real seconds elapsed while the wall clock was set back one minute.
+    steady.mockReturnValue(32_000);
+    vi.setSystemTime(Date.now() - 29_000);
+    if (cached) f.page.ionViewWillEnter();
+    else f.active.next(true);
+    await f.settle();
+    const submit = f.page.login(); await f.settle();
+    f.http.expectNone(API.AUTH.EMAIL_LOGIN);
+    await submit;
+    expect(f.page.expiredEntry).toBe(true);
+    expect(f.element.querySelector<HTMLButtonElement>('button[type=submit]')!.disabled).toBe(true);
+    expect(f.page.countdown).toBe(29);
+    expect(f.notice.showToast).toHaveBeenCalledExactlyOnceWith('codeSent');
+  });
+
+  it('does not revive an expired SMS installation limit or its deferred notice after clock rollback', async () => {
+    TestBed.configureTestingModule({ providers: [
+      { provide: HTTP_INTERCEPTORS, useClass: ServerInterceptor, multi: true },
+    ] });
+    const f = await render('China');
+    const steady = vi.spyOn(performance, 'now').mockReturnValue(0);
+    f.enter('phone', '13800000000'); await f.settle();
+    f.button.click(); await f.settle();
+    f.http.expectOne(API.AUTH.ALTCHA_CHALLENGE).flush({
+      algorithm: 'SHA-256', challenge: 'challenge', maxnumber: 100, salt: 'salt', signature: 'signature',
+    });
+    await f.settle();
+    const post = f.http.expectOne(API.AUTH.PHONE_CODE);
+    f.active.next(false);
+    post.flush({ errorCode: 'COMMON_RATE_LIMITED', scope: 'sms_install_day' },
+      { status: 429, statusText: 'Too Many Requests', headers: { 'Retry-After': '125' } });
+    await f.settle();
+    steady.mockReturnValue(125_000);
+    vi.setSystemTime(Date.now() - 60_000);
+    f.active.next(true); await f.settle();
+    f.active.next(false); f.active.next(true);
+    f.enter('phone', '13800000001'); await f.settle();
+    expect(f.notice.showToast).not.toHaveBeenCalled();
+    expect(f.button.disabled).toBe(false);
+    f.http.expectNone(API.AUTH.ALTCHA_CHALLENGE);
+    f.http.expectNone(API.AUTH.PHONE_CODE);
+  });
+
+  it.each([60_000, 2_000])('rejects the original code on a %i ms wall rollback without a usable monotonic clock', async rollback => {
+    const f = await render();
+    f.button.click();
+    const post = await f.issuedEmailRequest();
+    const start = Date.now();
+    // A non-finite sample supplies no second clock, including at issuance.
+    vi.spyOn(performance, 'now').mockReturnValue(Number.NaN);
+    post.flush({ status: 200, data: { expires_in: 30 } }); await f.settle();
+    f.enter('code', '0123'); await f.settle();
+    vi.setSystemTime(start + 5_000);
+    f.active.next(false);
+    vi.setSystemTime(start + 5_000 - rollback);
+    f.active.next(true); await f.settle();
+    expect(f.page.expiredEntry).toBe(true);
+    expect(f.page.countdown).toBe(55);
+    expect(f.button.disabled).toBe(true);
+    vi.setSystemTime(start + 31_000 - rollback);
+    const submit = f.page.login(); await f.settle();
+    f.http.expectNone(API.AUTH.EMAIL_LOGIN);
+    await submit;
+    expect(f.page.expiredEntry).toBe(true);
+    expect(f.notice.showToast).toHaveBeenCalledExactlyOnceWith('codeSent');
+  });
+
+  it('retires a daily limit after a forward jump even without performance.now', async () => {
+    const f = await render('China');
+    const start = Date.now();
+    try {
+      vi.stubGlobal('performance', undefined);
+      f.page.startCountdown(125_000, true);
+      expect(f.page.countdown).toBe(125);
+      f.active.next(false);
+      vi.setSystemTime(start + 125_000);
+      f.active.next(true);
+      expect(f.page.countdown).toBe(0);
+      vi.setSystemTime(start);
+      f.page.phone = '13800000001';
+      expect(f.page.countdown).toBe(0);
+    } finally { vi.unstubAllGlobals(); }
+  });
+
+  it('keeps a forward expiry final on rollback but starts fresh clocks on a successful resend', async () => {
+    const f = await render();
+    const start = Date.now();
+    const steady = vi.spyOn(performance, 'now').mockReturnValue(100);
+    f.button.click();
+    (await f.issuedEmailRequest()).flush({ status: 200, data: { expires_in: 90 } }); await f.settle();
+    f.enter('code', '0123'); await f.settle();
+    f.active.next(false); vi.setSystemTime(start + 90_000); f.active.next(true);
+    expect(f.page.expiredEntry).toBe(true);
+    f.active.next(false); vi.setSystemTime(start); f.active.next(true); await f.settle();
+    expect(f.page.expiredEntry).toBe(true);
+    expect(f.button.disabled).toBe(false);
+    steady.mockReturnValue(40_000);
+    f.button.click();
+    (await f.issuedEmailRequest()).flush({ status: 200, data: { expires_in: 30 } }); await f.settle();
+    expect(f.page.code).toBe('');
+    f.enter('code', '4567'); await f.settle();
+    f.active.next(false); steady.mockReturnValue(50_000); f.active.next(true);
+    expect(f.page.expiredEntry).toBe(false);
+    expect(f.page.countdown).toBe(50);
+    f.active.next(false); steady.mockReturnValue(70_000); f.active.next(true);
+    expect(f.page.expiredEntry).toBe(true);
+  });
+
   it('D6 expires after a 65 second clock jump even when only one interval callback runs', async () => {
     const f = await render();
     f.button.click();

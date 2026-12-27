@@ -46,6 +46,36 @@ const CODE_COOLDOWN_MS = 60_000;
 // Older email responses contain no duration. Do not infer it from the cooldown.
 const SMS_VALIDITY_SECONDS = 300;
 type CodeMethod = 'phone' | 'email';
+
+function codeTime() {
+  let monotonic: number | undefined;
+  try {
+    const sample = globalThis.performance?.now?.();
+    if (Number.isFinite(sample)) monotonic = sample;
+  } catch { /* Some WebViews expose an unusable performance clock. */ }
+  return { wall: Date.now(), monotonic };
+}
+
+// A suspended WebView may pause its monotonic clock. A wall-clock correction
+// may go backwards. Keep the greatest elapsed time observed for this receipt.
+function codeTimer(durationMs: number, start: ReturnType<typeof codeTime>, purpose: 'validity' | 'cooldown') {
+  let elapsed = 0;
+  let lastWall = start.wall;
+  return (now = codeTime()) => {
+    const steady = start.monotonic !== undefined && now.monotonic !== undefined
+      ? now.monotonic - start.monotonic : undefined;
+    // A wall rollback without a usable second clock invalidates the original
+    // code. It must not release the UI cooldown; the server enforces limits.
+    if (purpose === 'validity' && now.wall < lastWall && (steady === undefined || steady < 0)) {
+      elapsed = durationMs;
+    }
+    lastWall = now.wall;
+    elapsed = Math.max(elapsed, now.wall - start.wall, steady ?? 0);
+    return Math.max(0, durationMs - elapsed);
+  };
+}
+type CodeTimer = ReturnType<typeof codeTimer>;
+
 type LoginRequest = {
   provider: CodeMethod | 'wechat' | 'github' | 'bindWechat' | 'bindEmail' | 'skipEmail' | 'restore' | 'profile';
   epoch: number;
@@ -84,7 +114,7 @@ export class LoginPage implements OnDestroy {
   registrationAgreed = false;
   // Each tab holds only the delivery hint for its current recipient. Editing
   // that recipient invalidates the hint; the entered code never follows a tab.
-  private codeHints: Partial<Record<CodeMethod, { validUntil: number; duration: number; label: string }>> = {};
+  private codeHints: Partial<Record<CodeMethod, { remainingMs?: CodeTimer; duration: number; label: string }>> = {};
   get codeDuration(): number { return this.codeHints[this.method]?.duration ?? 0; }
   get codeHint(): string { return this.codeHints[this.method]?.label ?? 'ACCOUNT.VERIFY_CODE'; }
 
@@ -184,13 +214,13 @@ export class LoginPage implements OnDestroy {
       this.syncCountdown();
       return;
     }
-    const deadline = this.codeHints[this.method]?.validUntil ?? 0;
-    const now = Date.now();
+    const timer = this.codeHints[this.method]?.remainingMs;
+    const remaining = timer?.() ?? 0;
     // A new entry may also be the first input after expiry, including on
-    // returning to this tab. A zero deadline alone can mean an unknown TTL.
-    const elapsed = this.codeHint === 'ACCOUNT.CODE_EXPIRED' || (deadline > 0 && deadline <= now);
+    // returning to this tab. A missing timer alone can mean an unknown TTL.
+    const elapsed = this.codeHint === 'ACCOUNT.CODE_EXPIRED' || (timer && remaining === 0);
     if (elapsed && (value || this.timedEntryMethod === this.method)) delete this.codeHints[this.method];
-    this.timedEntryMethod = this.completeCode(value) && deadline > now ? this.method : undefined;
+    this.timedEntryMethod = this.completeCode(value) && remaining > 0 ? this.method : undefined;
     this.enteredCode = value;
   }
   get expiredEntry(): boolean {
@@ -205,7 +235,7 @@ export class LoginPage implements OnDestroy {
     return (hours ? hours + ':' : '') + pair(Math.floor(seconds / 60) % 60) + ':' + pair(seconds % 60);
   }
   private countdownTimer?: ReturnType<typeof setInterval>;
-  private readonly countdownUntil = new Map<string, number>();
+  private readonly cooldowns = new Map<string, CodeTimer>();
   private get countdownKey(): string { return this.method === 'phone' ? `phone:${this.phone}` : 'email'; }
   private pageVisible = false;
   private readonly visibilitySubscription: Subscription;
@@ -286,7 +316,7 @@ export class LoginPage implements OnDestroy {
       this.selectedMethod = this.phoneAvailable ? 'phone' : 'email';
       this.phone = this.email = this.code = '';
       this.choosingEmail = false;
-      this.countdownUntil.clear();
+      this.cooldowns.clear();
     }
     if (!this.pageVisible) {
       this.pageVisible = true;
@@ -403,7 +433,7 @@ export class LoginPage implements OnDestroy {
     this.registering = this.registrationAgreed = false;
     this.clearCodeHint();
     this.loginStatus = 'ACCOUNT.SESSION_ENDED';
-    this.countdownUntil.clear();
+    this.cooldowns.clear();
     this.phone = this.email = this.code = '';
     this.socialMessage = '';
   }
@@ -414,7 +444,7 @@ export class LoginPage implements OnDestroy {
     this.viewSubscriptions?.unsubscribe();
     this.cancelCodePreparation();
     this.cancelPendingLogin();
-    this.stopCountdownTimer();
+    this.syncCountdown();
   }
 
   ngOnDestroy(): void {
@@ -533,14 +563,15 @@ export class LoginPage implements OnDestroy {
       // A hidden page retains the deadline for an accepted POST, without a timer.
       if (!current()) return;
       if (result === true) {
+        const received = codeTime();
         this.resetRecipientCode(method);
         const minutes = validity % 60 === 0;
         this.codeHints[method] = validity ? {
-          validUntil: Date.now() + validity * 1000,
+          remainingMs: codeTimer(validity * 1000, received, 'validity'),
           duration: minutes ? validity / 60 : validity,
           label: minutes ? 'ACCOUNT.CODE_MINUTES' : 'ACCOUNT.CODE_SECONDS',
-        } : { validUntil: 0, duration: 0, label: 'ACCOUNT.CODE_EMAIL_HINT' };
-        this.startCountdown();
+        } : { duration: 0, label: 'ACCOUNT.CODE_EMAIL_HINT' };
+        this.startCountdown(CODE_COOLDOWN_MS, false, received);
       } else if (retryAfterSeconds) {
         // No new code was issued. Keep any previous code and its original expiry.
         this.startCountdown(retryAfterSeconds * 1000, installationLimit);
@@ -555,9 +586,9 @@ export class LoginPage implements OnDestroy {
         if (!retryAfterSeconds) {
           this.pendingCodeFailure = () => current() ? 'sendCodeFailed' : undefined;
         } else if (installationLimit) {
-          const until = this.countdownUntil.get('sms-installation') ?? 0;
-          this.pendingCodeFailure = () => current() && until > Date.now()
-            && this.countdownUntil.get('sms-installation') === until ? 'smsDailyLimit' : undefined;
+          const daily = this.cooldowns.get('sms-installation');
+          this.pendingCodeFailure = () => current() && daily && this.cooldowns.get('sms-installation') === daily
+            && daily() > 0 ? 'smsDailyLimit' : undefined;
         }
       }
     } finally {
@@ -581,9 +612,9 @@ export class LoginPage implements OnDestroy {
   }
 
   // UI only: authoritative send limits remain on the existing Auth service.
-  startCountdown(durationMs = CODE_COOLDOWN_MS, installationLimit = false) {
+  startCountdown(durationMs = CODE_COOLDOWN_MS, installationLimit = false, received = codeTime()) {
     if (this.destroyed) return;
-    this.countdownUntil.set(installationLimit ? 'sms-installation' : this.countdownKey, Date.now() + durationMs);
+    this.cooldowns.set(installationLimit ? 'sms-installation' : this.countdownKey, codeTimer(durationMs, received, 'cooldown'));
     this.syncCountdown();
   }
 
@@ -592,23 +623,31 @@ export class LoginPage implements OnDestroy {
   }
 
   private syncCountdown(): void {
+    const now = codeTime();
+    let wait = 0;
+    // Expire inactive recipients too, even if the clock jumps back before
+    // the user switches back. Only the SMS installation limit spans numbers.
+    const recipient = this.countdownKey;
+    for (const [key, timer] of this.cooldowns) {
+      const remaining = timer(now);
+      if (!remaining) this.cooldowns.delete(key);
+      else if (key === recipient || (key === 'sms-installation' && this.method === 'phone')) {
+        wait = Math.max(wait, remaining);
+      }
+    }
+    for (const hint of Object.values(this.codeHints)) {
+      if (hint?.remainingMs && !hint.remainingMs(now)) {
+        delete hint.remainingMs;
+        hint.duration = 0;
+        hint.label = 'ACCOUNT.CODE_EXPIRED';
+      }
+    }
     if (!this.canPresent) {
       this.stopCountdownTimer();
       return;
     }
-    const now = Date.now();
-    // An installation quota applies across phone numbers but never to email or code entry.
-    const daily = this.method === 'phone' ? this.countdownUntil.get('sms-installation') ?? 0 : 0;
-    const deadline = Math.max(daily, this.countdownUntil.get(this.countdownKey) ?? 0);
-    this.countdown = Math.max(0, Math.ceil((deadline - now) / 1000));
-    if (this.countdown === 0) this.countdownUntil.delete(this.countdownKey);
-    const hint = this.codeHints[this.method];
-    if (hint?.validUntil && now >= hint.validUntil) {
-      hint.validUntil = 0;
-      hint.duration = 0;
-      hint.label = 'ACCOUNT.CODE_EXPIRED';
-    }
-    if (this.countdown === 0 && !hint?.validUntil) {
+    this.countdown = Math.ceil(wait / 1000);
+    if (this.countdown === 0 && !this.codeHints[this.method]?.remainingMs) {
       this.stopCountdownTimer();
     } else if (this.countdownTimer === undefined) {
       this.countdownTimer = setInterval(() => this.syncCountdown(), 1000);
