@@ -111,9 +111,12 @@
           <i class="fal fa-envelope"></i>
         </div>
         <input
+          #emailField
           type="email"
           [ngModel]="email"
           (ngModelChange)="changeEmail($event); suggestEmail()"
+          (compositionstart)="beginEmailComposition()"
+          (compositionend)="finishEmailComposition(emailField.value)"
           name="email"
           inputmode="email"
           autocapitalize="none"

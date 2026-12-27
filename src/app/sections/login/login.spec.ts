@@ -1,6 +1,7 @@
 import { HTTP_INTERCEPTORS, provideHttpClient, withInterceptorsFromDi } from '@angular/common/http';
 import { HttpTestingController, provideHttpClientTesting } from '@angular/common/http/testing';
 import { TestBed } from '@angular/core/testing';
+import { COMPOSITION_BUFFER_MODE } from '@angular/forms';
 import { ActivatedRoute, convertToParamMap, provideRouter } from '@angular/router';
 import { SecureStorage } from '@aparajita/capacitor-secure-storage';
 import { Capacitor } from '@capacitor/core';
@@ -470,6 +471,41 @@ describe('Login code production template and lifecycle', () => {
     await f.settle();
     expect(options()).toHaveLength(0);
     expect(f.page.email).toBe('qa@private.example');
+    expect(f.notice.showToast).not.toHaveBeenCalled();
+    f.http.verify();
+  });
+
+  it.each([false, true])('hides suffixes until the IME commits (composition buffering: %s)', async buffered => {
+    TestBed.configureTestingModule({ providers: [{ provide: COMPOSITION_BUFFER_MODE, useValue: buffered }] });
+    const f = await render();
+    const email = f.element.querySelector<HTMLInputElement>('input[name=email]')!;
+    const options = () => f.element.querySelectorAll('#email-suggestions [role=option]');
+    const compose = (type: string, data = '') =>
+      email.dispatchEvent(new CompositionEvent(type, { bubbles: true, data }));
+    email.focus();
+    f.enter('email', 'demo'); await f.settle();
+    email.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true }));
+    await f.settle();
+    expect(email.getAttribute('aria-activedescendant')).toBe('email-option-0');
+    compose('compositionstart');
+    email.value = 'demozhong';
+    email.dispatchEvent(new InputEvent('input', { bubbles: true, data: 'zhong', isComposing: true }));
+    await f.settle();
+    expect(options()).toHaveLength(0);
+    expect(email.hasAttribute('aria-activedescendant')).toBe(false);
+    expect(email.getAttribute('aria-expanded')).toBe('false');
+    const enter = new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true, isComposing: true });
+    email.dispatchEvent(enter);
+    expect(enter.defaultPrevented).toBe(false);
+    f.enter('email', 'demo中');
+    compose('compositionend', '中'); await f.settle();
+    expect(options()[0]?.textContent?.trim()).toBe('demo中@qq.com');
+    expect(email.value).toBe('demo中');
+    compose('compositionstart'); await f.settle();
+    expect(options()).toHaveLength(0);
+    email.blur();
+    compose('compositionend'); await f.settle();
+    expect(options()).toHaveLength(0);
     expect(f.notice.showToast).not.toHaveBeenCalled();
     f.http.verify();
   });

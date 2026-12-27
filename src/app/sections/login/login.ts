@@ -108,15 +108,31 @@ export class LoginPage implements OnDestroy {
 
   emailOptions: string[] = [];
   activeEmailOption = -1;
+  private emailComposing = false;
   @ViewChild('emailMenu') private emailMenu?: ElementRef<HTMLElement>;
 
+  beginEmailComposition(): void {
+    // Android can emit ngModelChange for each provisional IME syllable.
+    this.closeEmailMenu();
+    this.emailComposing = true;
+  }
+
+  finishEmailComposition(value: string): void {
+    if (!this.emailComposing || !this.canPresent || this.method !== 'email') return this.closeEmailMenu();
+    this.emailComposing = false;
+    if (value !== this.email) this.changeEmail(value);
+    this.suggestEmail();
+  }
+
   suggestEmail(): void {
+    if (this.emailComposing) return;
     this.activeEmailOption = -1;
     this.emailOptions = this.method === 'email' && !this.codeBusy ? emailSuggestions(this.email) : [];
     if (this.emailMenu) this.emailMenu.nativeElement.scrollTop = 0;
   }
 
   closeEmailMenu(): void {
+    this.emailComposing = false;
     if (!this.emailOptions.length) return;
     this.activeEmailOption = -1;
     this.emailOptions = [];
@@ -124,7 +140,7 @@ export class LoginPage implements OnDestroy {
   }
 
   selectEmail(address: string): void {
-    if (this.codeBusy || !this.emailOptions.includes(address)) return;
+    if (this.emailComposing || this.codeBusy || !this.emailOptions.includes(address)) return;
     this.changeEmail(address);
     this.closeEmailMenu();
   }
