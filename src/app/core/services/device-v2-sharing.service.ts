@@ -2,7 +2,7 @@ import { HttpClient } from '@angular/common/http';
 import { Injectable, NgZone } from '@angular/core';
 import { AppVisibilityService } from './app-visibility.service';
 import { NtfyService } from './ntfy.service';
-import { firstValueFrom, map, Observable, Subscription } from 'rxjs';
+import { firstValueFrom, map, Observable, Subject, Subscription } from 'rxjs';
 import { API } from '../../configs/api.config';
 import type { DataService } from './data.service';
 import {
@@ -113,19 +113,36 @@ export class OwnerPollRetries {
 // Both owner screens use the same account inventory. Leaving either screen
 // must not make an older member response valid again. Keep only IDs/versions
 // in memory, scoped to this instance, gateway, signed-in user and session.
-const removedOwnerGrants = new WeakMap<DataService, {
+const ownerHistory = new WeakMap<DataService, {
   authority: string; account: string; epoch: number;
   devices: Map<string, Map<string, number>>;
+  invitations: Map<string, { closed: Set<string>; changed: Subject<string> }>;
 }>();
 
-export function ownerGrantRemovals(data: DataService): Map<string, Map<string, number>> {
+function ownerSession(data: DataService) {
   const authority = API.BASE_URL, account = data.auth?.uuid ?? '', epoch = data.sessionEpoch;
-  let state = removedOwnerGrants.get(data);
+  let state = ownerHistory.get(data);
   if (!state || state.epoch !== epoch || state.account !== account || state.authority !== authority) {
-    state = { authority, account, epoch, devices: new Map() };
-    removedOwnerGrants.set(data, state);
+    state = { authority, account, epoch, devices: new Map(), invitations: new Map() };
+    ownerHistory.set(data, state);
   }
-  return state.devices;
+  return state;
+}
+
+export function ownerGrantRemovals(data: DataService): Map<string, Map<string, number>> {
+  return ownerSession(data).devices;
+}
+
+// Remember confirmed terminal IDs, never link codes or recipient addresses.
+// Another instance of the detail page may already be displaying the link.
+export function ownerInvitationHistory(data: DataService, deviceId: string) {
+  const devices = ownerSession(data).invitations;
+  let history = devices.get(deviceId);
+  if (!history) {
+    history = { closed: new Set<string>(), changed: new Subject<string>() };
+    devices.set(deviceId, history);
+  }
+  return history;
 }
 
 // A full owner list defines membership, but its grants can lag a confirmed
@@ -134,6 +151,7 @@ export function reconcileOwnerShares(
   next: DeviceV2OwnerShares,
   before: DeviceV2OwnerShares | undefined,
   removed: Map<string, number>,
+  closedInvitations: Set<string>,
 ): DeviceV2OwnerShares {
   const previous = new Map(before?.shares.map(grant => [grant.shareId, grant] as const));
   const shares: DeviceV2ShareGrant[] = [];
@@ -158,8 +176,13 @@ export function reconcileOwnerShares(
     if (stale && grant.state === 'active') shares.push(grant);
     else removed.set(grant.shareId, Math.max(grant.version, removed.get(grant.shareId) ?? 0));
   }
+  for (const item of next.invitations ?? []) {
+    if (item.state !== 'pending') closedInvitations.add(item.invitationId);
+  }
+  const invitations = closedInvitations.size && next.invitations
+    ? next.invitations.filter(item => !closedInvitations.has(item.invitationId)) : next.invitations;
   return shares.length === next.shares.length && shares.every((grant, i) => grant === next.shares[i])
-    ? next : { ...next, shares };
+    && invitations?.length === next.invitations?.length ? next : { ...next, shares, invitations };
 }
 
 @Injectable({ providedIn: 'root' })

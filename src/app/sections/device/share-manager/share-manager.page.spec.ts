@@ -2235,6 +2235,26 @@ describe('ShareManagerPage input and inventory', () => {
     expect(f.nav.navigateForward).not.toHaveBeenCalled();
     f.page.ngOnDestroy();
   });
+  it('keeps a terminal invitation off the overview when a later GET lags behind', async () => {
+    const f = fixture();
+    const pending = { invitationId: 'closed', state: 'pending', expiresAt: Date.now() + 60_000 };
+    const other = { ...pending, invitationId: 'another' };
+    const owner = { logicalDeviceId: 'owned', shares: [], invitations: [pending, other] };
+    f.data.device = { list: ['owned'], dict: { owned: { config: { isShared: false } } } };
+    f.sharing.listDevice.mockResolvedValueOnce({ ...owner, invitations: [{ ...pending, state: 'accepted' }, other] })
+      .mockResolvedValue(owner);
+    try {
+      await f.page.loadShares();
+      await f.page.loadShares();
+      expect(f.sharing.listDevice).toHaveBeenCalledTimes(2);
+      expect(f.page.pendingShareCount('owned')).toBe(1);
+      expect(f.data.share.byDevice.owned.invitations).toEqual([other]);
+      expect(owner.invitations).toEqual([pending, other]);
+      expect(f.page.activeShareCount('owned')).toBe(0);
+      expect(f.notices.showToast).not.toHaveBeenCalled();
+    } finally { f.page.ngOnDestroy(); }
+  });
+
   it('does not let an earlier manager read undo a concurrently confirmed owner grant change', async () => {
     const f = fixture(), stale = deferred<any>();
     f.data.device.list = ['owned']; f.sharing.listDevice.mockReturnValueOnce(stale.promise);

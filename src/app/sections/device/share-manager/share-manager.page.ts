@@ -25,7 +25,7 @@ import { DeviceV2OwnerShares, DeviceV2PendingInvitation } from 'src/app/core/mod
 import { AppVisibilityService } from 'src/app/core/services/app-visibility.service';
 import { DataService } from 'src/app/core/services/data.service';
 import { API } from '../../../configs/api.config';
-import { DeviceV2SharingService, hasNewShareMember, leaveShareFailureReason, OwnerPollRetries, ownerGrantRemovals, recentlyChangedGrant, reconcileOwnerShares } from 'src/app/core/services/device-v2-sharing.service';
+import { DeviceV2SharingService, hasNewShareMember, leaveShareFailureReason, OwnerPollRetries, ownerGrantRemovals, ownerInvitationHistory, recentlyChangedGrant, reconcileOwnerShares } from 'src/app/core/services/device-v2-sharing.service';
 import { DeviceV2ShareInvitationService, openDirectedInvitation } from 'src/app/core/services/device-v2-share-invitation.service';
 import { PublicConsoleBookmarksService } from 'src/app/core/services/public-console-bookmarks.service';
 import { NoticeService } from 'src/app/core/services/notice.service';
@@ -919,7 +919,7 @@ export class ShareManagerPage implements OnInit, OnDestroy {
   private ownerSnapshot(next: DeviceV2OwnerShares, before?: DeviceV2OwnerShares): DeviceV2OwnerShares {
     const history = ownerGrantRemovals(this.dataService);
     const removed = history.get(next.logicalDeviceId) ?? new Map<string, number>();
-    const snapshot = reconcileOwnerShares(next, before, removed);
+    const snapshot = reconcileOwnerShares(next, before, removed, ownerInvitationHistory(this.dataService, next.logicalDeviceId).closed);
     if (this.visible && this.tab === 'sharing' && this.visibility?.active.value !== false) {
       this.visibleOwners.add(snapshot);
     }
