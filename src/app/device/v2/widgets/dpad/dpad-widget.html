@@ -11,9 +11,10 @@
     @for (direction of directions; track direction) {
       @if (choice(direction); as label) {
         <button type="button" class="dp-key" [class]="direction" [class.on]="active() === direction"
-          [attr.aria-label]="label" data-press [disabled]="!available || (card.disabled && active() !== direction)"
-          (pointerdown)="press($event, direction)" (pointerup)="release($event)" (pointercancel)="release($event)"
-          (lostpointercapture)="release($event)" (click)="tap(direction)" (contextmenu)="$event.preventDefault()">
+          [attr.aria-label]="label" data-press [disabled]="blocked(direction)"
+          (keydown)="keyDown($event, direction)" (keyup)="keyUp($event, direction)" (blur)="keyBlur(direction)"
+          (pointerdown)="press($event, direction)" (pointerup)="release($event, direction)" (pointercancel)="release($event)"
+          (lostpointercapture)="release($event)" (click)="tap(direction, $event)" (contextmenu)="$event.preventDefault()">
           @if (direction === 'center') {
             <span class="dp-label">{{ label }}</span>
           } @else {
