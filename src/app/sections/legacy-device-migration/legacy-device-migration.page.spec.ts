@@ -1202,6 +1202,60 @@ describe('legacy device automatic import', () => {
     page.ngOnDestroy();
   });
 
+  it('retries the directory instead of applying a partial theme or asking for the old login during an outage', async () => {
+    const { imports, page: unused, themes, nav, data } = harness();
+    unused.ngOnDestroy();
+    const all = Array.from({ length: 100 }, (_, i): LegacyImportRecord => ({
+      ...item, sourceCollection: 'devices', sourceId: (i + 1).toString(16).padStart(24, '0'),
+    }));
+    const previews = all.slice(0, 12).map(row => ({ ...row, previewOnly: true as const }));
+    const load = vi.fn()
+      .mockImplementationOnce(async () => {
+        imports.records.next([...previews, ...all.slice(12)]);
+        throw new HttpErrorResponse({ status: 503 });
+      })
+      .mockImplementationOnce(async () => {
+        imports.records.next(previews);
+        throw new HttpErrorResponse({ status: 503 });
+      })
+      .mockImplementationOnce(async () => imports.records.next(all));
+    Object.assign(imports, { load });
+    await TestBed.configureTestingModule({ imports: [LegacyDeviceMigrationPage], providers: [
+      provideRouter([]), provideIonicAngular({ animated: false }),
+      { provide: DataService, useValue: data }, { provide: LegacyImportService, useValue: imports },
+      { provide: LegacyDeviceThemeService, useValue: themes }, { provide: NavController, useValue: nav },
+    ] }).compileComponents();
+    const fixture = TestBed.createComponent(LegacyDeviceMigrationPage);
+    const page = fixture.componentInstance;
+    const root: HTMLElement = fixture.nativeElement;
+    await page.ionViewWillEnter();
+    for (const count of [100, 12]) {
+      fixture.detectChanges();
+      expect(imports.records.value).toHaveLength(count);
+      expect(root.querySelector('.apply-existing, input[name=password]')).toBeNull();
+      expect(page.existingCount).toBe(0);
+      await page.showSaved();
+      await page.openWithTheme();
+      expect(page.themeCount).toBe(0);
+      expect(themes.saveBatch).not.toHaveBeenCalled();
+      expect(nav.navigateRoot).not.toHaveBeenCalled();
+      const retry = root.querySelector<HTMLButtonElement>('button.primary')!;
+      expect(retry.textContent).toContain('重新读取资料');
+      retry.click();
+      await vi.waitFor(() => expect(page.checkingDirectory).toBe(false));
+    }
+    fixture.detectChanges();
+    expect(root.querySelector('.apply-existing')?.textContent).toContain('全部 100 台');
+    await page.showSaved();
+    await page.openWithTheme();
+    expect(themes.saveBatch).toHaveBeenCalledExactlyOnceWith(all.map(({ sourceCollection, sourceId }) =>
+      ({ sourceCollection, sourceId })), 'legacy', expect.any(Function));
+    expect(load).toHaveBeenCalledTimes(3);
+    expect(imports.preview).not.toHaveBeenCalled();
+    expect(imports.sync).not.toHaveBeenCalled();
+    fixture.destroy();
+  });
+
   it('uses the receiving account directory on return and never reauthenticates to retry saving or returning home', async () => {
     const { imports, page, themes, nav } = harness();
     page.phone = page.password = '';
@@ -1220,10 +1274,38 @@ describe('legacy device automatic import', () => {
     nav.navigateRoot.mockResolvedValueOnce(false);
     await page.openWithTheme();
     expect(page.error).toContain('暂时无法返回首页');
+    expect(page.themeApplied).toBe(true);
+    themes.saveBatch.mockReturnValue(false);
     await page.openWithTheme();
+    expect(themes.saveBatch).toHaveBeenCalledTimes(2); // Initial failed write and one successful save.
     expect(nav.navigateRoot).toHaveBeenCalledTimes(2);
+    expect(page.error).toBe('');
     expect(imports.preview).not.toHaveBeenCalled();
     expect(imports.sync).not.toHaveBeenCalled();
+    page.ngOnDestroy();
+  });
+
+  it('saves an explicit change after a cancelled return and does not reuse the result for another batch', async () => {
+    const { imports, page, themes, nav } = harness();
+    const first: LegacyImportRecord = { ...item, sourceCollection: 'devices' };
+    imports.records.next([first]);
+    await page.showSaved();
+    nav.navigateRoot.mockRejectedValueOnce(new Error('cancelled')).mockResolvedValueOnce(false);
+    await page.openWithTheme();
+    expect(page.themeApplied).toBe(true);
+    page.themeChoice = 'modern';
+    expect(page.themeApplied).toBe(false);
+    await page.openWithTheme();
+    expect(themes.saveBatch.mock.calls.map(call => call[1])).toEqual(['legacy', 'modern']);
+    page.backToDevices();
+    const second = { ...first, sourceId: 'b'.repeat(24) };
+    imports.records.next([second]);
+    await page.showSaved();
+    page.themeChoice = 'modern';
+    await page.openWithTheme();
+    expect(themes.saveBatch).toHaveBeenCalledTimes(3);
+    expect(themes.saveBatch).toHaveBeenLastCalledWith([{ sourceCollection: 'devices', sourceId: second.sourceId }],
+      'modern', expect.any(Function));
     page.ngOnDestroy();
   });
 

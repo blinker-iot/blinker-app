@@ -180,6 +180,12 @@
       @if (step === 1) {
         @if (checkingDirectory) {
           <div class="progress" role="status"><h1>正在读取已迁入设备</h1><ion-progress-bar type="indeterminate"></ion-progress-bar></div>
+        } @else if (needsDirectoryRetry) {
+          <p class="notice" role="status">暂时未能读取已迁入设备。</p>
+          <button class="primary" type="button" (click)="checkDirectory()">重新读取资料</button>
+          <button class="link" type="button" (click)="goHome()">返回首页查看</button>
+          <button class="link import-another" type="button" (click)="useAnotherAccount()">重新同步或迁入其他旧账号</button>
+          @if (error) { <p role="alert" class="error">{{ error }}</p> }
         } @else if (existingCount) {
           <img class="art saved" src="img/legacy-import/saved.webp" alt="" />
           <h1>已迁入 <strong>{{ existingCount }}</strong> 台设备</h1>
@@ -190,9 +196,6 @@
           @if (error) { <p role="alert" class="error">{{ error }}</p> }
         } @else {
         <form (ngSubmit)="sync()">
-          @if (directoryFailed) {
-            <p class="notice" role="status">暂时未能读取已迁入设备。<button class="link" type="button" (click)="goHome()">返回首页查看</button></p>
-          }
           <img class="art account" src="img/legacy-import/account.webp" alt="" />
           <h1>验证点灯 2.0 旧账号</h1>
           <a class="destination" routerLink="/home/profile" aria-label="前往我的，核对接收设备的新版账号">
@@ -292,7 +295,7 @@
         <p class="theme-note">{{ classic ? '保留原布局，首页隐藏读数。' : '接入后可在首页显示读数。' }}{{ linkedThemes ? '主页和其他自有设备同步切换，可在设置中关闭联动。' : '已关闭联动，仅应用到主页和这批设备。' }}</p>
         @if (error) { <p role="alert" class="error">{{ error }}</p> }
         <button class="primary" type="button" [disabled]="openingTheme || checkingDirectory || !accountReady || loginPending" (click)="openWithTheme()">
-          {{ checkingDirectory ? '正在核对设备清单…' : openingTheme ? '正在应用…' : '应用到全部 ' + themeCount + ' 台并返回首页' }}
+          {{ checkingDirectory ? '正在核对设备清单…' : themeApplied ? '返回首页查看' : openingTheme ? '正在应用…' : '应用到全部 ' + themeCount + ' 台并返回首页' }}
         </button>
         @if (hasFailures) { <button class="link" type="button" [disabled]="openingTheme" (click)="backToDevices()">查看未迁入的设备</button> }
       } @else if (syncResult; as sync) {

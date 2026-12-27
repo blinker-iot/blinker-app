@@ -84,6 +84,40 @@ describe('legacy source inventory', () => {
     return { ...h, key, raw };
   };
 
+  it.each([13, 100])('keeps a confirmed pending edit beyond the first twelve of %i across reload and cold outage', async count => {
+    const rows = Array.from({ length: count }, (_, i) => ({
+      ...garden, sourceId: (i + 1).toString(16).padStart(24, '0'),
+    }));
+    const last = rows[count - 1];
+    const { get, data, service } = harness(vi.fn().mockReturnValueOnce(page(rows)));
+    await service.load();
+    get.mockReturnValueOnce(of({ status: 200, data: last }));
+    await service.detail(last, true);
+    const key = originalPendingDraftKey(originalDraftKey(last, data.auth)!);
+    const raw = storeOriginalDraft(key, { dashboard: [], config: {} }, [{ index: -1,
+      widget: { type: 'tex', key: 'temp', t0: '尾部花园温度', x: 0, y: 0, cols: 4, rows: 1, lstyle: 0 } }]);
+    expect(service.cachedLayout(last)?.pendingCanvasPreview).toBe(true);
+    get.mockReturnValueOnce(page(rows));
+    expect(await service.load()).toEqual(rows);
+    expect(service.records.value.map(row => row.sourceId)).toEqual(rows.map(row => row.sourceId));
+    const cold = harness(vi.fn().mockImplementation(offline));
+    await expect(cold.service.load()).rejects.toMatchObject({ httpStatus: 503 });
+    expect(cold.service.records.value).toHaveLength(12);
+    expect(cold.service.records.value.filter(row => row.sourceId === last.sourceId)).toHaveLength(1);
+    const preview = await cold.service.detail(last, true);
+    expect(preview).toMatchObject({ previewOnly: true, pendingCanvasPreview: true, snapshot: { disabled: true } });
+    expect(readOriginalDocument(preview.snapshot.layout)?.dashboard[0]['t0']).toBe('尾部花园温度');
+    expect(canUseLegacySource(preview, 'key')).toBe(false);
+    expect(canUseLegacySource(preview, 'ble')).toBe(false);
+    await expect(cold.service.detail(last)).rejects.toMatchObject({ httpStatus: 503 });
+    expect(localStorage.getItem(previewKey(data.auth, API.ACCOUNT.LEGACY_IMPORTS)! + 'cards:1')).not.toContain('尾部花园温度');
+    expect(localStorage.getItem(key)).toBe(raw);
+    cold.get.mockReturnValueOnce(page(rows.slice(0, -1)));
+    await cold.service.load();
+    expect(cold.service.cachedLayout(last)).toBeUndefined();
+    expect(localStorage.getItem(key)).toBe(raw);
+  });
+
   it('reopens a saved pending blank canvas offline only for display and never copies the draft to the directory', async () => {
     const { get, service, data, key, raw } = await saveGarden();
     get.mockReturnValueOnce(page([{ ...garden, snapshot: { ...garden.snapshot, displayName: '新花园' } }]));
@@ -212,6 +246,27 @@ describe('legacy source inventory', () => {
     expect(restored.map(row => row.sourceId)).toEqual(rows.map(row => row.sourceId));
     expect(restored.filter(row => row.snapshot.layout?.format === 'dashboard')).toHaveLength(11);
     expect(restored.filter(row => row.snapshot.layout?.format === 'none').map(row => row.sourceId)).toEqual([rows[0].sourceId]);
+  });
+
+  it('distinguishes a home list with twelve previews from a complete directory for all 100 themes', async () => {
+    const rows = Array.from({ length: 100 }, (_, i) => ({
+      ...summary, logicalDeviceId: null, sourceId: (i + 1).toString(16).padStart(24, '0'),
+    }));
+    const { service, get } = harness(vi.fn().mockReturnValueOnce(page(rows)));
+    await service.load();
+    expect(service.directoryIncomplete).toBe(false);
+    for (const row of rows.slice(0, 12)) {
+      get.mockReturnValueOnce(of({ status: 200, data: { ...row, snapshot: full.snapshot } }));
+      await service.detail(row, true);
+    }
+    get.mockReturnValueOnce(offline());
+    await expect(service.load()).rejects.toMatchObject({ httpStatus: 503 });
+    expect(service.records.value).toHaveLength(100);
+    expect(service.records.value.filter(row => !row.previewOnly)).toHaveLength(88);
+    expect(service.directoryIncomplete).toBe(true);
+    get.mockReturnValueOnce(page(rows));
+    expect(await service.load()).toEqual(rows);
+    expect(service.directoryIncomplete).toBe(false);
   });
 
   it('ignores an interrupted page and rebuilds the display allowlist on local reads', async () => {

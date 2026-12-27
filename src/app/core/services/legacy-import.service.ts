@@ -42,6 +42,11 @@ export class LegacyImportService {
   private readonly invalidated = new Subject<LegacySource | null>();
   readonly displayInvalidated = this.invalidated.asObservable();
   private loadedEpoch?: number;
+  // A home list may contain a mix of live rows, cached previews and incremental receipts.
+  // Only a completed inventory can supply the wizard's "all devices" action.
+  get directoryIncomplete(): boolean {
+    return this.records.value.length > 0 && this.loadedEpoch !== this.data.sessionEpoch;
+  }
   private interrupted?: {
     scope: string; region: string; epoch: number; preview: LegacyImportPreview; receipt?: LegacyImportSync;
     names?: Map<string, string>; timer: ReturnType<typeof setTimeout>;
@@ -310,7 +315,7 @@ export class LegacyImportService {
         return { ...record, snapshot: { ...record.snapshot, disabled: true } };
       }
       rememberPreview(cache, key, record);
-      rememberPendingBlank(cache, record, listed);
+      this.rememberBlankDetail(cache, record, listed);
       if (record.logicalDeviceId && listed?.logicalDeviceId === record.logicalDeviceId
         && !this.records.value.some(row => !sameSource(row, key) && row.logicalDeviceId === record.logicalDeviceId)) {
         rememberBlankLink(cache, record);
@@ -332,6 +337,28 @@ export class LegacyImportService {
     } finally {
       if (this.reading.get(sourceKey) === token) this.reading.delete(sourceKey);
     }
+  }
+
+  private hasPendingDraft(row: LegacyImportRecord): boolean {
+    try {
+      const base = originalDraftKey(row, this.data.auth);
+      return !!base && localStorage.getItem(originalPendingDraftKey(base)) !== null;
+    } catch { return false; }
+  }
+
+  private rememberBlankDetail(cache: string | undefined, record: LegacyImportRecord, listed?: LegacyImportRecord): void {
+    rememberPendingBlank(cache, record, listed);
+    if (!cache || !listed || !eligiblePendingBlank(listed) || !eligiblePendingBlank(record)) return;
+    const confirmed = confirmedPendingCards(cache);
+    if (confirmed.some(row => sameSource(row, record))) return;
+    // A full directory cache can exclude the very board just opened for editing.
+    // Make room for its verified detail without removing a draft or a linked card.
+    const pending = directoryCards(cache).filter(row => row.logicalDeviceId == null);
+    const victim = pending.reverse().find(row => !confirmed.some(card => sameSource(card, row)))
+      ?? confirmed.find(row => !this.hasPendingDraft(row));
+    if (!victim) return;
+    forgetDirectoryCards(cache, [victim]);
+    rememberPendingBlank(cache, record, listed);
   }
 
   async enrollmentSource(params: ParamMap, method: 'key' | 'ble'): Promise<LegacyImportRecord> {
@@ -486,7 +513,17 @@ export class LegacyImportService {
     for (const key of scan.denied) records.delete(key);
     const result = [...records.values()];
     this.reconcileDisplays(cache, result, records);
-    saveDirectoryCards(cache, result.filter(row => !scan.retired.has(sourceKeyOf(row))), row => {
+    // Prefer previously confirmed pending edits only in the bounded offline projection.
+    // Neither local draft presence nor the directory can establish a blank baseline.
+    const edited = new Set(confirmedPendingCards(cache).filter(row => this.hasPendingDraft(row)).map(sourceKeyOf));
+    const preferred: LegacyImportRecord[] = [], rest: LegacyImportRecord[] = [];
+    for (const row of result) {
+      const key = sourceKeyOf(row);
+      if (scan.retired.has(key)) continue;
+      if (edited.has(key) && eligiblePendingBlank(row)) preferred.push(row);
+      else rest.push(row);
+    }
+    saveDirectoryCards(cache, preferred.concat(rest), row => {
       try {
         const base = originalDraftKey(row, this.data.auth);
         return !!base && !!row.logicalDeviceId && localStorage.getItem(originalLinkedBlankDraftKey(base, row.logicalDeviceId)) !== null;

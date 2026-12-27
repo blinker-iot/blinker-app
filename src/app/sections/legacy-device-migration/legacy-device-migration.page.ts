@@ -172,6 +172,7 @@ export class LegacyDeviceMigrationPage implements OnDestroy {
   showAccountForm = false;
   directoryFailed = false;
   private savedBatch?: LegacySource[];
+  private appliedTheme?: LegacyDeviceTheme;
   private themeSaveFailed = false;
   private themeVisit = 0;
   private returningHome = false;
@@ -182,10 +183,14 @@ export class LegacyDeviceMigrationPage implements OnDestroy {
   readonly path = legacyImportPath;
   readonly canUse = canUseLegacySource;
   readonly canStartCanvas = canStartLegacyCanvas;
+  get needsDirectoryRetry(): boolean {
+    return !this.showAccountForm && (this.directoryFailed || this.imports.directoryIncomplete);
+  }
   get existingCount(): number {
-    if (this.detail || !this.accountReady || this.showAccountForm || this.checkingDirectory) return 0;
+    if (this.detail || !this.accountReady || this.showAccountForm || this.checkingDirectory || this.needsDirectoryRetry) return 0;
     return this.imports.records.value.filter(r => !r.previewOnly).length;
   }
+  get themeApplied(): boolean { return this.appliedTheme === this.themeChoice; }
   get linkedThemes(): boolean { return !!this.link?.enabled?.(); }
   get themeCount(): number { return this.savedBatch?.length ?? 0; }
   get hasFailures(): boolean { return !!this.syncResult?.summary.failed || !!this.ownerNotice; }
@@ -273,7 +278,7 @@ export class LegacyDeviceMigrationPage implements OnDestroy {
     this.showAccountForm = true;
   }
 
-  private async checkDirectory(): Promise<void> {
+  protected async checkDirectory(): Promise<void> {
     if (this.detail || !this.data.auth?.accessToken || !this.imports.load || this.checkingDirectory) return;
     const generation = this.generation;
     this.checkingDirectory = true;
@@ -300,7 +305,8 @@ export class LegacyDeviceMigrationPage implements OnDestroy {
   }
 
   async showSaved(): Promise<void> {
-    if (!this.accountReady || this.loginPending || this.detail || this.busy || this.checkingDirectory) return;
+    if (!this.accountReady || this.loginPending || this.detail || this.busy || this.checkingDirectory
+      || this.showAccountForm || this.needsDirectoryRetry) return;
     const records = this.imports.records.value.filter(r => !r.previewOnly);
     if (!records.length) return;
     this.startThemes(records);
@@ -309,6 +315,7 @@ export class LegacyDeviceMigrationPage implements OnDestroy {
   private startThemes(sources: readonly LegacySource[]): void {
     if (!sources.length || this.detail) return;
     this.themeSaveFailed = false;
+    this.appliedTheme = undefined;
     this.savedBatch = sources.map(legacySource);
     this.password = this.phone = this.error = '';
     this.sheet = undefined;
@@ -357,6 +364,7 @@ export class LegacyDeviceMigrationPage implements OnDestroy {
   backToDevices(): void {
     this.picture = undefined;
     this.themeSaveFailed = false;
+    this.appliedTheme = undefined;
     this.savedBatch = undefined;
     this.choosingTheme = false;
     this.openingTheme = false;
@@ -405,7 +413,7 @@ export class LegacyDeviceMigrationPage implements OnDestroy {
     this.openingTheme = true;
     this.error = '';
     try {
-      if (this.themeSaveFailed && this.directoryFailed) {
+      if (!this.themeApplied && this.themeSaveFailed && this.directoryFailed) {
         const visit = this.themeVisit;
         await this.checkDirectory();
         if (visit !== this.themeVisit || sources !== this.savedBatch || !this.accountReady || this.loginPending) return;
@@ -414,18 +422,21 @@ export class LegacyDeviceMigrationPage implements OnDestroy {
           return;
         }
       }
-      // Only sources in this batch, still in this account's directory, are eligible.
-      // An incomplete layout may use a theme. A local preview is not a directory entry.
-      if (!this.listed(sources)) {
-        this.error = '设备清单已变化，请返回首页刷新，重新打开已迁入的设备。';
-        return;
+      // A failed navigation must not repeat an already successful home and batch write.
+      if (!this.themeApplied) {
+        if (!this.listed(sources)) {
+          this.error = '设备清单已变化，请返回首页刷新，重新打开已迁入的设备。';
+          return;
+        }
+        this.appliedTheme = undefined;
+        if (!this.themes?.saveBatch(sources, this.themeChoice, () => !!this.link?.applyImport(this.themeChoice))) {
+          this.themeSaveFailed = true;
+          this.error = '主题未能全部保存，部分主题可能未恢复。请检查本机存储空间后重试，无需再次登录。';
+          return;
+        }
+        this.appliedTheme = this.themeChoice;
+        this.themeSaveFailed = false;
       }
-      if (!this.themes?.saveBatch(sources, this.themeChoice, () => !!this.link?.applyImport(this.themeChoice))) {
-        this.themeSaveFailed = true;
-        this.error = '主题未能全部保存，部分主题可能未恢复。请检查本机存储空间后重试，无需再次登录。';
-        return;
-      }
-      this.themeSaveFailed = false;
       this.returningHome = true;
       if (await this.nav.navigateRoot('/home/device')) return;
     } catch { /* A failed return must not trigger another synchronization. */ }
