@@ -1,3 +1,6 @@
+@if (levelCount === 0) {
+  <app-level-widget [card]="card" (act)="act.emit($event)" />
+} @else {
 @if (showTitle) {
   <div class="hd">
     @if (options.icon) { <span class="hd-ico"><app-ui-icon [name]="options.icon" /></span> }
@@ -47,3 +50,4 @@
       <app-ui-icon name="plus" /></button>
   }
 </div>
+}

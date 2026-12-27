@@ -2,7 +2,7 @@ import { normalizeUiTheme, UiTheme } from './ui-theme';
 import { DeviceUiEndpoint, DeviceUiSnapshot } from './device-ui.port';
 import {
   PAGE_WIDGET_TYPES, PAGE_WIDGET_TITLE_MAX_BYTES, PageWidgetOptions, PageWidgetType, PageWidgetVariant,
-  MAX_EXTRA_KEYS, acceptsExtras, parseWidgetOptions, parseWidgetVariant, sizeAllowed, widgetVariant,
+  COMMON_WIDGET_OPTIONS, MAX_EXTRA_KEYS, acceptsExtras, parseWidgetOptions, parseWidgetVariant, sizeAllowed, widgetVariant,
 } from './page-widget';
 import { variantsFor } from './page-widget-bindings';
 import { presetForVariant } from './widget-presets';
@@ -182,15 +182,19 @@ function parsePageWidgetsDocument(
     const widget = parseWidget(value, index, allowLegacySizes, previousById);
     if (ids.has(widget.widgetId)) throw new Error('PageLayout widgetId is duplicated');
     ids.add(widget.widgetId);
-    const endpoint = endpointByKey?.get(widget.endpointKey);
-    if (endpointByKey && (!endpoint || !isCompatible(widget, endpoint))) {
+    if (!endpointByKey) return widget;
+    const endpoint = endpointByKey.get(widget.endpointKey);
+    const previous = previousById.get(widget.widgetId);
+    const saved = allowLegacySizes || (previous?.variant === 'levels' && previous.endpointKey === widget.endpointKey);
+    const bound = endpoint && bindWidget(widget, endpoint, saved);
+    if (!bound) {
       throw new Error(`PageLayout widget ${widget.widgetId} is incompatible with its endpoint`);
     }
 
-    if (endpointByKey && widget.extraKeys?.some(key => !isExtraReading(endpointByKey.get(key), widget.variant))) {
+    if (widget.extraKeys?.some(key => !isExtraReading(endpointByKey.get(key), widget.variant))) {
       throw new Error(`PageLayout widget ${widget.widgetId} has an incompatible extra reading`);
     }
-    return widget;
+    return bound;
   });
   rejectOverlaps(widgets);
 
@@ -209,7 +213,7 @@ export function diffPageLayout(
   for (const widget of layout.widgets) {
     const endpoint = endpointByKey.get(widget.endpointKey);
     if (!endpoint) removedWidgetIds.push(widget.widgetId);
-    else if (!isCompatible(widget, endpoint)) incompatibleWidgetIds.push(widget.widgetId);
+    else if (!bindWidget(widget, endpoint, true)) incompatibleWidgetIds.push(widget.widgetId);
     else boundEndpointKeys.add(widget.endpointKey);
     // A field shown as an extra reading is bound too, so it gets no card of its own.
     for (const key of widget.extraKeys ?? []) if (isExtraReading(endpointByKey.get(key), widget.variant)) boundEndpointKeys.add(key);
@@ -227,15 +231,15 @@ export function migratePageLayout(input: unknown, snapshot: DeviceUiSnapshot, ad
   }
   const previous = parsePageLayout(input);
   const endpointByKey = new Map(snapshot.endpoints.map(endpoint => [endpoint.key, endpoint]));
-  const widgets = previous.widgets.filter(widget => {
-    const endpoint = endpointByKey.get(widget.endpointKey);
-    return !!endpoint && isCompatible(widget, endpoint);
-  }).map((widget): PageLayoutWidget => {
+  const widgets = previous.widgets.flatMap((saved): PageLayoutWidget[] => {
+    const endpoint = endpointByKey.get(saved.endpointKey);
+    const widget = endpoint && bindWidget(saved, endpoint, true);
+    if (!widget) return [];
     // Extra readings that are gone or no longer readable are dropped; the card stays.
-    if (!widget.extraKeys) return widget;
+    if (!widget.extraKeys) return [widget];
     const { extraKeys, ...rest } = widget;
     const kept = extraKeys.filter(key => isExtraReading(endpointByKey.get(key), widget.variant));
-    return kept.length ? { ...rest, extraKeys: kept } : rest;
+    return [kept.length ? { ...rest, extraKeys: kept } : rest];
   });
   const boundEndpointKeys = new Set(widgets.flatMap(widget => [widget.endpointKey, ...widget.extraKeys ?? []]));
   const widgetIds = new Set(widgets.map(widget => widget.widgetId));
@@ -338,8 +342,18 @@ function defaultBinding(endpoint: DeviceUiEndpoint): { type: PageWidgetType; var
   return null;
 }
 
-function isCompatible(widget: Pick<PageLayoutWidget, 'type' | 'variant'>, endpoint: DeviceUiEndpoint): boolean {
-  return variantsFor(widget.type, endpoint).includes(widgetVariant(widget.type, widget.variant));
+function bindWidget(widget: PageLayoutWidget, endpoint: DeviceUiEndpoint, saved: boolean): PageLayoutWidget | undefined {
+  const variants = variantsFor(widget.type, endpoint);
+  if (variants.includes(widgetVariant(widget.type, widget.variant))) return widget;
+  // A saved levels card can outlive its original range. Every valid levels
+  // grid fits a slider, so retain the binding, geometry and common appearance.
+  if (saved && widget.variant === 'levels' && variants.includes('level')) {
+    const { options: original, ...base } = widget;
+    const options = Object.fromEntries(Object.entries(original ?? {})
+      .filter(([key]) => COMMON_WIDGET_OPTIONS.some(option => option === key)));
+    return { ...base, variant: 'level', ...(Object.keys(options).length ? { options } : {}) };
+  }
+  return undefined;
 }
 
 function uniqueWidgetId(base: string, used: ReadonlySet<string>): string {
