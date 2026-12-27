@@ -247,6 +247,51 @@ describe('QA5 AI component generation original template ownership', () => {
     expect(t.generate).not.toHaveBeenCalled();
   });
 
+  it.each(['pause', 'quick resume', 'leave'])('retires an original AI reply before the next render on %s', async reason => {
+    const t = await mount(false, undefined, 'ai', true);
+    t.page.chooseOriginal(true);
+    t.fixture.detectChanges();
+    const studio = t.page.originalStudio!;
+    const first = studio.generate();
+    const tiles = t.generate.mock.calls[0][1];
+    t.calls[0].resolve({ summary: '', tiles: tiles.map(tile => ({ ...tile, title: '先前布局' })) });
+    await first;
+    t.fixture.detectChanges();
+    const proposal = studio.entries;
+    expect(proposal[0].widget['t0']).toBe('先前布局');
+
+    const pending = studio.generate();
+    const late = t.calls[1];
+    const http = TestBed.inject(HttpTestingController);
+    http.match(credits);
+    if (reason === 'leave') t.page.ionViewDidLeave();
+    else t.appActive.next(false);
+    expect(late.options.signal?.aborted).toBe(true);
+    http.expectNone(credits);
+    // The transport may already have queued a response. No input updates
+    // reach the studio before its promise completes in this sequence.
+    if (reason === 'quick resume') t.appActive.next(true);
+    late.resolve({ summary: '', tiles: tiles.map(tile => ({ ...tile, title: '迟到布局' })) });
+    await pending;
+    t.fixture.detectChanges();
+    expect(t.confirm).not.toHaveBeenCalled();
+    expect(t.generate).toHaveBeenCalledTimes(2);
+    if (reason === 'leave') {
+      expect(studio.entries).toHaveLength(0);
+      return;
+    }
+    if (reason === 'pause') {
+      expect(studio.entries).toHaveLength(0);
+      t.appActive.next(true);
+      t.fixture.detectChanges();
+    }
+    expect(studio.entries).toEqual(proposal);
+    expect(studio.message).toContain('已停止等待');
+    await t.page.prepareOriginalApply();
+    await t.page.confirmOriginalApply();
+    expect(t.confirm).toHaveBeenCalledExactlyOnceWith(proposal, t.page.originalEndpoints);
+  });
+
   it('ignores a previous appearance read that completes after the owner leaves', async () => {
     const t = await mount(false, undefined, 'ai', true);
     let resolve!: (value: unknown) => void;

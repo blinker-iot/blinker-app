@@ -198,10 +198,19 @@ export class OriginalAiStudioComponent implements OnChanges, OnDestroy {
 
   cancel(): void {
     if (!this.request) return;
-    this.request.abort();
+    this.interruptGeneration();
+    if (this.creditScope) this.credits?.refresh(true);
+  }
+
+  // A visibility event can arrive before Angular updates the active input.
+  // Retire the request immediately without starting a background credit read.
+  interruptGeneration(): void {
+    const request = this.request;
+    if (!request) return;
     this.request = undefined;
     this.message = interrupted;
-    if (this.creditScope) this.credits?.refresh(true);
+    request.abort();
+    this.cd.markForCheck();
   }
 
   async generate(): Promise<void> {

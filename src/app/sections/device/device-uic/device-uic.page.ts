@@ -445,7 +445,10 @@ export class DeviceUicPage implements OnInit, OnDestroy {
     this.subscriptions.add(this.deviceUi.appActive.subscribe(active => {
       const resumed = !this.appActive && active;
       this.appActive = active;
-      if (!active) this.cancelOriginalApply();
+      if (!active) {
+        this.cancelOriginalApply();
+        this.originalStudio?.interruptGeneration();
+      }
       if (!active || resumed) void this.readOriginalAppearance();
       if (!active) {
         if (this.saving && this.selected === 'ai') this.epoch++;
@@ -476,6 +479,7 @@ export class DeviceUicPage implements OnInit, OnDestroy {
     this.appearanceRead++;
     this.originalAppearance = undefined;
     this.cancelOriginalApply();
+    this.originalStudio?.interruptGeneration();
 
     this.releasePreviewTelemetry();
     this.cancelGeneration(true);
@@ -495,6 +499,7 @@ export class DeviceUicPage implements OnInit, OnDestroy {
   ngOnDestroy(): void {
     this.pageVisible = false;
     this.cancelOriginalApply();
+    this.originalStudio?.interruptGeneration();
     this.cancelGeneration();
 
     this.destroyed = true;
