@@ -102,6 +102,36 @@ describe('UserService API contracts', () => {
     return dataService.deviceLoadError.value;
   }
 
+  it.each(['wifi', 'ble'])('keeps the other registration when deleting %s races an old list and the next read fails', async removed => {
+    const scope = { authority: API.BASE_URL, accountId: 'legacy-uuid' };
+    const pair = ['wifi', 'ble'].map(id => ({ ...owner, logicalDeviceId: id, deviceType: id, cloudEnabled: id === 'wifi' }));
+    const kept = removed === 'wifi' ? 'ble' : 'wifi';
+    dataService.loadGatewayData({ id: scope.accountId } as any, pair as any);
+    const peer = dataService.getDevice(kept)!;
+    const old = service.getAllInfo(), pending = inventoryRequests();
+    pending.owned.flush({ status: 200, data: { devices: pair } });
+    service.forgetOwnedDevice(removed);
+    expect(dataService.device.list).toEqual([kept]);
+    expect(dataService.ownedDeviceCount).toBe(1);
+    expect(loadDeviceCatalog(scope)?.map(row => row.device.logicalDeviceId)).toEqual([kept]);
+    respondToProfile(pending);
+    pending.shared.flush({ status: 200, data: { devices: [] } });
+    await expect(old).resolves.toBe(false);
+    expect(await failOwned('interactive')).toBeTruthy();
+    expect(dataService.getDevice(kept)).toBe(peer);
+    expect(dataService.getDevice(removed)).toBeUndefined();
+    expect(loadDeviceCatalog(scope)?.map(row => row.device.logicalDeviceId)).toEqual([kept]);
+
+    // A fresh, authoritative directory can legitimately reuse the ID.
+    const fresh = service.getAllInfo(), requests = inventoryRequests();
+    respondToProfile(requests);
+    requests.owned.flush({ status: 200, data: { devices: pair } });
+    requests.shared.flush({ status: 200, data: { devices: [] } });
+    await expect(fresh).resolves.toBe(true);
+    expect(dataService.getDevice(removed)).toBeDefined();
+    expect(dataService.getDevice(kept)?.config).toBe(peer.config);
+  });
+
   it('recovers a cold start once and quietly after all four inventory GETs time out', async () => {
     vi.useFakeTimers();
     const boot = service.getAllInfo('startup'), pending = inventoryRequests();

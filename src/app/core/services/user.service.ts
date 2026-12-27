@@ -70,6 +70,14 @@ export class UserService {
     return this.loadInventory(mode);
   }
 
+  forgetOwnedDevice(deviceId: string): void {
+    // Invalidate reads started before DELETE, including outstanding retries,
+    // before notifying listeners. A later fresh inventory can still rebind.
+    ++this.inventoryRequest;
+    this.lastInventory = undefined;
+    this.dataService.forgetOwnedDevice(deviceId);
+  }
+
   // A device can be added on another phone while this WebView stays alive.
   // Never supersede a manual pull, startup or a post-enrollment refresh.
   async refreshInventoryOnReturn(current: () => boolean): Promise<boolean> {

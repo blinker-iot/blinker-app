@@ -56,6 +56,44 @@ describe('one share invitation flow', () => {
     expect(f.api.acceptInvitation).not.toHaveBeenCalled();
   });
 
+  it.each(['DEVICE_V2_SHARE_OWNER_CANNOT_ACCEPT', 'DEVICE_V2_DEVICE_NOT_FOUND'])(
+    'allows a different native link after a terminal preview error %s in the same session', async code => {
+      const f = fixture(), original = 'diandeng://share/' + 'A'.repeat(43);
+      const abandon = f.flow.preparePastedInvitation(original, 'native')!;
+      f.api.previewInvitation.mockRejectedValueOnce({ code });
+      await f.flow.refresh();
+      expect(f.flow.state().phase).toBe('error');
+      expect(f.flow.preparePastedInvitation(original, 'native')).toBeUndefined();
+      expect(f.flow.preparePastedInvitation(replacementLink, 'home')).toBeUndefined();
+      expect(f.flow.preparePastedInvitation(replacementLink, 'manual')).toBeUndefined();
+      expect(f.flow.preparePastedInvitation(replacementLink, 'native')).toBeTypeOf('function');
+      abandon();
+      await f.flow.refresh();
+      expect(f.api.previewInvitation).toHaveBeenCalledTimes(2);
+      expect(f.api.previewInvitation).toHaveBeenLastCalledWith(replacementCode);
+      expect(f.flow.state().phase).toBe('preview');
+      expect(f.api.acceptInvitation).not.toHaveBeenCalled();
+      expect(f.api.declineInvitation).not.toHaveBeenCalled();
+      f.changeAccount('other');
+      expect(f.flow.hasPending).toBe(false);
+    },
+  );
+
+  it.each(['accept', 'decline'] as const)('keeps the original invitation for recheck when %s fails after preview', async action => {
+    const f = fixture(), id = 'A'.repeat(22);
+    f.api.previewInvitation.mockResolvedValue({ ...previewFixture, invitationId: id, targeted: true });
+    f.flow.stageDirected(id); await tick();
+    const decision = action === 'accept' ? f.api.acceptInvitation : f.api.declineInvitation;
+    decision.mockRejectedValueOnce({ code: 'DEVICE_V2_DEVICE_NOT_FOUND' });
+    await f.flow[action]();
+    expect(f.flow.state().phase).toBe('error');
+    expect(f.flow.preparePastedInvitation(replacementLink, 'native')).toBeUndefined();
+    await f.flow.refresh();
+    expect(f.api.previewInvitation).toHaveBeenCalledTimes(2);
+    expect(f.api.previewInvitation).toHaveBeenLastCalledWith({ invitationId: id });
+    expect(decision).toHaveBeenCalledOnce();
+  });
+
   it('protects an outstanding preview, a retryable error and a valid preview from another native link', async () => {
     const f = fixture(), code = 'A'.repeat(43);
     f.api.previewInvitation.mockRejectedValueOnce(new Error('offline'));
@@ -66,14 +104,18 @@ describe('one share invitation flow', () => {
     expect(f.flow.state().phase).toBe('error');
     expect(f.flow.preparePastedInvitation(replacementLink, 'native')).toBeUndefined();
     await f.flow.refresh();
+    expect(f.api.previewInvitation).toHaveBeenCalledTimes(2);
+    expect(f.api.previewInvitation).toHaveBeenLastCalledWith(code);
     expect(f.flow.state().phase).toBe('preview');
     expect(f.flow.preparePastedInvitation(replacementLink, 'native')).toBeUndefined();
     expect(f.flow.code).toBe(code);
   });
 
-  it.each(['expired', 'cancelled'])('does not replace a stale %s invitation during a session change', async kind => {
+  it.each(['expired', 'cancelled', 'owner', 'missing-device'])('does not replace a stale %s invitation during a session change', async kind => {
     const f = fixture(), code = 'A'.repeat(43);
     if (kind === 'expired') f.api.previewInvitation.mockResolvedValueOnce({ ...previewFixture, expiresAt: 1 });
+    else if (kind === 'owner') f.api.previewInvitation.mockRejectedValueOnce({ code: 'DEVICE_V2_SHARE_OWNER_CANNOT_ACCEPT' });
+    else if (kind === 'missing-device') f.api.previewInvitation.mockRejectedValueOnce({ code: 'DEVICE_V2_DEVICE_NOT_FOUND' });
     else f.api.previewInvitation.mockRejectedValueOnce({ code: 'DEVICE_V2_SHARE_INVITATION_EXPIRED' });
     f.flow.stage(code); await tick();
     f.data.isAuthCommitted = false;

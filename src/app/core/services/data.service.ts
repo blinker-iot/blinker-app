@@ -538,6 +538,31 @@ export class DataService {
     return generated;
   }
 
+  // A confirmed registration deletion retires only this owner's logical ID.
+  // The other registration can share the physical device and its local root.
+  forgetOwnedDevice(deviceId: string): void {
+    if (!deviceId) return;
+    const scope = deviceV2AccountCacheScope(this, API.BASE_URL);
+    if (scope) {
+      const saved = loadDeviceCatalog(scope);
+      if (saved) {
+        const kept = saved.filter(item => item.shared || item.device.logicalDeviceId !== deviceId);
+        if (kept.length !== saved.length) saveDeviceCatalog(scope, kept);
+      }
+    }
+
+    const card = this.device.dict[deviceId];
+    if (card?.config?.isShared !== false || card.config.mode !== 'bbp2') return;
+    const dict = Object.assign(Object.create(null), this.device.dict);
+    delete dict[deviceId];
+    this.device = { dict, list: this.device.list.filter(id => id !== deviceId) };
+    delete this.share.byDevice[deviceId];
+    if (this.ownedDeviceCount !== null && card.state !== 'deleted') {
+      this.ownedDeviceCount = Math.max(0, this.ownedDeviceCount - 1);
+    }
+    this.deviceDataLoader.next(true);
+  }
+
   // Old inventory reads can settle after a successful leave. A new
   // invitation for the same device has a different grant ID.
   hasLeftShare(deviceId: string, shareId: string): boolean {

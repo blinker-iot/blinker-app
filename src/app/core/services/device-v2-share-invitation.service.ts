@@ -188,7 +188,7 @@ export class DeviceV2ShareInvitationService {
 
       this.state.set({ phase: 'preview', preview });
     } catch (error) {
-      this.failed(generation, epoch, error);
+      this.failed(generation, epoch, error, 'preview');
     }
   }
 
@@ -220,7 +220,7 @@ export class DeviceV2ShareInvitationService {
 
       this.state.set({ phase: 'accepted', result, preview: view.preview });
     } catch (error) {
-      this.failed(generation, epoch, error);
+      this.failed(generation, epoch, error, 'decision');
     }
   }
 
@@ -244,11 +244,11 @@ export class DeviceV2ShareInvitationService {
 
       this.state.set({ phase: 'declined', message: result.state === 'declined' ? '已拒绝此次邀请，已有设备分享不受影响' : '该邀请已失效' });
     } catch (error) {
-      this.failed(generation, epoch, error);
+      this.failed(generation, epoch, error, 'decision');
     }
   }
 
-  private failed(generation: number, epoch: number, error: unknown): void {
+  private failed(generation: number, epoch: number, error: unknown, operation: 'preview' | 'decision'): void {
     if (!this.current(generation, epoch) || !this.reference) return;
     const item = error as { code?: string; error?: { errorCode?: string } };
     const code = item?.code || item?.error?.errorCode;
@@ -259,7 +259,11 @@ export class DeviceV2ShareInvitationService {
       this.state.set({ phase: 'consumed' });
       return;
     }
-    const invalidated = code === 'DEVICE_V2_SHARE_INVITATION_EXPIRED' ||
+    // An unusable preview can yield to another explicit link. A failed
+    // decision still needs a status recheck for the original invitation.
+    const unavailablePreview = operation === 'preview' &&
+      (code === 'DEVICE_V2_SHARE_OWNER_CANNOT_ACCEPT' || code === 'DEVICE_V2_DEVICE_NOT_FOUND');
+    const invalidated = unavailablePreview || code === 'DEVICE_V2_SHARE_INVITATION_EXPIRED' ||
       code === 'DEVICE_V2_SHARE_INVITATION_NOT_FOUND' || code === 'DEVICE_V2_SHARE_INVITATION_CONSUMED';
     this.state.set({ phase: 'error', message: invitationError(code), invalidatedEpoch: invalidated ? epoch : undefined });
   }

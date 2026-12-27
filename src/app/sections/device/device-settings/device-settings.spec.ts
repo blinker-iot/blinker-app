@@ -75,7 +75,7 @@ describe('DeviceSettingsPage V2 access flow', () => {
       getDisplayMetadataV2: vi.fn().mockResolvedValue({ logicalDeviceId, revision: 0, name: 'Hybrid light', capabilities: [] }),
       saveDisplayMetadataV2: vi.fn().mockImplementation(async value => ({ ...value, revision: value.revision + 1 })),
     };
-    const users = { getAllInfo: vi.fn().mockResolvedValue(true) };
+    const users = { getAllInfo: vi.fn().mockResolvedValue(true), forgetOwnedDevice: vi.fn() };
     const alert = {
       present: vi.fn().mockResolvedValue(undefined),
       remove: vi.fn(),
@@ -578,6 +578,7 @@ describe('DeviceSettingsPage V2 access flow', () => {
       const work = (f.page as any).removeOwnedDevice().then((result: boolean) => { settled = true; return result; });
       await Promise.resolve(); await Promise.resolve(); await Promise.resolve(); await Promise.resolve();
       expect(f.page.secretKey).toBe(''); expect(settled).toBe(false);
+      expect(f.users.forgetOwnedDevice).toHaveBeenCalledExactlyOnceWith(logicalDeviceId);
       expect(f.notice.showToast).toHaveBeenCalledWith('设备已移除；同一设备的其它设备卡保留，本地权限尚未确认清除');
       release(undefined); expect(await work).toBe(true);
     } finally { release(undefined); find.mockRestore(); f.page.ngOnDestroy(); }
@@ -611,24 +612,40 @@ describe('DeviceSettingsPage V2 access flow', () => {
     } finally { find.mockRestore(); }
   });
 
+  it('keeps the owned card while DELETE is pending and when the response is lost', async () => {
+    const { page, management, users } = harness();
+    let fail!: (error: Error) => void;
+    management.deleteDeviceV2.mockReturnValueOnce(new Promise((_, reject) => { fail = reject; }));
+    try {
+      const pending = (page as any).removeOwnedDevice();
+      expect(management.deleteDeviceV2).toHaveBeenCalledExactlyOnceWith(logicalDeviceId);
+      expect(users.forgetOwnedDevice).not.toHaveBeenCalled();
+      fail(new Error('offline'));
+      await expect(pending).resolves.toBe(false);
+      expect(users.forgetOwnedDevice).not.toHaveBeenCalled();
+    } finally { page.ngOnDestroy(); }
+  });
+
   it('does not let an account switch during DELETE clean native records', async () => {
-    const { page, management, data } = harness();
+    const { page, management, data, users } = harness();
     const find = vi.spyOn(CapacitorWiFiProvAllocationStore.prototype, 'findDevice');
     management.deleteDeviceV2.mockImplementationOnce(async () => { data.sessionEpoch++; return { data: {} }; });
     try {
       expect(await (page as any).removeOwnedDevice()).toBe(false);
       expect(find).not.toHaveBeenCalled();
+      expect(users.forgetOwnedDevice).not.toHaveBeenCalled();
     } finally { find.mockRestore(); }
   });
 
   it('pure BLE removal completes cloud work without claiming local erasure or requiring a Key', async () => {
-    const { page, device, management, notice } = harness();
+    const { page, device, management, notice, users } = harness();
     device.deviceType = 'ble';
     device.cloudEnabled = false;
     device.credentialVersion = null;
     management.deleteDeviceV2.mockResolvedValue({ data: { brokerCleanupPending: false, realtimeRefreshPending: false } });
     expect(await (page as any).removeOwnedDevice()).toBe(true);
     expect(management.deleteDeviceV2).toHaveBeenCalledExactlyOnceWith(logicalDeviceId);
+    expect(users.forgetOwnedDevice).toHaveBeenCalledExactlyOnceWith(logicalDeviceId);
     expect(management.revealDeviceKeyV2).not.toHaveBeenCalled();
     expect(notice.showToast).toHaveBeenCalledWith('设备已从云端移除；本地权限尚未确认清除');
   });
@@ -753,10 +770,11 @@ describe('DeviceSettingsPage V2 access flow', () => {
   });
 
   it('unsupported mixed/gateway removal does not pretend the device was removed', async () => {
-    const { page, management, notice } = harness();
+    const { page, management, notice, users } = harness();
     management.deleteDeviceV2.mockRejectedValue(new GatewayHttpError({ httpStatus: 409,
       code: 'DEVICE_V2_REMOVAL_LOCAL_LIFECYCLE_REQUIRED', message: 'Unavailable' }));
     expect(await (page as any).removeOwnedDevice()).toBe(false);
+    expect(users.forgetOwnedDevice).not.toHaveBeenCalled();
     expect(notice.showToast).toHaveBeenCalledWith('该接入类型的移除流程尚未开放，设备未被移除');
   });
 

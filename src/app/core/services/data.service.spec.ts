@@ -1025,6 +1025,34 @@ describe('DataService', () => {
     expect(cold.getDevice('owned')?.data).toMatchObject({ enable: false, cloudReachable: null });
   });
 
+  it('retires only the confirmed owner row across cold restore and leaves shared and other-account cards intact', async () => {
+    vi.spyOn(Capacitor, 'isNativePlatform').mockReturnValue(true);
+    vi.mocked(SecureStorage.get).mockResolvedValue(auth);
+    await service.init();
+    const other = { ...scope(), accountId: 'user-b' };
+    const wifi = { ...item.device, logicalDeviceId: 'wifi', deviceType: 'wifi', state: 'active' };
+    const ble = { ...wifi, logicalDeviceId: 'ble', deviceType: 'ble', cloudEnabled: false };
+    saveDeviceCatalog(other, [{ device: wifi, state: 'active', shared: false, access: null }]);
+    service.loadGatewayData({ id: 'user-a' } as any, [wifi, ble] as any,
+      [{ ...item.device, share: { ...item.access, state: 'active' } } as any]);
+    const shared = service.getDevice('ble_one');
+    service.forgetOwnedDevice('wifi');
+    service.forgetOwnedDevice('wifi');
+    service.forgetOwnedDevice('ble_one');
+    expect(service.ownedDeviceCount).toBe(1);
+    expect(service.getDevice('ble_one')).toBe(shared);
+    expect(loadDeviceCatalog(other)?.[0].device.logicalDeviceId).toBe('wifi');
+
+    const cold = new DataService();
+    await cold.init();
+    expect(cold.device.list).toEqual(['ble', 'ble_one']);
+    expect(cold.getDevice('wifi')).toBeUndefined();
+    expect(cold.getDevice('ble_one')?.config.isShared).toBe(true);
+    cold.forgetOwnedDevice('ble');
+    expect(cold.ownedDeviceCount).toBeNull();
+    expect(loadDeviceCatalog(scope())?.map(row => row.device.logicalDeviceId)).toEqual(['ble_one']);
+  });
+
   it('cannot write a removed grant back to disk when a subscriber removes it during refresh', async () => {
     await service.setAuthData(auth);
     const removed = vi.spyOn(service, 'removeReceivedShareCard');

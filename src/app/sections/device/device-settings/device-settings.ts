@@ -1371,7 +1371,9 @@ export class DeviceSettingsPage implements OnInit, OnDestroy {
         const expected = captureDeviceV2AccountContext(this.dataService, API.BASE_URL);
 
         const current = () => {
-          if (this.destroyed || this.logicalDeviceId !== id) throw Error('DEVICE_REMOVAL_CONTEXT_CHANGED');
+          if (this.destroyed || this.logicalDeviceId !== id || API.BASE_URL !== expected.authority) {
+            throw Error('DEVICE_REMOVAL_CONTEXT_CHANGED');
+          }
 
           assertDeviceV2AccountContext(this.dataService, expected);
 
@@ -1384,6 +1386,7 @@ export class DeviceSettingsPage implements OnInit, OnDestroy {
         let confirmation: Promise<void> | undefined;
         const { allocationCleanupPending } = await retirement.removeOwned(id, result => {
           current();
+          this.userService.forgetOwnedDevice(id);
           this.clearSecret(); this.cd.markForCheck();
           confirmation = this.noticeService.showToast(this.removalConfirmationMessage(result));
           void confirmation.catch(() => undefined);
