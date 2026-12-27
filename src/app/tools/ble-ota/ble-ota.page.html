@@ -84,6 +84,7 @@
             @if (state === 'success') { <i aria-hidden="true" class="fa-solid fa-check"></i> }
             @else if (state === 'error') { <i aria-hidden="true" class="fa-solid fa-exclamation"></i> }
             @else if (state === 'cancelled') { <i aria-hidden="true" class="fa-light fa-ban"></i> }
+            @else if (state === 'unconfirmed') { <i aria-hidden="true" class="fa-light fa-circle-question"></i> }
             @else { <i aria-hidden="true" [class]="isBusy ? 'fa-light fa-arrows-rotate fa-spin' : 'fa-light fa-circle-info'"></i> }
           </span>
           <span class="status-copy" role="status" aria-live="polite" aria-atomic="true"><strong>{{ statusMessage }}</strong><small>{{ statusDetail }}</small></span>
@@ -95,7 +96,7 @@
             <span>{{ formatBytes(bytesSent) }} / {{ firmwareFile ? formatBytes(firmwareFile.size) : '—' }}</span>
             <span>{{ speedText }}</span>
           </div>
-          <button type="button" class="cancel-button" (click)="cancelUpload()">取消升级</button>
+          <button type="button" class="cancel-button" (click)="cancelUpload()">{{ state === 'verifying' ? '停止等待' : '取消升级' }}</button>
         }
       </section>
     }

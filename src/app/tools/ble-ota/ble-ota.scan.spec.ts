@@ -5,7 +5,11 @@ import { Capacitor } from '@capacitor/core';
 import { BleClient } from '@capacitor-community/bluetooth-le';
 import { bleScanner } from '../../core/bluetooth/scan';
 import { BleOtaPage } from './ble-ota.page';
-import { BLE_OTA_SERVICE_UUID } from '../ota/ota-protocol';
+import {
+  BLE_OTA_COMMAND_CHARACTERISTIC_UUID, BLE_OTA_FIRMWARE_CHARACTERISTIC_UUID, BLE_OTA_SERVICE_UUID,
+  OTA_ACK_SIGNATURE_ERROR, OTA_COMMAND_ACK, OTA_COMMAND_START_FLASH, OTA_COMMAND_STOP,
+  buildCommandFrame, bytesToDataView,
+} from '../ota/ota-protocol';
 
 const ports = {
   platform: 'android',
@@ -257,5 +261,115 @@ describe('BLE OTA scan terminal state on the real page template', () => {
     expect(f.emptyTitle()).toBe('扫描已停止');
     expect(ports.run).not.toHaveBeenCalled();
     expect(f.present).not.toHaveBeenCalled();
+  });
+});
+
+describe('BLE OTA transfer outcome on the real page', () => {
+  afterEach(() => {
+    TestBed.resetTestingModule();
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+  });
+
+  async function transfer() {
+    const commands: number[] = [];
+    const stopped = deferred<void>();
+    const notify = new Map<string, (value: DataView) => void>();
+    let disconnected!: (id: string) => void;
+    const reply = (id: number, status = 0) => notify.get(BLE_OTA_COMMAND_CHARACTERISTIC_UUID)!(
+      bytesToDataView(buildCommandFrame(OTA_COMMAND_ACK, id + (status << 16))));
+    vi.spyOn(Capacitor, 'getPlatform').mockReturnValue('android');
+    vi.spyOn(BleClient, 'initialize').mockResolvedValue(undefined);
+    vi.spyOn(BleClient, 'isEnabled').mockResolvedValue(true);
+    vi.spyOn(BleClient, 'connect').mockImplementation(async (_id, onDisconnect) => { disconnected = onDisconnect!; });
+    vi.spyOn(BleClient, 'requestConnectionPriority').mockResolvedValue(undefined);
+    vi.spyOn(BleClient, 'getMtu').mockResolvedValue(23);
+    vi.spyOn(BleClient, 'startNotifications').mockImplementation(async (_id, _service, uuid, fn) => {
+      notify.set(uuid, fn);
+    });
+    vi.spyOn(BleClient, 'stopNotifications').mockResolvedValue(undefined);
+    vi.spyOn(BleClient, 'disconnect').mockResolvedValue(undefined);
+    vi.spyOn(BleClient, 'writeWithoutResponse').mockImplementation(async (_id, _service, uuid, value) => {
+      if (uuid === BLE_OTA_FIRMWARE_CHARACTERISTIC_UUID) {
+        notify.get(uuid)!(bytesToDataView(buildCommandFrame(0, 0)));
+        return;
+      }
+      const id = value.getUint16(0, true);
+      commands.push(id);
+      if (id === OTA_COMMAND_STOP) stopped.resolve();
+      else reply(id);
+    });
+    const f = await render();
+    f.page.selectDevice({ deviceId: 'board', lastSeen: 0 });
+    f.page.firmwareFile = new File([new Uint8Array([1, 2])], 'demo.bin');
+    return { ...f, commands, stopSent: stopped.promise,
+      reply: (status = 0) => reply(OTA_COMMAND_STOP, status), drop: () => disconnected('board') };
+  }
+
+  it.each(['cancel', 'disconnect', 'timeout'])('keeps an unconfirmed STOP on %s even after late ACK', async cause => {
+    const f = await transfer();
+    if (cause === 'timeout') vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const work = f.page.upload();
+    await f.stopSent;
+    f.paint();
+    const button = f.element.querySelector<HTMLButtonElement>('.cancel-button')!;
+    if (cause === 'cancel') button.click();
+    else if (cause === 'disconnect') f.drop();
+    else await vi.advanceTimersByTimeAsync(45001);
+    await work;
+    f.reply();
+    f.paint();
+    expect(f.commands).toEqual([OTA_COMMAND_START_FLASH, OTA_COMMAND_STOP]);
+    expect(f.page.state).toBe('unconfirmed');
+    expect(f.element.querySelector('.status-copy')?.textContent).toContain('请先核对设备');
+    expect(button.textContent).toContain('停止等待');
+    expect(f.page.isBusy).toBe(false);
+  });
+
+  it('ignores a delayed acknowledgement and disconnect from a previous connection to the same device', async () => {
+    const f = await transfer();
+    const first = f.page.upload();
+    await f.stopSent;
+    const oldNotify = vi.mocked(BleClient.startNotifications).mock.calls[0][3];
+    const oldDisconnect = vi.mocked(BleClient.connect).mock.calls[0][1]!;
+    await f.page.cancelUpload();
+    await first;
+    expect(f.page.state).toBe('unconfirmed');
+    const second = f.page.upload();
+    await vi.waitFor(() => expect(f.commands).toHaveLength(4));
+    oldNotify(bytesToDataView(buildCommandFrame(OTA_COMMAND_ACK, OTA_COMMAND_STOP)));
+    oldDisconnect('board');
+    await turn();
+    expect(f.page.state).toBe('verifying');
+    f.reply(OTA_ACK_SIGNATURE_ERROR);
+    await second;
+    expect(f.page.state).toBe('error');
+    expect(f.page.statusDetail).toContain('签名');
+  });
+
+  it.each([0, OTA_ACK_SIGNATURE_ERROR])('respects a device STOP reply with status %i', async status => {
+    const f = await transfer();
+    const work = f.page.upload();
+    await f.stopSent;
+    f.reply(status);
+    await work;
+    expect(f.page.state).toBe(status ? 'error' : 'success');
+    if (status) expect(f.page.statusDetail).toContain('签名');
+  });
+
+  it('does not start a session after cancelling while the local file is being read', async () => {
+    const f = await transfer();
+    const reading = deferred<void>(), data = deferred<ArrayBuffer>();
+    vi.spyOn(f.page.firmwareFile!, 'arrayBuffer').mockImplementation(() => {
+      reading.resolve();
+      return data.promise;
+    });
+    const work = f.page.upload();
+    await reading.promise;
+    await f.page.cancelUpload();
+    data.resolve(new ArrayBuffer(2));
+    await work;
+    expect(f.commands).toEqual([]);
+    expect(f.page.state).toBe('cancelled');
   });
 });

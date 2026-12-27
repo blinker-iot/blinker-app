@@ -54,6 +54,7 @@ type BleOtaState =
   | 'starting'
   | 'uploading'
   | 'verifying'
+  | 'unconfirmed'
   | 'success'
   | 'error'
   | 'cancelled';
@@ -86,6 +87,7 @@ interface PendingAck<T> {
 const MAX_FIRMWARE_SIZE = 32 * 1024 * 1024;
 const COMMAND_ACK_TIMEOUT = 15000;
 const STOP_ACK_TIMEOUT = 45000;
+class StopUnconfirmedError extends Error {}
 const SECTOR_ACK_TIMEOUT = 15000;
 
 @Component({
@@ -130,6 +132,8 @@ export class BleOtaPage implements OnDestroy {
 
   private initialized = false;
   private connectedId = '';
+  private connectionEpoch = 0;
+  private closing?: Promise<void>;
   private notificationsActive = false;
   private cancelRequested = false;
   private scanAbort?: AbortController;
@@ -201,6 +205,7 @@ export class BleOtaPage implements OnDestroy {
   }
 
   async chooseFirmware(event: Event): Promise<void> {
+    if (this.isBusy) return;
     const input = event.target as HTMLInputElement;
     const file = input.files?.[0];
     input.value = '';
@@ -340,7 +345,9 @@ export class BleOtaPage implements OnDestroy {
       this.throwIfCancelled();
 
       const firmware = new Uint8Array(await this.firmwareFile.arrayBuffer());
+      this.throwIfCancelled();
       const packetSize = await this.getPacketSize();
+      this.throwIfCancelled();
       this.sectorCount = Math.ceil(firmware.byteLength / OTA_SECTOR_SIZE);
       this.setState(
         'starting',
@@ -359,7 +366,7 @@ export class BleOtaPage implements OnDestroy {
 
       this.throwIfCancelled();
       this.setState('verifying', 99, '设备正在校验固件', '请保持设备供电稳定');
-      await this.sendStopCommand();
+      await this.sendCommand(OTA_COMMAND_STOP, undefined, STOP_ACK_TIMEOUT);
 
       const elapsedMs = Math.max(Date.now() - startedAt, 1);
       this.bytesSent = firmware.byteLength;
@@ -371,12 +378,21 @@ export class BleOtaPage implements OnDestroy {
         `已发送 ${formatBytes(firmware.byteLength)}，设备将自动重启`
       );
     } catch (error) {
-      if (this.cancelRequested) {
+      if (error instanceof StopUnconfirmedError) {
+        this.setState(
+          'unconfirmed',
+          this.progress,
+          '升级结果未确认',
+          this.cancelRequested
+            ? '已停止等待。请先核对设备当前版本，避免重复升级。'
+            : '未收到最终确认。请先核对设备当前版本，避免重复升级。'
+        );
+      } else if (this.cancelRequested && this.state !== 'verifying') {
         this.setState(
           'cancelled',
           this.progress,
-          '升级已取消',
-          '未完成的固件不会被启用'
+          '已取消传输',
+          '本次升级未发送结束指令'
         );
       } else {
         this.setState(
@@ -462,19 +478,25 @@ export class BleOtaPage implements OnDestroy {
 
   private async connect(device: OtaDevice): Promise<void> {
     await this.ensureInitialized();
+    this.throwIfCancelled();
     if (this.connectedId === device.deviceId && this.notificationsActive)
       return;
     await this.disconnect();
+    this.throwIfCancelled();
 
+    const epoch = ++this.connectionEpoch;
     this.connectingId = device.deviceId;
     try {
       await BleClient.connect(
         device.deviceId,
         (disconnectedId) =>
-          this.zone.run(() => this.handleDisconnect(disconnectedId)),
+          this.zone.run(() => {
+            if (epoch === this.connectionEpoch) this.handleDisconnect(disconnectedId);
+          }),
         { timeout: 15000 }
       );
       this.connectedId = device.deviceId;
+      this.throwIfCancelled();
 
       if (this.isAndroid) {
         await BleClient.requestConnectionPriority(
@@ -483,18 +505,26 @@ export class BleOtaPage implements OnDestroy {
         ).catch(() => undefined);
       }
 
+      this.throwIfCancelled();
       await BleClient.startNotifications(
         device.deviceId,
         BLE_OTA_SERVICE_UUID,
         BLE_OTA_COMMAND_CHARACTERISTIC_UUID,
-        (value) => this.zone.run(() => this.handleCommandNotification(value))
+        (value) => this.zone.run(() => {
+          if (epoch === this.connectionEpoch) this.handleCommandNotification(value);
+        })
       );
+      this.throwIfCancelled();
       await BleClient.startNotifications(
         device.deviceId,
         BLE_OTA_SERVICE_UUID,
         BLE_OTA_FIRMWARE_CHARACTERISTIC_UUID,
-        (value) => this.zone.run(() => this.handleFirmwareNotification(value))
+        (value) => this.zone.run(() => {
+          if (epoch === this.connectionEpoch) this.handleFirmwareNotification(value);
+        })
       );
+      this.throwIfCancelled();
+      if (epoch !== this.connectionEpoch) throw new Error('OTA 设备连接已断开');
       this.notificationsActive = true;
     } finally {
       this.connectingId = '';
@@ -502,10 +532,16 @@ export class BleOtaPage implements OnDestroy {
   }
 
   private async disconnect(): Promise<void> {
+    if (this.closing) return this.closing;
     const deviceId = this.connectedId;
-    this.connectedId = '';
-
     if (!deviceId) return;
+    this.connectedId = '';
+    this.connectionEpoch++;
+    this.closing = this.closeDevice(deviceId).finally(() => { this.closing = undefined; });
+    return this.closing;
+  }
+
+  private async closeDevice(deviceId: string): Promise<void> {
     if (this.notificationsActive) {
       await BleClient.stopNotifications(
         deviceId,
@@ -524,6 +560,7 @@ export class BleOtaPage implements OnDestroy {
 
   private handleDisconnect(deviceId: string): void {
     if (deviceId !== this.connectedId) return;
+    this.connectionEpoch++;
     this.connectedId = '';
     this.notificationsActive = false;
     this.rejectPendingAcks(new Error('OTA 设备连接已断开'));
@@ -637,6 +674,8 @@ export class BleOtaPage implements OnDestroy {
     startedAt: number
   ): Promise<SectorAck> {
     const ackPromise = this.waitForSectorAck(sectorIndex);
+    // Cancellation can reject the ACK while a native write is still outstanding.
+    void ackPromise.catch(() => undefined);
     const packets = buildSectorPackets(sectorIndex, sector, packetSize);
     let offset = 0;
 
@@ -679,8 +718,10 @@ export class BleOtaPage implements OnDestroy {
     totalSize?: number,
     timeout = COMMAND_ACK_TIMEOUT
   ): Promise<void> {
+    this.throwIfCancelled();
     if (!this.connectedId) throw new Error('OTA 设备未连接');
     const ackPromise = this.waitForCommandAck(commandId, timeout);
+    void ackPromise.catch(() => undefined);
 
     try {
       await BleClient.writeWithoutResponse(
@@ -693,23 +734,12 @@ export class BleOtaPage implements OnDestroy {
       this.rejectPendingCommand(this.errorAsError(error));
     }
 
-    const ack = await ackPromise;
-    if (ack.status !== OTA_ACK_OK) throw new Error(this.ackError(ack.status));
-  }
-
-  private async sendStopCommand(): Promise<void> {
-    try {
-      await this.sendCommand(OTA_COMMAND_STOP, undefined, STOP_ACK_TIMEOUT);
-    } catch (error) {
-      if (
-        !this.connectedId ||
-        /disconnect|not connected|connection closed|gatt.*133/i.test(
-          this.errorMessage(error)
-        )
-      )
-        return;
+    const ack = await ackPromise.catch(error => {
+      // A reboot, link loss and local cancellation can all interrupt the final ACK.
+      if (commandId === OTA_COMMAND_STOP) throw new StopUnconfirmedError();
       throw error;
-    }
+    });
+    if (ack.status !== OTA_ACK_OK) throw new Error(this.ackError(ack.status));
   }
 
   private async writeFirmwarePacket(packet: Uint8Array): Promise<void> {
