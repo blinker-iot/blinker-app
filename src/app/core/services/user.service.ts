@@ -1,9 +1,9 @@
 import { isRegionSnapshot, RegionSnapshot } from '../model/region.model';
 import { HttpClient, HttpContext, HttpErrorResponse, HttpResponse } from '@angular/common/http';
 import { Injectable } from '@angular/core';
-import { BehaviorSubject, firstValueFrom, map, NEVER, switchMap, takeUntil, timeout, TimeoutError } from 'rxjs';
+import { BehaviorSubject, firstValueFrom, map, NEVER, switchMap, takeUntil, tap, timeout, TimeoutError } from 'rxjs';
 import { completeDirectory, receivedDirectory } from '../device-v2/sharing/received-directory';
-import { INVENTORY_RECOVERY } from '../injectable/server.interceptor';
+import { INVENTORY_RECOVERY, profileRetryWindow } from '../injectable/server.interceptor';
 import { API } from 'src/app/configs/api.config';
 import { sha256 } from '../functions/func';
 import {
@@ -300,7 +300,12 @@ export class UserService {
     const source = decode
       ? this.http.get<T>(url, { context, observe: 'response' }).pipe(map(decode))
       : this.http.get<T>(url, { context });
-    return firstValueFrom(source.pipe(takeUntil(deadline)));
+    // The interceptor normally stamps this first. Also cover raw HTTP errors
+    // here, before Promise.allSettled waits for the rest of the inventory.
+    const timed = source.pipe(takeUntil(deadline));
+    return firstValueFrom(url === API.AUTH.ME
+      ? timed.pipe(tap({ error: cause => profileRetryWindow(cause, session.epoch) }))
+      : timed);
   }
 
   getUserInfo(): Promise<boolean> {

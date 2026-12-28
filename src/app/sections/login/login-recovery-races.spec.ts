@@ -213,6 +213,54 @@ describe('Login recovery with real session ownership', () => {
       expect(f.nav.navigateRoot).toHaveBeenCalledExactlyOnceWith('/share-manager');
     });
 
+  it.each(['gateway', 'header', 'http-date'])(
+    'counts the wait from /me, not the last inventory response or first page subscription (%s)', async source => {
+      vi.useFakeTimers();
+      vi.setSystemTime(new Date('2026-01-01T00:00:00Z'));
+      const f = setup(true), slow = new Subject<unknown>();
+      await f.data.setAuthData(saved);
+      const epoch = f.data.sessionEpoch, github = vi.spyOn(f.auth, 'loginWithGithub');
+      if (source !== 'header') f.page.ionViewWillLeave();
+      const error = source === 'gateway'
+        ? new GatewayHttpError({ code: 'HTTP_503', message: 'busy', httpStatus: 503, retryAfterSeconds: 5 })
+        : new HttpErrorResponse({ status: 503, headers: new HttpHeaders({
+          'Retry-After': source === 'header' ? '5' : new Date(Date.now() + 5000).toUTCString(),
+        }) });
+      f.http.get.mockReturnValueOnce(throwError(() => error)).mockReturnValueOnce(slow);
+      const read = f.user.getAllInfo();
+      await vi.advanceTimersByTimeAsync(7000);
+      slow.next({ data: {} });
+      slow.complete();
+      expect(await read).toBe(false);
+      if (source !== 'header') f.page.ionViewWillEnter();
+      const reads = () => f.http.get.mock.calls.filter(([url]) => url === API.AUTH.ME).length;
+      expect(reads()).toBe(1);
+      expect(f.page.canRetryProfile).toBe(true);
+      await f.page.restoreSession();
+      expect(reads()).toBe(2);
+      expect(f.data.sessionEpoch).toBe(epoch);
+      expect(github).not.toHaveBeenCalled();
+      expect(f.http.post).not.toHaveBeenCalled();
+      expect(f.nav.navigateRoot).toHaveBeenCalledExactlyOnceWith('/share-manager');
+    });
+
+  it('does not adopt an earlier /me failure first observed on re-entry under a new session', async () => {
+    vi.useFakeTimers();
+    const f = setup();
+    await f.data.setAuthData(saved);
+    f.page.ionViewWillLeave();
+    const error = new GatewayHttpError({ code: 'HTTP_503', message: 'busy', httpStatus: 503, retryAfterSeconds: 5 });
+    f.http.get.mockReturnValueOnce(throwError(() => error));
+    expect(await f.user.getAllInfo()).toBe(false);
+    await f.data.setAuthData({ ...saved, accessToken: 'replacement' });
+    f.page.ionViewWillEnter();
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(f.page.canRetryProfile).toBe(false);
+    await f.page.restoreSession();
+    expect(f.http.get.mock.calls.filter(([url]) => url === API.AUTH.ME)).toHaveLength(1);
+    expect(f.http.post).not.toHaveBeenCalled();
+  });
+
   it('does not transfer a delayed retry to a replacement session or authorize other wait responses', async () => {
     vi.useFakeTimers();
     const f = setup();

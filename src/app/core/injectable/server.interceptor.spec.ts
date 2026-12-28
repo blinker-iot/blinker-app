@@ -1,8 +1,10 @@
 import {
   HTTP_INTERCEPTORS,
   HttpBackend,
+  HttpErrorResponse,
   HttpEventType,
   HttpHandler,
+  HttpHeaders,
   HttpClient,
   HttpContext,
   HttpRequest,
@@ -22,7 +24,7 @@ import { GatewayHttpError } from '../model/response.model';
 import { DataService, WEB_AUTH_STORAGE_KEY } from '../services/data.service';
 import { DeviceV2SharingService } from '../services/device-v2-sharing.service';
 import { environment } from '../../../environments/environment';
-import { GATEWAY_NO_AUTH_REPLAY, GATEWAY_TASK_SNAPSHOT_RENEW, ServerInterceptor } from './server.interceptor';
+import { GATEWAY_NO_AUTH_REPLAY, GATEWAY_TASK_SNAPSHOT_RENEW, profileRetryWindow, ServerInterceptor } from './server.interceptor';
 import { authDiagnostics } from './auth-diagnostics';
 import { bindAuthSessionScope, getAuthSessionBinding } from '../services/auth-session-scope';
 import { HttpAdminTaskDigestIssuer } from '../device-v2/ble-direct/http-admin-task-digest-issuer';
@@ -655,6 +657,76 @@ describe('ServerInterceptor', () => {
       'application/json',
     );
     deleteRequest.flush({ account: { status: 'deleted' } });
+  });
+
+  it.each(['seconds', 'date'])('dates the /me 503 wait at receipt despite wall-clock changes (%s)', kind => {
+    const start = Date.parse('2026-01-01T00:00:00Z');
+    const wall = vi.spyOn(Date, 'now').mockReturnValue(start);
+    const steady = vi.spyOn(performance, 'now').mockReturnValue(100);
+    let received: unknown;
+    http.get(API.AUTH.ME).subscribe({ error: error => received = error });
+    httpTesting.expectOne(API.AUTH.ME).flush({}, {
+      status: 503, statusText: 'Unavailable',
+      headers: { 'Retry-After': kind === 'seconds' ? '5' : new Date(start + 5000).toUTCString() },
+    });
+    expect(received).toBeInstanceOf(GatewayHttpError);
+    expect(received).not.toHaveProperty('headers');
+    steady.mockReturnValue(2100);
+    wall.mockReturnValue(start - 3600000);
+    const retry = profileRetryWindow(received, dataService.sessionEpoch);
+    expect(retry?.remainingMs?.()).toBe(3000);
+    wall.mockReturnValue(start + 7000);
+    expect(retry?.remainingMs?.()).toBe(0);
+    wall.mockReturnValue(start - 3600000);
+    expect(retry?.remainingMs?.()).toBe(0);
+    httpTesting.expectNone(API.AUTH.ME);
+  });
+
+  it('retains elapsed /me wait across clock rollback without a usable monotonic source', () => {
+    const start = Date.now();
+    const wall = vi.spyOn(Date, 'now').mockReturnValue(start);
+    vi.spyOn(performance, 'now').mockReturnValue(Number.NaN);
+    let received: unknown;
+    http.get(API.AUTH.ME).subscribe({ error: error => received = error });
+    httpTesting.expectOne(API.AUTH.ME).flush({}, {
+      status: 503, statusText: 'Unavailable', headers: { 'Retry-After': '5' },
+    });
+    const retry = profileRetryWindow(received, dataService.sessionEpoch);
+    wall.mockReturnValue(start + 2000);
+    expect(retry?.remainingMs?.()).toBe(3000);
+    wall.mockReturnValue(start - 1000);
+    expect(retry?.remainingMs?.()).toBe(3000);
+    wall.mockReturnValue(start + 5000);
+    expect(retry?.remainingMs?.()).toBe(0);
+    wall.mockReturnValue(start);
+    expect(retry?.remainingMs?.()).toBe(0);
+  });
+
+  it.each([{ values: ['invalid'] }, { values: ['-1'] }, { values: ['1.5'] }, { values: ['5', '30'] }])(
+    'does not turn invalid or repeated /me Retry-After values into a retry ($values)', ({ values }) => {
+      let received: unknown;
+      http.get(API.AUTH.ME).subscribe({ error: error => received = error });
+      httpTesting.expectOne(API.AUTH.ME).flush({}, {
+        status: 503, statusText: 'Unavailable', headers: { 'Retry-After': values },
+      });
+      expect(profileRetryWindow(received, dataService.sessionEpoch)).toEqual({ epoch: dataService.sessionEpoch });
+    });
+
+  it('keeps a late /me wait bound to the prepared request even if normalized after account replacement', () => {
+    const original = dataService.sessionEpoch;
+    let received: unknown;
+    http.get(API.AUTH.ME).subscribe({ error: error => received = error });
+    const pending = httpTesting.expectOne(API.AUTH.ME);
+    dataService.auth = { accessToken: 'new', refreshToken: 'new-r', tokenType: 'bearer' };
+    expect(dataService.sessionEpoch).not.toBe(original);
+    const headers = new HttpHeaders({ 'Retry-After': '5' });
+    // The outer guard normally rejects a stale response before normalization.
+    // Exercise the receipt independently with the same outgoing HttpRequest.
+    const interceptor = TestBed.inject(HTTP_INTERCEPTORS).find(value => value instanceof ServerInterceptor)!;
+    const late = interceptor['normalizeError'](new HttpErrorResponse({ status: 503, headers }), pending.request);
+    expect(profileRetryWindow(late, dataService.sessionEpoch)?.epoch).toBe(original);
+    pending.flush({}, { status: 503, statusText: 'Unavailable', headers });
+    expect(received).toMatchObject({ httpStatus: 401, code: 'AUTH_SESSION_CHANGED' });
   });
 
   it('normalizes Retry-After without exposing response headers wholesale', () => {

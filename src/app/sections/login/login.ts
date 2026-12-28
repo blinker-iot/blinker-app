@@ -31,6 +31,7 @@ import { UserService } from 'src/app/core/services/user.service';
 import { AuthService, LoginGuard } from 'src/app/core/services/auth.service';
 import { captureAuthSessionScope, getAuthSessionBinding, isAuthSessionScopeCurrent } from '../../core/services/auth-session-scope';
 import { GatewayHttpError } from '../../core/model/response.model';
+import { profileRetryWindow } from '../../core/injectable/server.interceptor';
 import { CONFIG } from 'src/app/configs/app.config';
 import { getServiceRegion } from 'src/app/configs/service-region.config';
 import { DocPage } from 'src/app/core/pages/doc/doc.page';
@@ -86,28 +87,11 @@ type LoginRequest = {
   resume?: () => void;
 };
 
-// Undefined forbids a retry. A zero delay still requires a deliberate tap.
-function profileRetryDelayMs(error: unknown): number | undefined {
-  if (error instanceof TimeoutError) return 0;
+function canRetryProfileRead(error: unknown): boolean {
+  if (error instanceof TimeoutError) return true;
   const transient = [0, 408, 502, 503, 504];
-  let seconds: number;
-  if (error instanceof GatewayHttpError) {
-    if (error.retryAfterSeconds == null) return transient.includes(error.httpStatus) ? 0 : undefined;
-    if (error.httpStatus !== 503) return;
-    seconds = error.retryAfterSeconds;
-  } else if (error instanceof HttpErrorResponse) {
-    const values = error.headers.getAll('Retry-After');
-    if (!values) return transient.includes(error.status) ? 0 : undefined;
-    if (error.status !== 503 || values.length !== 1) return;
-    const value = values[0].trim();
-    if (!/^\d+$/.test(value)) {
-      const date = Date.parse(value);
-      if (!Number.isFinite(date) || new Date(date).toUTCString() !== value) return;
-      return Math.max(0, date - Date.now());
-    }
-    seconds = Number(value);
-  } else return;
-  if (Number.isSafeInteger(seconds) && seconds >= 0 && Number.isSafeInteger(seconds * 1000)) return seconds * 1000;
+  if (error instanceof GatewayHttpError) return error.retryAfterSeconds == null && transient.includes(error.httpStatus);
+  return error instanceof HttpErrorResponse && !error.headers.has('Retry-After') && transient.includes(error.status);
 }
 
 @Component({
@@ -291,7 +275,7 @@ export class LoginPage implements OnDestroy {
 
   private loginRequest?: LoginRequest;
   private loadingRequest?: LoginRequest;
-  private profileFailure?: { epoch: number; cause: unknown; wait?: CodeTimer };
+  private profileFailure?: { epoch: number; cause: unknown; wait?: () => number };
   choosingEmail = false;
   get socialPending(): boolean { return !!this.loginRequest || this.sendingCode; }
   // Keep code login available during a native WeChat preflight, including a hung plugin.
@@ -712,7 +696,7 @@ export class LoginPage implements OnDestroy {
     }
     this.countdown = Math.ceil(wait / 1000);
     // Wake the existing UI clock for /me without delaying code delivery or starting a read.
-    const waitingForProfile = this.hasFailedProfile && this.profileFailure?.wait?.(now);
+    const waitingForProfile = this.hasFailedProfile && this.profileFailure?.wait?.();
     if (this.countdown === 0 && !this.codeHints[this.method]?.remainingMs && !waitingForProfile) {
       this.stopCountdownTimer();
     } else if (this.countdownTimer === undefined) {
@@ -834,9 +818,11 @@ export class LoginPage implements OnDestroy {
   }
 
   private rememberProfileFailure(cause: unknown): void {
-    const delay = profileRetryDelayMs(cause);
-    this.profileFailure = delay !== undefined && this.currentProfileSession() && !this.dataService.auth?.uuid
-      ? { epoch: this.dataService.sessionEpoch, cause, wait: delay ? codeTimer(delay, codeTime(), 'cooldown') : undefined }
+    const epoch = this.dataService.sessionEpoch;
+    const retry = profileRetryWindow(cause, epoch);
+    const eligible = retry ? retry.epoch === epoch && !!retry.remainingMs : canRetryProfileRead(cause);
+    this.profileFailure = eligible && this.currentProfileSession() && !this.dataService.auth?.uuid
+      ? { epoch, cause, wait: retry?.remainingMs }
       : undefined;
     this.syncCountdown();
   }
