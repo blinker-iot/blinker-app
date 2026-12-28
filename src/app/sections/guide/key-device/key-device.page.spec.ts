@@ -7,9 +7,16 @@ import { newDeviceOffer } from '../../../core/services/first-device-guide';
 import { GatewayHttpError } from '../../../core/model/response.model';
 import { KeyDeviceGuidePage } from './key-device.page';
 import { requestLegacyKey } from '../../legacy-device-migration/legacy-key-request';
+import { requestTemplateKey, takeTemplateKeyRequest } from './official-template-request';
 
 describe('KeyDeviceGuidePage DeviceKey V2 flow', () => {
   const deviceKey = 'A'.repeat(43);
+
+  beforeEach(() => {
+    // Each case reuses the same account and device. A previous case's pending
+    // guide would otherwise be restored as if this were an app restart.
+    localStorage.clear();
+  });
 
   function deferred<T>() {
     let resolve!: (value: T) => void;
@@ -68,6 +75,7 @@ describe('KeyDeviceGuidePage DeviceKey V2 flow', () => {
     const cd = {
       markForCheck: vi.fn(),
     };
+    const layouts = { templateTarget: vi.fn(() => true), prepareTemplate: vi.fn() };
     const page = new KeyDeviceGuidePage(
       dataService as any,
       deviceService as any,
@@ -75,11 +83,11 @@ describe('KeyDeviceGuidePage DeviceKey V2 flow', () => {
       navController as any,
       toastController as any,
       translate as any,
-      cd as any, { snapshot: { queryParamMap } } as any, imports as any, router as any,
+      cd as any, { snapshot: { queryParamMap } } as any, imports as any, router as any, layouts as any,
     );
 
     return {
-      page, imports, router,
+      page, imports, router, layouts,
       dataService,
       deviceService,
       userService,
@@ -125,6 +133,102 @@ describe('KeyDeviceGuidePage DeviceKey V2 flow', () => {
     const id = createResponse().data.device.logicalDeviceId;
     return !!newDeviceOffer(data as any, id, data.getDevice(id) as any)?.current();
   }
+
+  const template = '{¨dashboard¨|{¨type¨¨tex¨¨t0¨¨温度¨}÷}';
+  function templateGuide() {
+    const f = createHarness();
+    const data = Object.assign(f.dataService, { isAuthCommitted: true });
+    const info = requestTemplateKey(data as any, '传感器', template);
+    f.router.currentNavigation.mockReturnValue({ extras: { info } });
+    f.deviceService.createDeviceKeyV2.mockResolvedValue(createResponse());
+    f.deviceService.revealDeviceKeyV2.mockResolvedValue(revealResponse());
+    const confirm = vi.fn(async () => true);
+    f.layouts.prepareTemplate.mockResolvedValue({ replacing: false, confirm });
+    return { ...f, info, confirm };
+  }
+
+  it('hands a template to the actual key form once and retries only navigation after a successful local save', async () => {
+    const f = templateGuide();
+    await f.page.ionViewWillEnter();
+    expect(takeTemplateKeyRequest(f.info)).toBeUndefined();
+    expect(f.page.deviceName).toBe('传感器');
+    expect(f.deviceService.createDeviceKeyV2).not.toHaveBeenCalled();
+    await Promise.all([f.page.createKeyDevice(), f.page.createKeyDevice()]);
+    expect(f.page.phase).toBe('revealed');
+    expect(f.imports.confirmEnrollment).not.toHaveBeenCalled();
+    f.userService.getAllInfo.mockResolvedValueOnce(false);
+    await f.page.finishKeySetup();
+    expect(f.layouts.prepareTemplate).not.toHaveBeenCalled();
+    f.navController.navigateRoot.mockResolvedValueOnce(false).mockRejectedValueOnce(new Error());
+    await Promise.all([f.page.finishKeySetup(), f.page.finishKeySetup()]);
+    await f.page.finishKeySetup();
+    await f.page.finishKeySetup();
+    expect(f.deviceService.createDeviceKeyV2).toHaveBeenCalledExactlyOnceWith('传感器', expect.any(String), 'diy');
+    expect(f.deviceService.revealDeviceKeyV2).toHaveBeenCalledOnce();
+    expect(f.layouts.prepareTemplate).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ id: createResponse().data.device.logicalDeviceId }), template, expect.any(Function));
+    expect(f.confirm).toHaveBeenCalledOnce();
+    expect(f.navController.navigateRoot).toHaveBeenCalledTimes(3);
+    expect(f.page.secretKey).toBe('');
+    expect(offered(f.dataService)).toBe(false);
+  });
+
+  it.each(['wrong-owner', 'retired', 'earlier-card', 'another-reveal', 'existing-draft', 'lost-edit', 'dismissed'] as const)(
+    'will not install a template with %s', async reason => {
+      const f = templateGuide();
+      if (reason === 'retired') f.dataService.sessionEpoch++;
+      if (reason === 'earlier-card') f.dataService.device = ownedDirectory();
+      if (reason === 'another-reveal') {
+        const other = revealResponse();
+        other.data.logicalDeviceId = 'different';
+        f.deviceService.revealDeviceKeyV2.mockResolvedValueOnce(other);
+      }
+      await f.page.ionViewWillEnter();
+      await f.page.createKeyDevice();
+      if (reason === 'wrong-owner') f.userService.getAllInfo.mockImplementationOnce(async () => {
+        const directory = ownedDirectory();
+        directory.dict[directory.list[0]].tenantId = 'unexpected';
+        f.dataService.device = directory;
+        return true;
+      });
+      if (reason === 'lost-edit') f.layouts.templateTarget.mockReturnValue(false);
+      if (reason === 'existing-draft') f.layouts.prepareTemplate.mockResolvedValue({ replacing: true, confirm: f.confirm });
+      const late = deferred<unknown>();
+      if (reason === 'dismissed') f.layouts.prepareTemplate.mockReturnValue(late.promise);
+      const finish = f.page.finishKeySetup();
+      if (reason === 'dismissed') {
+        await vi.waitFor(() => expect(f.layouts.prepareTemplate).toHaveBeenCalledOnce());
+        f.page.ionViewWillLeave();
+        late.resolve({ replacing: false, confirm: f.confirm });
+      }
+      await finish;
+      expect(f.confirm).not.toHaveBeenCalled();
+      expect(f.navController.navigateRoot).not.toHaveBeenCalled();
+      if (reason === 'retired') expect(f.deviceService.createDeviceKeyV2).not.toHaveBeenCalled();
+      if (reason === 'another-reveal') expect(f.page.secretKey).toBe('');
+    });
+
+  it('retains the request key across uncertain creation and never reissues after reveal or local save failure', async () => {
+    const f = templateGuide();
+    f.deviceService.createDeviceKeyV2.mockRejectedValueOnce(new Error()).mockResolvedValueOnce({
+      status: 200, data: { ...createResponse().data, replayed: true },
+    });
+    f.deviceService.revealDeviceKeyV2.mockRejectedValueOnce(new Error());
+    await f.page.ionViewWillEnter();
+    await f.page.createKeyDevice();
+    f.page.deviceName = 'changed-after-timeout';
+    await f.page.createKeyDevice();
+    expect(f.deviceService.createDeviceKeyV2.mock.calls[1]).toEqual(f.deviceService.createDeviceKeyV2.mock.calls[0]);
+    await f.page.retryReveal();
+    f.confirm.mockResolvedValueOnce(false);
+    await f.page.finishKeySetup();
+    expect(f.page.finishError).toContain('模板未保存');
+    expect(f.navController.navigateRoot).not.toHaveBeenCalled();
+    await f.page.finishKeySetup();
+    expect(f.navController.navigateRoot).toHaveBeenCalledOnce();
+    expect(f.deviceService.createDeviceKeyV2).toHaveBeenCalledTimes(2);
+    expect(f.deviceService.revealDeviceKeyV2).toHaveBeenCalledTimes(2);
+  });
 
   it.each(['racing-directory', 'existing-id', 'replay', 'success-200', 'replayed-201',
     'account', 'region', 'gateway'] as const)('checks the pre-submit directory and account on %s', async scenario => {

@@ -34,6 +34,8 @@ import {
 import { DataService } from '../../../core/services/data.service';
 import { DeviceV2ManagementService } from '../../../core/services/device-v2-management.service';
 import { UserService } from '../../../core/services/user.service';
+import { OriginalLayoutApplyService, readTemplateLayout } from '../../device/device-uic/original-layout-apply.service';
+import { takeTemplateKeyRequest, type TemplateKeyRequest } from './official-template-request';
 
 type KeyDevicePhase =
   | 'idle'
@@ -95,6 +97,10 @@ void loop() {
   private idempotencyName = '';
   private revealContext: DeviceKeyContext | null = null;
   private confirmGuide?: () => void;
+  private template?: TemplateKeyRequest;
+  private beforeCreate?: Set<string>;
+  private templateTenant?: string;
+  private templateSaved = false;
   private operationGeneration = 0;
   private observedSessionEpoch: number;
   private readonly authChangeSubscription: Subscription;
@@ -110,6 +116,7 @@ void loop() {
     private route: ActivatedRoute,
     private legacyImports: LegacyImportService,
     private router?: Router,
+    private layouts?: OriginalLayoutApplyService,
   ) {
     this.observedSessionEpoch = this.dataService.sessionEpoch;
     this.authChangeSubscription = this.dataService.authDataChanged.subscribe(
@@ -118,9 +125,10 @@ void loop() {
         const sessionChanged = sessionEpoch !== this.observedSessionEpoch;
         this.observedSessionEpoch = sessionEpoch;
         if (!this.dataService.auth || sessionChanged) {
+          const scoped = !!this.template || this.isMigration;
           this.resetProvisioningState();
           this.cd.markForCheck();
-          if (sessionChanged && this.dataService.auth && this.isMigration) {
+          if (sessionChanged && this.dataService.auth && scoped) {
             void this.navController.navigateRoot('/home/device');
           } else if (!this.dataService.auth) {
             void this.navController.navigateRoot('/login');
@@ -139,6 +147,8 @@ void loop() {
     return this.sourceLoading || this.phase === 'creating' || this.phase === 'revealing';
   }
 
+  get templateName(): string | undefined { return this.template?.name; }
+
   get showsCreateForm(): boolean {
     return (
       this.phase === 'idle' ||
@@ -154,8 +164,25 @@ void loop() {
       void this.navController.navigateRoot('/login');
       return;
     }
-    if (!this.isMigration || this.isBusy) return;
+    if (this.isBusy) return;
     const navigation = this.router?.currentNavigation() ?? this.router?.lastSuccessfulNavigation();
+    const template = takeTemplateKeyRequest(navigation?.extras.info);
+    if (template) {
+      try {
+        if (!this.layouts || this.isMigration || this.phase !== 'idle' || !template.current(this.dataService)) {
+          throw new Error('TEMPLATE_SESSION');
+        }
+        readTemplateLayout(template.zipson);
+        this.template = template;
+        this.deviceName = template.name;
+      } catch {
+        this.phase = 'create-blocked';
+        this.keyError = '模板或账号已变化，请返回模板详情重新选择。';
+      }
+      this.cd.markForCheck();
+      return; // Explicitly submit the normal DIY form before issuing a key.
+    }
+    if (!this.isMigration) return;
     const requested = takeLegacyKeyRequest(navigation?.extras.info);
     const generation = ++this.operationGeneration;
     this.sourceLoading = true;
@@ -190,12 +217,19 @@ void loop() {
     }
     if (this.sourceLoading || (this.isMigration && !this.source)) return;
     if (this.phase !== 'idle' && this.phase !== 'create-failed') return;
+    if (this.template && !this.template.current(this.dataService)) {
+      this.phase = 'create-blocked';
+      this.keyError = '账号已变化，请返回模板详情重新选择。';
+      this.cd.markForCheck();
+      return;
+    }
 
-    const customName =
+    const customName = (this.template && this.idempotencyName) ||
       this.deviceName.trim() ||
       this.translate.instant('DEVICE_GUIDE.DEFAULT_DEVICE_NAME');
 
     if (!this.idempotencyKey || this.idempotencyName !== customName) {
+      if (this.template) this.beforeCreate = new Set(this.dataService.device.list);
       this.idempotencyKey = this.createIdempotencyKey();
       this.idempotencyName = customName;
     }
@@ -203,7 +237,7 @@ void loop() {
     this.clearSecretKey();
     this.revealContext = null;
     this.confirmGuide = undefined;
-    const guide = !this.source && !this.isMigration ? prepareKeyDeviceGuide(this.dataService) : undefined;
+    const guide = !this.template && !this.source && !this.isMigration ? prepareKeyDeviceGuide(this.dataService) : undefined;
     const operationGeneration = ++this.operationGeneration;
     const sessionEpoch = this.dataService.sessionEpoch;
     this.phase = 'creating';
@@ -219,6 +253,18 @@ void loop() {
       );
       if (!this.isOperationActive(operationGeneration, sessionEpoch)) return;
       const device = response.data.device;
+      if (this.template) {
+        if (!this.template.current(this.dataService) || !device.logicalDeviceId || !device.tenantId
+          || this.beforeCreate?.has(device.logicalDeviceId) || device.state !== 'active' || device.deviceType !== 'diy'
+          || !((response.status === 201 && response.data.replayed === false)
+            || (response.status === 200 && response.data.replayed === true))) {
+          this.phase = 'create-blocked';
+          this.keyError = '无法确认新设备，请返回设备列表核对。';
+          this.cd.markForCheck();
+          return;
+        }
+        this.templateTenant = device.tenantId;
+      }
       if (this.source && device.state === 'active' && device.deviceType === 'diy'
         && (response.status === 200 || response.status === 201)) {
         this.legacyImports.confirmEnrollment(this.source, device.logicalDeviceId);
@@ -263,6 +309,7 @@ void loop() {
 
   async retryReveal(): Promise<void> {
     if (this.phase !== 'reveal-failed' || !this.revealContext) return;
+    if (this.template && !this.template.current(this.dataService)) return;
     const operationGeneration = ++this.operationGeneration;
     await this.revealDeviceKey(
       operationGeneration,
@@ -292,7 +339,7 @@ void loop() {
     const epoch = this.dataService.sessionEpoch;
     const account = this.dataService.auth?.uuid;
     const current = () => this.isOperationActive(generation, epoch)
-      && (!account || this.dataService.auth?.uuid === account);
+      && (!account || this.dataService.auth?.uuid === account) && (!this.template || this.template.current(this.dataService));
     if (!current()) return;
     this.finishing = true;
     this.finishError = '';
@@ -314,7 +361,28 @@ void loop() {
         this.finishError = this.translate.instant('DEVICE_GUIDE.BLE_REGISTRATION_REFRESH_FAILED');
         return;
       }
-      if (!this.source && !this.isMigration) this.confirmGuide?.();
+      if (this.template) {
+        if (card.tenantId !== this.templateTenant || !this.layouts?.templateTarget(card)) {
+          this.finishError = '请先核对新设备的归属和编辑权限。';
+          return;
+        }
+        if (!this.templateSaved) {
+          try {
+            const plan = await this.layouts.prepareTemplate(card, this.template.zipson, current);
+            if (!current()) return;
+            if (plan?.replacing) {
+              this.finishError = '这台设备已有旧版布局。请从模板详情选择「加载到现成设备」并确认覆盖。';
+              return;
+            }
+            if (!plan || !await plan.confirm()) throw new Error('TEMPLATE_NOT_SAVED');
+            if (!current()) return;
+            this.templateSaved = true;
+          } catch {
+            if (current()) this.finishError = '已创建设备，模板未保存。请检查连接和本机存储后重试完成。';
+            return;
+          }
+        }
+      } else if (!this.source && !this.isMigration) this.confirmGuide?.();
       this.confirmGuide = undefined;
       let opened = false;
       try {
@@ -361,6 +429,14 @@ void loop() {
     try {
       const response = await this.deviceService.revealDeviceKeyV2(context);
       if (!this.isOperationActive(operationGeneration, sessionEpoch)) return;
+      if (this.template && (!this.template.current(this.dataService) || response.status !== 200
+        || response.data.logicalDeviceId !== context.logicalDeviceId
+        || response.data.credentialVersion !== context.credentialVersion || response.data.locator !== context.locator)) {
+        this.phase = 'create-blocked';
+        this.keyError = '授权码与新设备不匹配，请返回设备列表核对。';
+        this.cd.markForCheck();
+        return;
+      }
       this.secretKey = response.data.deviceKey;
       this.keyVisible = true;
       this.phase = 'revealed';
@@ -387,7 +463,11 @@ void loop() {
     this.operationGeneration += 1;
     this.finishing = false;
     this.finishError = '';
-    if (this.source) this.deviceName = '';
+    if (this.source || this.template) this.deviceName = '';
+    this.template = undefined;
+    this.templateSaved = false;
+    this.templateTenant = undefined;
+    this.beforeCreate = undefined;
     this.source = undefined;
     this.sourceLoading = false;
     this.clearSecretKey();

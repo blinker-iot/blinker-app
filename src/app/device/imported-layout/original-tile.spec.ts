@@ -834,6 +834,21 @@ describe('imported original Blinker tiles', () => {
     expect(t.command).not.toHaveBeenCalled();
   });
 
+  it('shows the lab video slot as a local still only, ignoring runtime URLs and clicks', () => {
+    const t = render('vid', { key: 'video', str: 'mjpg', url: 'assets/img/bg/3.jpg' }, 'https://invalid.example', true);
+    const image = t.host.querySelector('img')!;
+    expect(image.getAttribute('src')).toBe('assets/img/bg/3.jpg');
+    expect(t.host.querySelector('video,source,iframe,button,a')).toBeNull();
+    image.click();
+    t.set('value', 'assets/img/bg/2.jpg');
+    expect(t.host.querySelector('img')?.getAttribute('src')).toBe('assets/img/bg/3.jpg');
+    for (const url of ['https://invalid.example', 'assets/img/bg/../bg/3.jpg', 'assets/img/bg/3.jpg?x']) {
+      t.set('widget', { ...t.widget, url });
+      expect(t.host.querySelector('[src],video,iframe,a,button')).toBeNull();
+    }
+    expect(t.command).not.toHaveBeenCalled();
+  });
+
   it('renders only the selected bundled image and never activates imported URLs', () => {
     const list = [{ url: 'https://invalid.example/1.png' }, { url: 'assets/img/bg/f1.jpg' }];
     const t = render('img', { list, img: 1 }, undefined, true);

@@ -347,7 +347,7 @@ ion-content {
   gap: 12px;
 }
 
-.story-card {
+.story-card, .template-card {
   display: grid;
   // Let a larger category label breathe without turning the cover into a hero.
   grid-template-columns: clamp(88px, max(30%, 4.5rem), 112px) minmax(0, 1fr);
@@ -356,6 +356,67 @@ ion-content {
   overflow: hidden;
   border-radius: 18px;
   background: var(--blinker-surface);
+}
+
+.template-card {
+  @include settings.interaction;
+  grid-template-columns: clamp(76px, 26%, 106px) minmax(0, 1fr) auto;
+  align-items: center;
+  text-align: start;
+  font: inherit;
+  padding: 12px;
+  color: var(--blinker-text-primary);
+  img {
+    width: 100%;
+    height: 128px;
+    object-fit: cover;
+    object-position: top center;
+    border-radius: 10px;
+  }
+  .story-copy {
+    grid-template-rows: auto auto;
+    overflow-wrap: anywhere;
+    strong { font-size: .9375rem; font-weight: 600; }
+    span { color: var(--blinker-text-secondary); font-size: .875rem; }
+  }
+  i { margin-inline-end: 4px; color: var(--blinker-text-secondary); }
+}
+
+.template-poster {
+  position: relative;
+  display: block;
+  width: 100%;
+  border-radius: 18px;
+  overflow: hidden;
+  padding: 0;
+  background: var(--blinker-surface);
+  img { display: block; width: 100%; height: auto; }
+  i { position: absolute; inset-inline-end: 10px; bottom: 10px; }
+}
+
+.expanded-picture {
+  display: flex;
+  overflow: auto;
+  height: 100%;
+  background: #141619;
+  img { display: block; flex: none; width: 100%; height: auto; margin: auto; }
+  img.zoomed { width: 220%; max-width: none; }
+  .zoom { inset-inline-end: 66px; }
+  button {
+    position: fixed;
+    top: calc(var(--ion-safe-area-top, 0px) + 8px);
+    inset-inline-end: 10px;
+    width: 48px;
+    height: 48px;
+    font-size: 20px;
+  }
+}
+
+.template-poster i, .expanded-picture button {
+  padding: 10px;
+  border-radius: 50%;
+  color: #fff;
+  background: rgb(0 0 0 / 62%);
 }
 
 .story-image {

@@ -9,6 +9,9 @@
 
 <ion-content fullscreen="true">
   <main>
+    @if (templateName) {
+      <p class="field-help">模板「{{ templateName }}」将在完成后加载到新设备的本机旧版界面。</p>
+    }
     @if (showsCreateForm) {
     <form class="key-form" (ngSubmit)="createKeyDevice()" [attr.aria-busy]="isBusy" novalidate>
       <label class="form-label" for="key-device-name">
@@ -25,7 +28,7 @@
           aria-describedby="key-device-name-help"
           [placeholder]="'DEVICE_GUIDE.KEY_DEVICE_NAME_PLACEHOLDER' | translate"
           [(ngModel)]="deviceName"
-          [disabled]="isBusy"
+          [disabled]="isBusy || (!!templateName && phase === 'create-failed')"
         />
       </div>
       <small id="key-device-name-help" class="field-help">{{ 'DEVICE_GUIDE.KEY_DEVICE_NAME_HELP' | translate }}</small>

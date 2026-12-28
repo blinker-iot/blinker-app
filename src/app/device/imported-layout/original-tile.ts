@@ -8,7 +8,7 @@ import { WidgetInputComponent } from '../layouter2/widgets/widget-input/widget-i
 import { WidgetNumberComponent, widgetNumberReading } from '../layouter2/widgets/widget-number/widget-number';
 import { WidgetRangeComponent } from '../layouter2/widgets/widget-range/widget-range';
 import { WidgetTextComponent } from '../layouter2/widgets/widget-text/widget-text';
-import { originalSkin, type OriginalWidget } from './imported-document';
+import { isOriginalImagePath, originalSkin, type OriginalWidget } from './imported-document';
 import type { DeviceUiEndpoint } from '../../core/device-v2/device-ui.port';
 import { deviceUiRange } from '../../core/device-v2/endpoint-control';
 import { quantize } from '../v2/widgets/widget-kit';
@@ -188,8 +188,9 @@ export class OriginalTileComponent implements DoCheck, OnDestroy {
     const field = this.endpoint;
     if (field) inputs.push(field.id, field.key, field.role, field.valueType, field.manifestKind, field.manifestType,
       field.minimum, field.maximum, field.step, field.unit, field.readable, field.writable);
-    const image = w?.type === 'img' ? imageSource(w, this.value) : '';
-    if (w?.type === 'img') inputs.push(image);
+    const still = w?.type === 'vid' ? Object.getOwnPropertyDescriptor(w, 'url')?.value : undefined;
+    const image = w?.type === 'img' ? imageSource(w, this.value) : isOriginalImagePath(still) ? still : '';
+    if (w?.type === 'img' || w?.type === 'vid') inputs.push(image);
     if (w?.type === 'col' && Array.isArray(this.value)) inputs.push(...this.value.slice(0, 4));
     if (w?.type === 'cha' && Array.isArray(w['series'])) {
       for (const s of w['series'].slice(0, 16)) inputs.push(s?.key, s?.label, s?.color);

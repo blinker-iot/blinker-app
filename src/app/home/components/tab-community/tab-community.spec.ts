@@ -4,6 +4,8 @@ import { provideIonicAngular } from '@ionic/angular/standalone';
 import { TranslateService, provideTranslateService } from '@ngx-translate/core';
 import { PROJECT_FEED, publicProjectCards } from './project-feed';
 import { TabCommunityComponent } from './tab-community';
+import { officialTemplates } from './official-templates';
+import workspace from '../../../../../angular.json';
 
 const labels: Record<string, string> = {
   CATEGORY_PROJECTS: 'Project gallery', CATEGORY_TEMPLATES: 'Interface templates', CATEGORY_HARDWARE: 'Official hardware',
@@ -388,7 +390,51 @@ describe('discover production template', () => {
     expect(read.mock.calls[2][1].signal.aborted).toBe(true);
   });
 
-  it.each(['templates', 'hardware', 'events'] as const)('explains the empty %s tab without search or a release promise', async id => {
+  it('ships the same template catalog and local layouts in the default and WebView80 builds', () => {
+    const build = workspace.projects.app.architect.build;
+    for (const assets of [build.options.assets, build.configurations.webview80.assets]) {
+      expect(assets.filter(asset => asset.input === 'src/assets/official-templates')).toEqual([
+        { glob: '**/*', input: 'src/assets/official-templates', output: 'assets/official-templates' },
+      ]);
+    }
+    expect(officialTemplates).toHaveLength(11);
+    expect(new Set(officialTemplates.map(item => item.id)).size).toBe(11);
+    for (const item of officialTemplates) {
+      expect(item.zipson.path).toBe('assets/official-templates/' + item.id + '/interface.zipson');
+      expect(item.zipson.sha256).toMatch(/^[0-9a-f]{64}$/);
+      expect(item.screenshot.path).toBe('assets/official-templates/' + item.id + '/preview.png');
+    }
+  });
+
+  it('opens the official catalog from recommendations with the poster first, then filters local screenshots', async () => {
+    const read = vi.fn();
+    vi.stubGlobal('fetch', read);
+    const { fixture, element } = await render();
+    expect(element.querySelectorAll('.template-card')).toHaveLength(2);
+    element.querySelector<HTMLButtonElement>('.view-all[data-category="templates"]')!.click();
+    await fixture.whenStable();
+    expect(element.querySelector('#community-results')?.firstElementChild?.classList).toContain('template-poster');
+    expect(element.querySelector('.template-poster img')?.getAttribute('src')).toBe('assets/official-templates/poster.jpg');
+    expect(element.querySelector('.template-poster img')?.getAttribute('loading')).toBe('lazy');
+    expect(element.querySelector('.template-poster img')?.getAttribute('width')).toBe('1750');
+    expect(element.querySelector('.template-poster img')?.getAttribute('height')).toBe('1432');
+    const cards = [...element.querySelectorAll('.template-card')];
+    expect(cards.map(card => card.querySelector('img')?.getAttribute('src')))
+      .toEqual(officialTemplates.map(item => item.screenshot.path));
+    expect(element.querySelector('.no-result, .reserved-category')).toBeNull();
+    element.querySelector<HTMLButtonElement>('.header-action')!.click();
+    await fixture.whenStable();
+    const input = element.querySelector<HTMLInputElement>('input[type="search"]')!;
+    input.value = 'rgb';
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+    await fixture.whenStable();
+    expect(element.querySelectorAll('.template-card')).toHaveLength(1);
+    expect(element.querySelector('.template-card')?.textContent).toContain('RGB');
+    expect(element.querySelector('.template-poster')).toBeNull();
+    expect(read).not.toHaveBeenCalled();
+  });
+
+  it.each(['hardware', 'events'] as const)('explains the empty %s tab without search or a release promise', async id => {
     const read = vi.fn();
     vi.stubGlobal('fetch', read);
     const { fixture, element, choose } = await render();
@@ -450,14 +496,14 @@ describe('discover production template', () => {
     for (const name of ['main-tab-header', 'home-tab-header', 'discover-header']) {
       expect(header.classList).toContain(name);
     }
-    expect(h.element.querySelectorAll('.content-section')).toHaveLength(3);
+    expect(h.element.querySelectorAll('.content-section')).toHaveLength(4);
     expect(h.element.querySelectorAll('.inspiration-grid .story-card')).toHaveLength(2);
     expect(h.element.querySelectorAll('.product-list .product-card')).toHaveLength(1);
     expect(h.element.querySelector('.local-preview-note')?.textContent?.trim()).toBe(labels['LOCAL_PREVIEW_NOTE']);
     expect(h.element.querySelector('.product-copy small')?.textContent?.trim()).toBe(labels['PRODUCT_PREVIEW_STATUS']);
     expect(h.element.querySelector('.no-result')).toBeNull();
     expect(h.element.querySelector('.story-copy small')).toBeNull();
-    expect(h.element.querySelectorAll('.view-all')).toHaveLength(3);
+    expect(h.element.querySelectorAll('.view-all')).toHaveLength(4);
     expect(h.element.querySelector('a.view-all, .product-card button, .content-pagination')).toBeNull();
     expect([...h.element.querySelectorAll('.story-image .category-label')].map(label => label.textContent?.trim()))
       .toEqual([labels['CATEGORY_INSPIRATION'], labels['CATEGORY_TIPS']]);
@@ -482,7 +528,7 @@ describe('discover production template', () => {
     expect(buttons.every(button => button.getAttribute('aria-controls') === 'community-results')).toBe(true);
     expect(h.element.querySelectorAll('.story-card, .collection-project')).toHaveLength(stories);
     expect(h.element.querySelectorAll('.product-card')).toHaveLength(products);
-    expect(h.element.querySelectorAll('.content-section')).toHaveLength(id === 'recommended' ? 3 : Number(stories > 0) + Number(products > 0));
+    expect(h.element.querySelectorAll('.content-section')).toHaveLength(id === 'recommended' ? 4 : Number(stories > 0) + Number(products > 0));
     if (id !== 'recommended') {
       expect(h.element.querySelector('.story-image .category-label, .collection-type, .view-all')).toBeNull();
       expect(h.element.querySelectorAll('.collection-project')).toHaveLength(stories);

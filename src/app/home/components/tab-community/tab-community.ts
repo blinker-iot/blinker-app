@@ -1,6 +1,6 @@
 import { AfterViewChecked, ChangeDetectionStrategy, Component, ElementRef, OnDestroy, signal, ViewChild } from '@angular/core';
 import { FormsModule } from '@angular/forms';
-import { IonButtons, IonContent, IonHeader, IonTitle, IonToolbar } from '@ionic/angular/standalone';
+import { IonButtons, IonContent, IonHeader, IonModal, IonTitle, IonToolbar } from '@ionic/angular/standalone';
 import { TranslatePipe, TranslateService } from '@ngx-translate/core';
 
 import {
@@ -9,6 +9,8 @@ import {
 } from '../../community-content';
 
 import { ProjectCard, ProjectNetworkError, readProjects } from './project-feed';
+import { officialPoster, officialTemplates, type OfficialTemplate } from './official-templates';
+import { OfficialTemplateDetailComponent } from './official-template-detail';
 
 @Component({
   selector: 'app-tab-community',
@@ -20,7 +22,8 @@ import { ProjectCard, ProjectNetworkError, readProjects } from './project-feed';
     '(window:offline)': 'networkChanged(false)',
     '(window:online)': 'networkChanged(true)',
   },
-  imports: [FormsModule, IonHeader, IonToolbar, IonTitle, IonButtons, IonContent, TranslatePipe],
+  imports: [FormsModule, IonHeader, IonToolbar, IonTitle, IonButtons, IonContent, IonModal, TranslatePipe,
+    OfficialTemplateDetailComponent],
 })
 export class TabCommunityComponent implements AfterViewChecked, OnDestroy {
   @ViewChild(IonContent) private content?: IonContent;
@@ -28,6 +31,10 @@ export class TabCommunityComponent implements AfterViewChecked, OnDestroy {
   readonly categories = COMMUNITY_CATEGORIES;
   readonly inspirationCards = COMMUNITY_STORIES;
   readonly products = COMMUNITY_PRODUCTS;
+  readonly poster = officialPoster;
+  detail?: { item: OfficialTemplate; opened: boolean };
+  picture?: string;
+  zoomed = false;
   private online = navigator.onLine !== false;
   private tabActive = true;
   private request?: AbortController;
@@ -74,7 +81,30 @@ export class TabCommunityComponent implements AfterViewChecked, OnDestroy {
 
   get storyPage() { return pageCommunityItems(this.filteredCards, this.positions[this.activeCategory].page); }
   get productPage() { return pageCommunityItems(this.filteredProducts, this.positions[this.activeCategory].page); }
-  get pagination() { return this.activeCategory === 'products' ? this.productPage : this.storyPage; }
+  get templatePage() {
+    const keyword = this.keyword.trim().toLowerCase();
+    const matches = officialTemplates.filter(item => !keyword ||
+      (item.name + ' ' + item.category).toLowerCase().includes(keyword));
+    return pageCommunityItems(matches, this.positions.templates.page);
+  }
+  get visibleTemplates() {
+    if (this.activeCategory === 'templates') return this.templatePage.items;
+    return this.activeCategory === 'recommended' ? this.templatePage.items.slice(0, 2) : [];
+  }
+  get pagination() {
+    if (this.activeCategory === 'templates') return this.templatePage;
+    return this.activeCategory === 'products' ? this.productPage : this.storyPage;
+  }
+
+  openTemplate(item: OfficialTemplate): void {
+    if (this.tabActive && !this.detail) this.detail = { item, opened: true };
+  }
+
+  ionViewWillLeave(): void {
+    this.picture = undefined;
+    this.zoomed = false;
+    if (this.detail) this.detail.opened = false;
+  }
 
   constructor(private translate: TranslateService) {}
 
@@ -216,5 +246,8 @@ export class TabCommunityComponent implements AfterViewChecked, OnDestroy {
     }).catch(() => { /* Keep content usable without starting a scroll-owner retry loop. */ });
   }
 
-  ngOnDestroy() { this.destroyed = true; this.clearProjects(); this.scrollRevision++; this.scrollElement = undefined; }
+  ngOnDestroy() {
+    this.ionViewWillLeave();
+    this.destroyed = true; this.clearProjects(); this.scrollRevision++; this.scrollElement = undefined;
+  }
 }
