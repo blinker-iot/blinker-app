@@ -974,7 +974,7 @@ try {
   } else if (testAI) {
     result.step = 'keep AI outcomes local for the older gateway';
     await tap('ion-tab-button[tab=profile]');
-    await tap('.feedback-shortcut');
+    await tap('.profile-menu-group button[data-menu-id="feedback"]');
     const summary = '.generation-summary';
     await waitVisible(summary);
     assert.match(await page.$eval(summary, el => el.innerText), /仅在本机显示/);
@@ -1002,7 +1002,7 @@ try {
   if (testRefresh) {
     result.step = 'refresh diagnostics without moving the viewport';
     await tap('ion-tab-button[tab=profile]');
-    await tap('.feedback-shortcut');
+    await tap('.profile-menu-group button[data-menu-id="feedback"]');
     await waitVisible('.diagnostics-preview');
     const selector = '.diagnostics-section .diagnostics-refresh';
     await waitVisible(selector);

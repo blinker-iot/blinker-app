@@ -133,10 +133,11 @@ describe('profile entitlement production template', () => {
     expect(headerActions[0].getAttribute('aria-label')).toBe('设置');
     headerActions[0].click();
     expect(h.navigation.navigateForward).toHaveBeenCalledExactlyOnceWith('/settings');
-    const feedback = h.element.querySelector<HTMLElement>('ion-toolbar .feedback-shortcut')!;
-    expect(feedback.getAttribute('aria-label')).toBe('反馈');
-    expect(feedback.textContent?.trim()).toBe('反馈');
-    feedback.click();
+    expect(h.element.querySelector('ion-toolbar .feedback-shortcut')).toBeNull();
+    const feedback = h.element.querySelectorAll<HTMLButtonElement>('.profile-menu-group button[data-menu-id="feedback"]');
+    expect(feedback).toHaveLength(1);
+    expect(feedback[0].querySelector('.menu-title')?.textContent?.trim()).toBe('反馈');
+    feedback[0].click();
     expect(h.navigation.navigateForward).toHaveBeenLastCalledWith('/feedback');
     expect(h.element.querySelector('[aria-labelledby="profile-group-devices"]')?.textContent).toContain('设备管理');
     expect(h.element.querySelector('[aria-labelledby="profile-group-connections"]')?.textContent).toContain('连接与服务');
@@ -169,7 +170,9 @@ describe('profile entitlement production template', () => {
 
   it('groups feedback and about with the installed version and keeps logout separate', async () => {
     const h = await render('Free', 2, 1);
+    expect(h.element.querySelector('ion-toolbar .feedback-shortcut')).toBeNull();
     const links = h.element.querySelectorAll<HTMLButtonElement>('.profile-menu-group:last-of-type .menu-row');
+    expect(links[0].dataset['menuId']).toBe('feedback');
     expect(Array.from(links, button => button.querySelector('.menu-title')?.textContent?.trim())).toEqual(['反馈', '关于我们']);
     expect(links[0].querySelector('.fa-message-dots')).not.toBeNull();
     expect(links[1].querySelector('.fa-circle-info')).not.toBeNull();

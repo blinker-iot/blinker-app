@@ -57,13 +57,13 @@ describe('FeedbackService', () => {
     httpTesting.expectNone(API.FEEDBACK.SUBMIT);
   });
 
-  it('treats a feedback response body status of 201 as complete', async () => {
+  it.each(['user@example.com', '+8613800000000'])('posts %s only in the existing email field and treats 201 as complete', async email => {
     const pending = service.newFeedback({
       title: '[设备问题] 控制异常',
       content: '设备控制后没有响应',
       label: 'bug',
       userAgent: 'test-agent',
-      email: 'user@example.com',
+      email,
     });
 
     await new Promise(resolve => setTimeout(resolve, 0));
@@ -74,8 +74,9 @@ describe('FeedbackService', () => {
       content: expect.stringContaining('设备控制后没有响应'),
       label: 'bug',
       userAgent: 'test-agent',
-      email: 'user@example.com',
+      email,
     });
+    expect(request.request.body.content).not.toContain(email);
     expect(request.request.body.uuid).toBeUndefined();
     expect(request.request.body.token).toBeUndefined();
     expect(request.request.body.recordType).toBeUndefined();

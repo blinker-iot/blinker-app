@@ -103,23 +103,48 @@
           <span class="field-count" id="feedback-content-count">{{ content.length }}/2000</span>
         </label>
 
-        <label class="form-field email-field">
-          <span class="field-label">
-            联系邮箱 <em>选填</em>
-          </span>
+        <div class="form-field email-field">
+          <label for="feedback-email" class="field-label">
+            邮箱或手机号 <em>选填</em>
+          </label>
           <input
-            type="email"
+            #contact
+            type="text"
             id="feedback-email"
             name="feedbackEmail"
-            [(ngModel)]="email"
-            (ngModelChange)="onFormChange()"
-            maxlength="120"
+            [ngModel]="email.trim()"
+            (ngModelChange)="changeContact($event)"
+            (compositionstart)="startContactComposition()"
+            (compositionend)="endContactComposition(contact.value)"
+            (focus)="focusContact()"
+            (blur)="blurContact()"
+            (keydown)="onContactKey($event)"
+            maxlength="320"
             placeholder="便于我们与你进一步沟通"
             inputmode="email"
-            autocomplete="email"
+            autocomplete="off"
+            autocapitalize="none"
+            autocorrect="off"
+            spellcheck="false"
+            role="combobox"
+            aria-autocomplete="list"
+            [attr.aria-expanded]="emailOptions.length > 0"
+            [attr.aria-controls]="emailOptions.length ? 'feedback-emails' : null"
+            [attr.aria-activedescendant]="activeEmailOption >= 0 ? 'feedback-option-' + activeEmailOption : null"
             [disabled]="formLocked"
           />
-        </label>
+          @if (emailOptions.length) {
+            <div #emailMenu id="feedback-emails" class="email-suggestions" role="listbox"
+                 aria-label="邮箱补全" (mousedown)="$event.preventDefault()">
+              @for (address of emailOptions; track address; let index = $index) {
+                <button type="button" role="option" tabindex="-1" [id]="'feedback-option-' + index"
+                        [attr.aria-selected]="index === activeEmailOption" (click)="selectEmail(address)">
+                  <bdi dir="ltr">{{ address }}</bdi>
+                </button>
+              }
+            </div>
+          }
+        </div>
       </section>
 
       @let reviewing = submissionRecorded || submissionUnknown;
