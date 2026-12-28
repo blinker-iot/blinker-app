@@ -360,12 +360,19 @@ ion-content {
 
 .template-card {
   @include settings.interaction;
-  grid-template-columns: clamp(76px, 26%, 106px) minmax(0, 1fr) auto;
-  align-items: center;
+  display: block;
+  width: 100%;
   text-align: start;
   font: inherit;
   padding: 12px;
   color: var(--blinker-text-primary);
+  // WebView 80 does not consistently lay out native button children as a grid.
+  .template-card-layout {
+    display: grid;
+    grid-template-columns: 76px minmax(0, 1fr) auto;
+    grid-template-columns: clamp(76px, 26%, 106px) minmax(0, 1fr) auto;
+    align-items: center;
+  }
   img {
     width: 100%;
     height: 128px;
@@ -391,8 +398,10 @@ ion-content {
   padding: 0;
   background: var(--blinker-surface);
   img { display: block; width: 100%; height: auto; }
-  i { position: absolute; inset-inline-end: 10px; bottom: 10px; }
+  i { position: absolute; right: 10px; bottom: 10px; }
 }
+
+:host-context([dir="rtl"]) .template-poster i { right: auto; left: 10px; }
 
 .expanded-picture {
   display: flex;
@@ -401,15 +410,21 @@ ion-content {
   background: #141619;
   img { display: block; flex: none; width: 100%; height: auto; margin: auto; }
   img.zoomed { width: 220%; max-width: none; }
-  .zoom { inset-inline-end: 66px; }
+  .zoom { right: 66px; }
   button {
     position: fixed;
     top: calc(var(--ion-safe-area-top, 0px) + 8px);
-    inset-inline-end: 10px;
+    right: 10px;
     width: 48px;
     height: 48px;
     font-size: 20px;
   }
+}
+
+// Ionic can move the inline modal outside this tab's host.
+::ng-deep [dir="rtl"] ion-modal.official-template-picture .expanded-picture {
+  button { right: auto; left: 10px; }
+  .zoom { right: auto; left: 66px; }
 }
 
 .template-poster i, .expanded-picture button {

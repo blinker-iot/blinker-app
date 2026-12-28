@@ -178,12 +178,14 @@
             <div class="inspiration-grid">
               @for (item of templates; track item.id) {
                 <button type="button" class="template-card" (click)="openTemplate(item)">
-                  <img [src]="item.screenshot.path" alt="" loading="lazy" decoding="async" />
-                  <span class="story-copy">
-                    <strong>{{ item.name }}</strong>
-                    <span>{{ item.category }}</span>
+                  <span class="template-card-layout">
+                    <img [src]="item.screenshot.path" alt="" loading="lazy" decoding="async" />
+                    <span class="story-copy">
+                      <strong>{{ item.name }}</strong>
+                      <span>{{ item.category }}</span>
+                    </span>
+                    <i class="fa-light fa-chevron-right" aria-hidden="true"></i>
                   </span>
-                  <i class="fa-light fa-chevron-right" aria-hidden="true"></i>
                 </button>
               }
             </div>
@@ -284,7 +286,7 @@
     </ng-template>
   </ion-modal>
 }
-<ion-modal [isOpen]="!!picture" aria-label="查看大图" (didDismiss)="picture = undefined; zoomed = false">
+<ion-modal class="official-template-picture" [isOpen]="!!picture" aria-label="查看大图" (didDismiss)="picture = undefined; zoomed = false">
   <ng-template>
     <div class="expanded-picture">
       <button type="button" aria-label="关闭大图" (click)="picture = undefined">
