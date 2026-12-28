@@ -204,11 +204,16 @@ export abstract class RangeWidgetBase extends WidgetBase implements OnChanges, O
   dragEnd(event: PointerEvent): void {
     if (this.linear?.pointerId !== event.pointerId) return;
 
-    const start = this.linear.startValue;
-
+    const { startValue, startLocal } = this.linear;
     this.linear = undefined;
 
-    this.settle(start);
+    // Returning to a submitted preview must not clear or renew its deadline.
+    if (!this.rangeBlocked && this.card.field.role === 'property'
+      && startLocal !== null && this.local() === startLocal) {
+      this.discardInteraction(startLocal);
+      return;
+    }
+    this.settle(startValue);
   }
 
   // Native scrolling or interrupted ownership is not a submitted value.

@@ -175,6 +175,44 @@ describe('QA5 scroll cancellation preserves explicit control actions', () => {
     expect(action).toHaveBeenCalledExactlyOnceWith({ kind: 'range', value: 80 });
   });
 
+  it.each([
+    ['gradient', 'tap', 75, 40], ['level', 'return', 75, 40],
+    ['gradient', 'cancel', 75, 40], ['level', 'held', 75, 40],
+    ['gradient', 'confirmed', 75, 75], ['level', 'corrected', 74, 74],
+    ['gradient', 'rebound', 40, 40], ['level', 'revoked', 40, 40],
+  ] as const)('keeps the original preview deadline on same-position retouch: %s %s', (kind, end, before, after) => {
+    vi.useFakeTimers();
+    const { fixture, action, card } = setup(kind);
+    const track = target(fixture.nativeElement.querySelector(kind === 'gradient' ? '.gs-track' : '.lvl-track'));
+    const component = fixture.componentInstance as GradientWidgetComponent | LevelWidgetComponent;
+    const update = (change: Partial<PanelCard>) => {
+      fixture.componentRef.setInput('card', { ...card, ...change });
+      fixture.detectChanges();
+    };
+    pointer(track, 'pointerdown', 75, 25); pointer(track, 'pointerup', 75, 25);
+    vi.advanceTimersByTime(1000);
+    expect(component.value).toBe(75);
+    pointer(track, 'pointerdown', 75, 25, 8);
+    if (end === 'return') {
+      pointer(track, 'pointermove', 65, 35, 8);
+      expect(component.value).toBe(65);
+      pointer(track, 'pointermove', 75, 25, 8);
+    } else if (end === 'cancel') pointer(track, 'pointercancel', 75, 25, 8);
+    else if (end === 'confirmed' || end === 'corrected') update({ value: before });
+    else if (end === 'rebound') update({ controlScope: 'device-b' });
+    else if (end === 'revoked') update({ controlAvailable: false });
+    if (end !== 'held') pointer(track, 'pointerup', 75, 25, 8);
+    fixture.detectChanges();
+    expect(track.getAttribute('aria-valuenow')).toBe(String(before));
+    vi.advanceTimersByTime(499);
+    expect(component.value).toBe(before);
+    vi.advanceTimersByTime(1);
+    if (end === 'held') pointer(track, 'pointerup', 75, 25, 8);
+    expect(component.value).toBe(after);
+    expect(component.local()).toBeNull();
+    expect(action).toHaveBeenCalledExactlyOnceWith({ kind: 'range', value: 75 });
+  });
+
   it.each(['release', 'cancel', 'report-cancel'] as const)(
     'keeps the second drag independent of the previous preview on %s', end => {
       vi.useFakeTimers();
@@ -308,10 +346,17 @@ describe('QA5 scroll cancellation preserves explicit control actions', () => {
     vi.useFakeTimers();
     const { fixture, action, card } = setup('dial');
     const arc = target(fixture.nativeElement.querySelector('.dl-svg'));
-    const plus = target(fixture.nativeElement.querySelector('button[aria-label="升高"]'));
+    const oldPlus = target(fixture.nativeElement.querySelector('button[aria-label="升高"]'));
     pointer(arc, 'pointerdown', 20);
     fixture.componentRef.setInput('card', { ...card, controlScope: 'other' });
     fixture.detectChanges();
+    expect(fixture.nativeElement.contains(oldPlus)).toBe(false);
+    pointer(oldPlus, 'pointerdown', 20, 50, 9);
+    expect((fixture.componentInstance as DialWidgetComponent).value).toBe(40);
+    pointer(oldPlus, 'pointerup', 20, 50, 9);
+    expect(action).not.toHaveBeenCalled();
+    const plus = target(fixture.nativeElement.querySelector('button[aria-label="升高"]'));
+    expect(plus).not.toBe(oldPlus);
     pointer(plus, 'pointerdown', 20, 50, 8);
     pointer(arc, 'pointermove', 95);
     pointer(arc, 'pointerup', 95);
