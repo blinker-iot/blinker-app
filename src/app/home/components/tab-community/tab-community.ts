@@ -14,8 +14,8 @@ import { ProjectCard, ProjectNetworkError, readProjects } from './project-feed';
 import { officialPoster, officialTemplates, type OfficialTemplate } from './official-templates';
 import { OfficialTemplateDetailComponent } from './official-template-detail';
 
-type OverlayView = { opened: boolean; closing?: boolean };
-type TemplateView = OverlayView & { item: OfficialTemplate };
+type OverlayView = { opened: boolean; closing?: Promise<boolean>; finishGesture?: () => void };
+type TemplateView = OverlayView & { item: OfficialTemplate; pictureExit?: Promise<boolean> };
 type PictureView = OverlayView & { path: string; zoomed: boolean; owner?: TemplateView };
 
 @Component({
@@ -147,49 +147,87 @@ export class TabCommunityComponent implements AfterViewChecked, OnDestroy {
     if (!image.opened) void this.closePicture(image);
   }
 
-  closeTemplate(view: TemplateView): Promise<void> {
-    if (this.detail !== view) return Promise.resolve();
-    if (this.picture?.owner === view) void this.closePicture(this.picture);
-    return this.dismissOverlay(view, this.detailOverlay, () => this.templateDismissed(view));
-  }
-
-  closePicture(image: PictureView): Promise<void> {
-    if (this.picture !== image) return Promise.resolve();
-    return this.dismissOverlay(image, this.pictureOverlay, () => this.pictureDismissed(image));
-  }
-
-  private async dismissOverlay(view: OverlayView, modal: Pick<IonModal, 'dismiss'> | undefined,
-    done: () => void): Promise<void> {
-    if (view.closing) return;
+  overlayWillDismiss(view: OverlayView): void {
     view.opened = false;
-    if (!modal) {
-      // The tab left before Angular instantiated the inline modal.
-      done();
-      return;
+    // A backdrop or hardware back dismissal may already be animating when
+    // navigation begins. Join that exit instead of dismissing the modal again.
+    if (!view.closing) {
+      view.closing = new Promise<boolean>(resolve => { view.finishGesture = () => resolve(true); });
     }
-    view.closing = true;
-    try {
-      // A cached Ionic page no longer propagates input changes to its overlay.
-      // Only dismiss this view's modal, never an unrelated topmost overlay.
-      if (await modal.dismiss()) done();
-    } catch {
-      // Keep the close button usable if Ionic didn't complete the dismissal.
-    } finally {
-      view.closing = false;
+  }
+
+  closeTemplate(view: TemplateView): Promise<boolean> {
+    if (this.detail !== view) return Promise.resolve(false);
+    return this.dismissOverlay(view, this.detailOverlay);
+  }
+
+  closePicture(image: PictureView): Promise<boolean> {
+    if (this.picture !== image) return Promise.resolve(false);
+    // Retrying a refused picture exit must also finish the pending departure
+    // from its detail. A normal zoom close leaves the detail open.
+    if (image.owner && this.detail === image.owner && !image.owner.opened && !image.closing) {
+      return this.closeTemplate(image.owner);
     }
+    return this.dismissOverlay(image, this.pictureOverlay);
+  }
+
+  private dismissOverlay(view: TemplateView | PictureView, modal: Pick<IonModal, 'dismiss'> | undefined): Promise<boolean> {
+    if (view.closing) return view.closing;
+    view.opened = false;
+    // Reserve before calling Ionic: a second leave signal must join this
+    // entire operation, including the time spent waiting for the picture.
+    let finish!: (ok: boolean) => void;
+    const closing = new Promise<boolean>(resolve => { finish = resolve; });
+    view.closing = closing;
+    const run = async () => {
+      let closed = false;
+      try {
+        if ('item' in view) {
+          // Ionic counts non-hidden overlays before the animation. Its
+          // didDismiss event precedes overlay-hidden, so await dismiss() itself.
+          const image = this.picture;
+          const exit = image?.owner === view ? this.dismissOverlay(image, this.pictureOverlay) : view.pictureExit;
+          if (exit && !(await exit)) return;
+          if (this.detail !== view || this.detailOverlay !== modal || this.picture) return;
+        }
+        // There is no modal yet if the tab left before the inline view mounted.
+        if (modal && !(await modal.dismiss())) return;
+        if ('item' in view) this.templateDismissed(view);
+        else this.pictureDismissed(view);
+        closed = true;
+      } catch {
+        // Keep this view available for an explicit close retry.
+      } finally {
+        view.closing = undefined;
+        finish(closed);
+      }
+    };
+    void run();
+    return closing;
   }
 
   templateDismissed(view: TemplateView): void {
     if (this.detail !== view) return;
     view.opened = false;
-    if (this.picture?.owner === view && this.picture.opened) void this.closePicture(this.picture);
+    view.finishGesture?.();
     this.detail = undefined;
+    if (this.picture?.owner === view && this.picture.opened) void this.closePicture(this.picture);
     this.stopWatchingIfClosed();
   }
 
   pictureDismissed(image: PictureView): void {
     if (this.picture !== image) return;
     image.opened = false;
+    // The event can remove the inline view before Ionic finishes dismiss().
+    // Keep the same exit available to a navigation arriving in that gap.
+    const { owner, closing } = image;
+    if (owner && closing) {
+      owner.pictureExit = closing;
+      void closing.then(() => {
+        if (owner.pictureExit === closing) owner.pictureExit = undefined;
+      });
+    }
+    image.finishGesture?.();
     this.picture = undefined;
     this.stopWatchingIfClosed();
   }

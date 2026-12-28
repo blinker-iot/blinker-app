@@ -114,11 +114,128 @@ describe('official template overlay ownership', () => {
     expect(image.opened).toBe(false);
     expect(view.opened).toBe(false);
     expect(pictureDismiss).toHaveBeenCalledTimes(1);
+    expect(dismiss).not.toHaveBeenCalled();
+    expect(await view.closing).toBe(true);
     expect(dismiss).toHaveBeenCalledTimes(1);
-    await Promise.resolve();
     expect(page.picture).toBeUndefined();
     expect(page.detail).toBeUndefined();
     expect(events.observed).toBe(false);
+  });
+
+  function withPicture() {
+    const fixture = opened();
+    const { page, view } = fixture;
+    page.openPicture(view.item.screenshot.path, view);
+    const pictureDismiss = vi.fn(async () => true);
+    page.pictureOverlay = { dismiss: pictureDismiss };
+    return { ...fixture, pictureDismiss, image: page.picture! };
+  }
+
+  function withDelayedPictureExit() {
+    const fixture = withPicture();
+    let hidden!: (ok: boolean) => void;
+    fixture.pictureDismiss.mockImplementationOnce(() => new Promise<boolean>(resolve => { hidden = resolve; }));
+    return { ...fixture, finishHiding: () => hidden(true) };
+  }
+
+  it('shares the whole leave operation and waits past picture didDismiss for Ionic to finish hiding it', async () => {
+    const { page, events, view, image, pictureDismiss, dismiss, finishHiding } = withDelayedPictureExit();
+    const closing = page.closeTemplate(view);
+    page.overlayWillDismiss(image);
+    page.ionViewWillLeave();
+    events.next(new NavigationEnd(3, '/home/device', '/home/device'));
+    expect(page.closeTemplate(view)).toBe(closing);
+    expect(page.closePicture(image)).toBe(image.closing);
+    expect(pictureDismiss).toHaveBeenCalledTimes(1);
+    expect(dismiss).not.toHaveBeenCalled();
+    page.pictureDismissed(image);
+    await Promise.resolve();
+    expect(page.picture).toBeUndefined();
+    expect(page.closeTemplate(view)).toBe(closing);
+    expect(dismiss).not.toHaveBeenCalled();
+    finishHiding();
+    expect(await closing).toBe(true);
+    expect(dismiss).toHaveBeenCalledTimes(1);
+    expect(page.detail).toBeUndefined();
+    expect(events.observed).toBe(false);
+  });
+
+  it('waits for a close button dismissal even if navigation starts just after picture didDismiss', async () => {
+    const { page, view, image, pictureDismiss, dismiss, finishHiding } = withDelayedPictureExit();
+    const pictureExit = page.closePicture(image);
+    page.pictureDismissed(image);
+    const closing = page.closeTemplate(view);
+    await Promise.resolve();
+    expect(dismiss).not.toHaveBeenCalled();
+    finishHiding();
+    expect(await pictureExit).toBe(true);
+    expect(await closing).toBe(true);
+    expect(pictureDismiss).toHaveBeenCalledTimes(1);
+    expect(dismiss).toHaveBeenCalledTimes(1);
+  });
+
+  it('waits for an in-progress backdrop dismissal without starting another picture animation', async () => {
+    const { page, view, image, pictureDismiss, dismiss } = withPicture();
+    page.overlayWillDismiss(image);
+    const closing = page.closeTemplate(view);
+    page.ionViewWillLeave();
+    await Promise.resolve();
+    expect(pictureDismiss).not.toHaveBeenCalled();
+    expect(dismiss).not.toHaveBeenCalled();
+    page.pictureDismissed(image);
+    expect(dismiss).not.toHaveBeenCalled();
+    expect(await closing).toBe(true);
+    expect(dismiss).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(['false', 'throw'] as const)('keeps both views when picture dismiss returns %s and allows a retry', async failure => {
+    const { page, view, events, image, pictureDismiss, dismiss } = withPicture();
+    if (failure === 'false') pictureDismiss.mockResolvedValueOnce(false);
+    else pictureDismiss.mockImplementationOnce(() => { throw new Error('picture dismissal'); });
+    expect(await page.closeTemplate(view)).toBe(false);
+    expect(page.detail).toBe(view);
+    expect(page.picture).toBe(image);
+    expect(events.observed).toBe(true);
+    expect(dismiss).not.toHaveBeenCalled();
+    expect(pictureDismiss).toHaveBeenCalledTimes(1);
+    const retry = failure === 'false' ? page.closeTemplate(view) : page.closePicture(image);
+    expect(await retry).toBe(true);
+    expect(pictureDismiss).toHaveBeenCalledTimes(2);
+    expect(dismiss).toHaveBeenCalledTimes(1);
+    expect(page.picture).toBeUndefined();
+    expect(page.detail).toBeUndefined();
+    expect(events.observed).toBe(false);
+  });
+
+  it('retries only the detail if the picture closed but the detail dismissal failed', async () => {
+    const { page, view, pictureDismiss, dismiss } = withPicture();
+    dismiss.mockRejectedValueOnce(new Error('detail dismissal'));
+    expect(await page.closeTemplate(view)).toBe(false);
+    expect(page.picture).toBeUndefined();
+    expect(page.detail).toBe(view);
+    expect(await page.closeTemplate(view)).toBe(true);
+    expect(pictureDismiss).toHaveBeenCalledTimes(1);
+    expect(dismiss).toHaveBeenCalledTimes(2);
+    expect(page.detail).toBeUndefined();
+  });
+
+  it('does not dismiss a replacement detail when the earlier picture finishes late', async () => {
+    const { page, view, image, dismiss, finishHiding } = withDelayedPictureExit();
+    const closing = page.closeTemplate(view);
+    page.pictureDismissed(image);
+    page.templateDismissed(view);
+    page.openTemplate(view.item);
+    const next = page.detail!;
+    const nextDismiss = vi.fn(async () => true);
+    page.detailOverlay = { dismiss: nextDismiss };
+    finishHiding();
+    expect(await closing).toBe(false);
+    expect(dismiss).not.toHaveBeenCalled();
+    expect(nextDismiss).not.toHaveBeenCalled();
+    expect(next).not.toBe(view);
+    expect(page.detail).toBe(next);
+    expect(next.opened).toBe(true);
+    page.ngOnDestroy();
   });
 
   it.each(['navigation', 'leave', 'destroy'] as const)('retires the standalone poster on %s', async reason => {

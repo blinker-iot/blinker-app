@@ -280,7 +280,7 @@
 
 @if (detail; as view) {
   <ion-modal #detailOverlay [isOpen]="true" [attr.aria-label]="view.item.name"
-    (didPresent)="templatePresented(view)" (willDismiss)="view.opened = false; view.closing = true"
+    (didPresent)="templatePresented(view)" (willDismiss)="overlayWillDismiss(view)"
     (didDismiss)="templateDismissed(view)">
     <ng-template>
       <app-official-template-detail [view]="view" (closeDetail)="closeTemplate(view)" (enlarge)="openPicture($event, view)" />
@@ -289,7 +289,7 @@
 }
 @if (picture; as image) {
   <ion-modal #pictureOverlay class="official-template-picture" [isOpen]="true" aria-label="查看大图"
-    (didPresent)="picturePresented(image)" (willDismiss)="image.opened = false; image.closing = true"
+    (didPresent)="picturePresented(image)" (willDismiss)="overlayWillDismiss(image)"
     (didDismiss)="pictureDismissed(image)">
     <ng-template>
       <div class="expanded-picture">
