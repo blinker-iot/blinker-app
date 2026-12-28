@@ -47,6 +47,10 @@ const CODE_COOLDOWN_MS = 60_000;
 const SMS_VALIDITY_SECONDS = 300;
 type CodeMethod = 'phone' | 'email';
 
+function isKeyboardInput(target: EventTarget | null): target is HTMLInputElement {
+  return target instanceof HTMLInputElement && ['tel', 'email', 'text'].includes(target.type);
+}
+
 function codeTime() {
   let monotonic: number | undefined;
   try {
@@ -139,9 +143,18 @@ export class LoginPage implements OnDestroy {
   emailOptions: string[] = [];
   activeEmailOption = -1;
   private emailComposing = false;
+  @ViewChild('emailField') private emailField?: ElementRef<HTMLInputElement>;
   @ViewChild('emailMenu') private emailMenu?: ElementRef<HTMLElement>;
 
+  private get emailEditPending(): boolean {
+    // Blur can close the menu before Forms commits the composing address.
+    const input = this.emailField?.nativeElement;
+    return this.method === 'email' && (this.emailComposing || (!!input && input.value !== this.email));
+  }
+
   beginEmailComposition(): void {
+    if (this.method !== 'email') return;
+    if (this.preparingCode) this.cancelCodePreparation();
     // Android can emit ngModelChange for each provisional IME syllable.
     this.closeEmailMenu();
     this.emailComposing = true;
@@ -341,6 +354,7 @@ export class LoginPage implements OnDestroy {
   }
 
   @ViewChild(IonContent, { read: ElementRef }) private content?: ElementRef<HTMLIonContentElement>;
+  private keyboardOpen = false;
   private beforeKeyboard?: {
     width: number; height: number; shrunk: boolean;
     scroll?: HTMLElement; top?: number; frame?: number;
@@ -351,7 +365,7 @@ export class LoginPage implements OnDestroy {
   // before the resize, never an account value or the suggested address.
   rememberScroll(event: Event): void {
     const input = event.target;
-    if (!(input instanceof HTMLInputElement) || input.type === 'checkbox' || !this.canPresent ||
+    if (!isKeyboardInput(input) || !this.canPresent ||
         this.beforeKeyboard?.shrunk || !this.content?.nativeElement.getScrollElement) return;
     const saved: NonNullable<typeof this.beforeKeyboard> = {
       width: window.innerWidth, height: window.innerHeight, shrunk: false,
@@ -396,17 +410,25 @@ export class LoginPage implements OnDestroy {
     });
   };
 
+  private resetModeKeyboard(): void {
+    // A shared editor can keep the IME open across inline form switches.
+    const saved = this.beforeKeyboard;
+    if (saved?.shrunk && window.innerHeight + 2 < saved.height) return this.keepManualScroll();
+    if (this.keyboardOpen && !isKeyboardInput(document.activeElement)) this.keyboardOpen = false;
+    this.cancelScrollRestore();
+  }
+
   private listenForRegistrationBack(subscriptions: Subscription): void {
     const platform = this.platform;
     if (!platform) return;
     window.addEventListener('resize', this.onLoginResize);
     subscriptions.add(() => {
       window.removeEventListener('resize', this.onLoginResize);
+      this.keyboardOpen = false;
       this.cancelScrollRestore();
     });
-    let keyboardOpen = false;
-    subscriptions.add(platform.keyboardDidShow.subscribe(() => { keyboardOpen = true; }));
-    subscriptions.add(platform.keyboardDidHide.subscribe(() => { keyboardOpen = false; }));
+    subscriptions.add(platform.keyboardDidShow.subscribe(() => { this.keyboardOpen = true; }));
+    subscriptions.add(platform.keyboardDidHide.subscribe(() => { this.keyboardOpen = false; }));
     // Registration shares /login. Ionic overlays and menus go first, then
     // this inline view, then ViewService's route pop at priority 1.
     subscriptions.add(platform.backButton.subscribeWithPriority(2, next => {
@@ -416,8 +438,8 @@ export class LoginPage implements OnDestroy {
         return;
       }
       const field = document.activeElement;
-      if (keyboardOpen && field instanceof HTMLInputElement) {
-        keyboardOpen = false;
+      if (this.keyboardOpen && isKeyboardInput(field)) {
+        this.keyboardOpen = false;
         field.blur();
         return;
       }
@@ -474,7 +496,7 @@ export class LoginPage implements OnDestroy {
     if (this.socialPending || this.wechatNeedsBinding || this.emailNeedsWechatBinding || this.registering === active) return;
     this.cancelCodePreparation();
     this.closeEmailMenu();
-    this.cancelScrollRestore();
+    this.resetModeKeyboard();
     this.registering = active;
     this.registrationAgreed = false;
     this.socialMessage = '';
@@ -487,7 +509,7 @@ export class LoginPage implements OnDestroy {
     if (this.codeBusy || !this.phoneAvailable || this.wechatNeedsBinding || this.method === method) return;
     this.cancelCodePreparation();
     this.closeEmailMenu();
-    this.cancelScrollRestore();
+    this.resetModeKeyboard();
     this.selectedMethod = method;
     this.socialMessage = '';
     if (this.loginStatus === 'ACCOUNT.EMAIL_LOGIN_FAILED') this.loginStatus = '';
@@ -496,6 +518,7 @@ export class LoginPage implements OnDestroy {
   }
 
   private validRecipient(): boolean {
+    if (this.emailEditPending) return false;
     const sms = this.method === 'phone';
     if (sms ? /^1[3-9]\d{9}$/.test(this.phone) : /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(this.email)) return true;
     void this.noticeService.showToast(sms ? 'needValidPhone' : 'needValidEmail');
@@ -509,6 +532,7 @@ export class LoginPage implements OnDestroy {
   }
 
   private validCodeEntry(): boolean {
+    if (this.emailEditPending) return false;
     // A tap or a keyboard submit may precede the next timer tick.
     this.syncCountdown();
     if (this.expiredEntry) return false;
@@ -546,7 +570,7 @@ export class LoginPage implements OnDestroy {
       if (!this.canPresent || !current()) return;
       const guard = {
         signal: task.signal,
-        canSend: () => current() && this.canPresent && !this.socialPending,
+        canSend: () => current() && this.canPresent && !this.socialPending && !this.emailEditPending,
         onCodeLifetime: (seconds: number) => { validity = seconds; },
         onCodeRateLimited: (seconds: number, daily: boolean) => {
           retryAfterSeconds = seconds;

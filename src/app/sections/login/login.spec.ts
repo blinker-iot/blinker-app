@@ -475,6 +475,80 @@ describe('Login code production template and lifecycle', () => {
     f.http.verify();
   });
 
+  it.each([false, true])('waits for a committed email before sending or submitting (composition buffering: %s)', async buffered => {
+    TestBed.configureTestingModule({ providers: [{ provide: COMPOSITION_BUFFER_MODE, useValue: buffered }] });
+    const f = await render();
+    const email = f.element.querySelector<HTMLInputElement>('input[name=email]')!;
+    const submit = f.element.querySelector<HTMLButtonElement>('button[type=submit]')!;
+    const address = 'changed@example.invalid';
+    email.focus();
+    email.dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true }));
+    email.value = address;
+    email.dispatchEvent(new InputEvent('input', { bubbles: true, isComposing: true }));
+    // Autofill may provide a complete code while the editor still owns the address.
+    f.enter('code', '123456');
+    await f.settle();
+    expect(f.page.email).toBe(buffered ? 'offline@example.invalid' : address);
+    f.button.click();
+    submit.click();
+    await f.settle();
+    f.http.verify();
+    expect(f.notice.showLoading).not.toHaveBeenCalled();
+    if (buffered) {
+      email.blur(); // Some WebViews blur before compositionend on a button tap.
+      f.button.click();
+      submit.click();
+      await f.settle();
+      f.http.verify();
+    }
+    email.dispatchEvent(new CompositionEvent('compositionend', { bubbles: true, data: address }));
+    await f.settle();
+    expect(f.page.email).toBe(address);
+    f.http.verify();
+    f.enter('code', '654321');
+    await f.settle();
+    submit.click();
+    await f.settle();
+    const request = f.http.expectOne(API.AUTH.EMAIL_LOGIN);
+    expect(request.request.body).toMatchObject({ email: address, code: '654321' });
+    request.flush({ status: 401 }, { status: 401, statusText: 'Unauthorized' });
+    await f.settle();
+  });
+
+  it.each([false, true])('retires the original challenge on IME start and requires a manual resend (buffered: %s)', async buffered => {
+    TestBed.configureTestingModule({ providers: [{ provide: COMPOSITION_BUFFER_MODE, useValue: buffered }] });
+    const f = await render();
+    const email = f.element.querySelector<HTMLInputElement>('input[name=email]')!;
+    f.button.click();
+    await f.settle();
+    const challenge = f.http.expectOne(API.AUTH.ALTCHA_CHALLENGE);
+    email.dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true }));
+    await f.settle();
+    expect(challenge.cancelled).toBe(true);
+    expect(f.page.preparingCode).toBe(false);
+    email.dispatchEvent(new CompositionEvent('compositionend', { bubbles: true }));
+    await f.settle();
+    f.http.verify();
+    expect(f.notice.showToast).not.toHaveBeenCalled();
+    f.button.click();
+    const issued = await f.issuedEmailRequest();
+    issued.flush({ status: 200, data: null });
+    await f.settle();
+  });
+
+  it('rechecks composition after presenting the login overlay', async () => {
+    const f = await render();
+    f.enter('code', '123456');
+    await f.settle();
+    f.element.querySelector<HTMLButtonElement>('button[type=submit]')!.click();
+    expect(f.notice.showLoading).toHaveBeenCalledOnce();
+    f.element.querySelector('input[name=email]')!.dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true }));
+    await f.settle();
+    expect(f.notice.hideLoading).toHaveBeenCalledOnce();
+    expect(f.page.codeBusy).toBe(false);
+    f.http.verify();
+  });
+
   it.each([false, true])('hides suffixes until the IME commits (composition buffering: %s)', async buffered => {
     TestBed.configureTestingModule({ providers: [{ provide: COMPOSITION_BUFFER_MODE, useValue: buffered }] });
     const f = await render();
@@ -623,7 +697,7 @@ describe('Login code production template and lifecycle', () => {
     f.http.expectNone(API.AUTH.PHONE_CODE);
   });
 
-  it.each(['close', 'manual', 'manual then switch', 'wheel then switch', 'rotate', 'leave', 'change method'])(
+  it.each(['close', 'manual', 'manual then switch', 'wheel then switch', 'rotate', 'leave', 'change method', 'inline switches'])(
     'restores only keyboard-driven scrolling on a short OPPO login page (%s)', async action => {
       const f = await render('China');
       f.page.selectMethod('email'); await f.settle();
@@ -657,6 +731,17 @@ describe('Login code production template and lifecycle', () => {
         }
         if (action === 'leave') f.page.ionViewWillLeave();
         if (action === 'change method') f.page.selectMethod('phone');
+        if (action === 'inline switches') {
+          field.blur();
+          f.page.setRegistration(true);
+          f.page.selectMethod('phone');
+          await f.settle();
+          const code = f.element.querySelector<HTMLInputElement>('input[name=code]')!;
+          code.focus();
+          registrationBackHandlers()[0](vi.fn());
+          expect(document.activeElement).not.toBe(code);
+          expect(f.page.registering).toBe(true);
+        }
         TestBed.inject(Platform).keyboardDidHide.next();
         expect(scroll.scrollTop).toBe(92); // The viewport has not yet recovered.
         resize(704, action === 'rotate' ? 704 : 320);
@@ -715,6 +800,52 @@ describe('Login code production template and lifecycle', () => {
     f.fixture.destroy();
     expect(registrationBackHandlers()).toHaveLength(0);
   });
+
+  it.each(['agreement', 'reopen', 'change method', 'held editor', 'new keyboard'])(
+    'handles registration Back when keyboardDidHide was missed (%s)', async scenario => {
+      const f = await render('China');
+      const platform = TestBed.inject(Platform);
+      const next = vi.fn();
+      const toggle = async () => {
+        f.element.querySelector<HTMLButtonElement>('.registration-switch')!.click();
+        await f.settle();
+      };
+      await toggle();
+      const code = f.element.querySelector<HTMLInputElement>('input[name=code]')!;
+      code.focus();
+      platform.keyboardDidShow.next({ keyboardHeight: 240 });
+      if (scenario === 'agreement') {
+        const agreement = f.element.querySelector<HTMLInputElement>('input[name=agreement]')!;
+        agreement.focus();
+        expect(document.activeElement).toBe(agreement);
+      } else {
+        if (scenario !== 'held editor') code.blur();
+        if (scenario === 'change method') {
+          f.element.querySelector<HTMLButtonElement>('.registration-methods button[aria-pressed=false]')!.click();
+          await f.settle();
+        } else {
+          await toggle();
+          await toggle();
+        }
+        if (scenario !== 'held editor') code.focus();
+        expect(document.activeElement).toBe(code);
+        if (scenario === 'new keyboard') platform.keyboardDidShow.next({ keyboardHeight: 240 });
+      }
+      expect(f.page.registering).toBe(true);
+      const [back] = registrationBackHandlers();
+      back(next);
+      await f.settle();
+      if (scenario === 'held editor' || scenario === 'new keyboard') {
+        expect(document.activeElement).not.toBe(code);
+        expect(f.page.registering).toBe(true);
+        back(next);
+        await f.settle();
+      }
+      expect(f.page.registering).toBe(false);
+      expect(next).not.toHaveBeenCalled();
+      f.http.verify();
+    },
+  );
 
   it('does not pop the page or cancel a submitted registration on Android Back', async () => {
     const f = await render();
