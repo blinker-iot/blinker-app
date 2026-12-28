@@ -1,4 +1,4 @@
-import { BehaviorSubject } from 'rxjs';
+import { BehaviorSubject, Subject } from 'rxjs';
 import { describe, expect, it, vi } from 'vitest';
 import type { BlinkerDevice } from '../model/device.model';
 import { DeviceV2EndpointKind, DeviceV2ValueType } from '../protocol/device-v2';
@@ -174,6 +174,29 @@ describe('shared per-endpoint command gate', () => {
     pending.resolve(); await Promise.all(current);
     await expect(gate.run('extra', () => { throw Error('sync'); })).rejects.toThrow('sync');
     await gate.run('extra', async () => undefined);
+  });
+
+  it('passes acceptance through the gate and observes optional Cloud feedback separately by device', async () => {
+    const changes = new Subject<string>();
+    const ack = { acknowledgedSequence: 7, acceptedToken: new Uint8Array(16).fill(4) };
+    const feedback = { phase: 'accepted', target: true };
+    const service = { command: vi.fn(async () => ack), commandFeedbackChanges: changes.asObservable(),
+      commandFeedback: vi.fn(() => feedback) };
+    const data = { auth: { uuid: 'owner' }, sessionEpoch: 1, getDevice: () => ({ cloudEnabled: true }) };
+    const port = new DeviceUiPort(service as any, {} as any, {} as any,
+      { active: new BehaviorSubject(true) } as any, data as any);
+    const update = vi.fn();
+    const subscription = port.watchCommandFeedback('device').subscribe(update);
+    await expect(port.sendCommand('device', 'power', true)).resolves.toBe(ack);
+    expect(port.commandFeedback('device', 'power')).toBe(feedback);
+    changes.next('another');
+    expect(update).not.toHaveBeenCalled();
+    changes.next('device');
+    expect(update).toHaveBeenCalledExactlyOnceWith('device');
+    await expect(port.sendCommand('device', 'power', false)).resolves.toBe(ack);
+    subscription.unsubscribe();
+    changes.next('device');
+    expect(update).toHaveBeenCalledOnce();
   });
 
   it('shares the guard at DeviceUiPort while keeping account/session scope distinct', async () => {

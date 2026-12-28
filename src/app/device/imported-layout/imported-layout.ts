@@ -1,7 +1,7 @@
 import { exportOriginalConfig } from './original-config-export';
 import type { ChartLookup } from './original-history';
 import { ChangeDetectorRef, Component, ElementRef, EventEmitter, HostListener, Input, OnChanges, OnDestroy, Output, SimpleChanges, ViewChild, inject } from '@angular/core';
-import { OriginalBoardComponent, cell, positions, type Cell } from './original-board';
+import { OriginalBoardComponent, cell, positions, type Cell, type SwitchTargetDisplay } from './original-board';
 import { OriginalWidgetEditorComponent } from './original-widget-editor.component';
 import { OriginalBackgroundPickerComponent } from './original-background-picker.component';
 import { OriginalBackdropDirective } from './original-backdrop.directive';
@@ -225,6 +225,7 @@ export class ImportedLayoutComponent implements OnChanges, OnDestroy {
   }
   infoOpen = false;
   @Input() endpoints: readonly DeviceUiEndpoint[] = [];
+  @Input() switchTargets?: ReadonlyMap<DeviceUiEndpoint, SwitchTargetDisplay>;
   @Input() capabilityNames?: readonly CapabilityDisplayMetadata[];
   @Input() generationScope = '';
   @Input() generationActive = false;
@@ -695,6 +696,19 @@ export class ImportedLayoutComponent implements OnChanges, OnDestroy {
 
   controlErrors(): string[] {
     return Array.from(new Set(this.cells.map(({widget}) => this.errors.get(widget.key)).filter(Boolean))) as string[];
+  }
+
+  switchNotices(): string[] {
+    if (!this.devicePage || !this.controlEnabled || !this.switchTargets?.size) return [];
+    const notices = new Map<DeviceUiEndpoint, string>();
+    for (const { widget } of this.cells) {
+      if (widget.type !== 'btn' || Number(widget['mode']) !== 1) continue;
+      const field = this.field(widget);
+      if (!field || this.pending.has(field.key) || notices.has(field)) continue;
+      const target = this.switchTargets.get(field);
+      if (target) notices.set(field, (widget['t0'] || field.key) + ' · ' + target.label);
+    }
+    return [...notices.values()];
   }
 
   enabled(w: OriginalWidget, field?: DeviceUiEndpoint): boolean {

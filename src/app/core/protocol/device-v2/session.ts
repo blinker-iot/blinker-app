@@ -1,6 +1,11 @@
 import { CommandFailureStage, DeviceV2CommandOutcomeUnknownError } from './command-outcome';
+import { CommandLifecycle, type PropertyIntent } from './command-lifecycle';
 import {
   bytesToHex,
+  BBP2_FEATURE_COMMAND_LIFECYCLE,
+  BBP2_FEATURE_COMMAND_FIELDS,
+  BBP2_COMMAND_FIELDS_FRAME_BYTES,
+  encodeCommandFieldsQuery,
   BBP2_FEATURE_PRESENCE,
   BBP2_FEATURE_PRESENCE_RECOVERY,
   BBP2_FEATURE_STATE_INTEREST,
@@ -31,6 +36,7 @@ import {
   decodeTelemetryStatusBody,
   encodeAppHelloBody,
   encodeCommandBody,
+  encodePropertyCommandBody,
   encodeFrame,
   encodeManifestAcceptBody,
   encodeManifestRequestBody,
@@ -57,6 +63,8 @@ import {
   Bbp2MessageKind,
   Bbp2RoutePeerKind,
   DeviceV2Ack,
+  DeviceV2CommandFeedback,
+  DeviceV2CommandScope,
   DeviceV2ManifestField,
   DeviceV2PresenceOperation,
   DeviceV2TelemetryControl,
@@ -78,6 +86,9 @@ export interface DeviceV2SessionOptions {
   requestId?: () => Uint8Array;
   /** Explicit account adapter only; the default identity contract stays strict. */
   peerId?: (logicalDeviceId: string) => Uint8Array;
+  /** Only a verified compatible broker may be offered bits 30 and 31. */
+  commandScope?: DeviceV2CommandScope;
+  onCommandFeedback?: (logicalDeviceId: string) => void;
 }
 
 export type DeviceV2SessionState = 'idle' | 'negotiating' | 'ready' | 'closed';
@@ -105,6 +116,8 @@ export class DeviceV2RouteError extends Error {
 export { DeviceV2CommandOutcomeUnknownError } from './command-outcome';
 
 interface PendingRoute {
+  property?: boolean;
+  fieldsQuery?: PropertyIntent;
   targetPeerId: Uint8Array;
   sequence: number;
   frame: Uint8Array;
@@ -121,6 +134,7 @@ const MAX_PENDING_ROUTES = 16;
 const MAX_PUBLISHES_WITH_RELEASES = 32;
 
 interface RouteResult {
+  accepted?: DeviceV2Ack;
   sequence: number;
   delivery: Bbp2Delivery;
   publishAttempts: number;
@@ -195,6 +209,9 @@ export class DeviceV2Session {
   private readonly routeRetries: number;
   private readonly makeRequestId: () => Uint8Array;
   private readonly resolvePeerId: (logicalDeviceId: string) => Uint8Array;
+  private readonly commandScope?: DeviceV2CommandScope;
+  private readonly onCommandFeedback?: (logicalDeviceId: string) => void;
+  private lifecycle?: CommandLifecycle;
 
   constructor(
     private readonly channel: DeviceV2Channel,
@@ -203,6 +220,7 @@ export class DeviceV2Session {
   ) {
     this.store = store;
     this.resolvePeerId = options.peerId ?? logicalDevicePeerId;
+    this.onCommandFeedback = options.onCommandFeedback;
     this.presence = new DeviceV2PresenceSubscriptions({
       validateTarget: target => { this.peerId(target); },
       id: () => this.makeRequestId(),
@@ -276,6 +294,7 @@ export class DeviceV2Session {
       error => this.emitError(error),
     );
     this.maxFrameSize = options.maxFrameSize ?? 512;
+    if (this.maxFrameSize >= BBP2_COMMAND_FIELDS_FRAME_BYTES) this.commandScope = options.commandScope;
     this.reliableWindow = options.reliableWindow ?? 4;
     this.requestTimeoutMs = options.requestTimeoutMs ?? 6000;
     this.routeRetries = options.routeRetries ?? 1;
@@ -319,7 +338,7 @@ export class DeviceV2Session {
       kind: Bbp2MessageKind.Hello,
       flags: Bbp2FrameFlag.AckRequired,
       sequence: this.helloSequence,
-      body: encodeAppHelloBody(this.maxFrameSize, this.reliableWindow),
+      body: encodeAppHelloBody(this.maxFrameSize, this.reliableWindow, !!this.commandScope, !!this.commandScope),
     });
     void this.channel.publish(frame).then(() => {
       if (this.stateValue !== 'negotiating') return;
@@ -363,17 +382,44 @@ export class DeviceV2Session {
     return task;
   }
 
-  async command(logicalDeviceId: string, endpointKey: string, value: unknown): Promise<DeviceV2Ack> {
+  commandFeedback(id: string, key: string): DeviceV2CommandFeedback | undefined {
+    return this.lifecycle?.feedback(id, key);
+  }
+
+  retireCommandFeedback(id: string): void {
+    this.lifecycle?.retire(id);
+  }
+
+  async command(logicalDeviceId: string, endpointKey: string, value: unknown, legacyOnly = false): Promise<DeviceV2Ack> {
     for (let attempt = 0; attempt < 2; attempt += 1) {
       await this.ensureReady(logicalDeviceId);
       const field = this.field(logicalDeviceId, endpointKey);
+      const lifecycle = this.lifecycle;
+      const probe = legacyOnly ? undefined : lifecycle?.intent(logicalDeviceId, field, value, randomRequestId);
+      let intent: PropertyIntent | undefined;
+      let commandRequestId: Uint8Array | undefined;
+      if (probe) {
+        try {
+          const queryId = this.makeRequestId();
+          const proof = await this.queryCommandFields(probe, queryId);
+          commandRequestId = this.makeRequestId();
+          if (equalBytes(commandRequestId, queryId)) throw new Error('CommandFields Route identity was reused');
+          intent = lifecycle!.resolveFields(probe, proof);
+        } finally {
+          lifecycle!.cancelCheck(probe);
+        }
+      } else {
+        lifecycle?.retire(logicalDeviceId, endpointKey);
+      }
       try {
         const result = await this.route(
           logicalDeviceId,
-          Bbp2MessageKind.Command,
+          intent ? Bbp2MessageKind.PropertyCommand : Bbp2MessageKind.Command,
           Bbp2FrameFlag.AckRequired | Bbp2FrameFlag.IdMode,
-          encodeCommandBody(field, value),
+          intent ? encodePropertyCommandBody(field, value, intent.token) : encodeCommandBody(field, value),
+          { intent, requestId: commandRequestId },
         );
+        if (result.accepted) return result.accepted;
         try {
           this.expectDelivery(result.delivery, Bbp2MessageKind.Ack, Bbp2FrameFlag.IsResponse);
           const ack = decodeAckBody(result.delivery.messageBody);
@@ -383,7 +429,7 @@ export class DeviceV2Session {
           throw new DeviceV2CommandOutcomeUnknownError('reply-invalid', result.publishAttempts);
         }
       } catch (error) {
-        if (attempt === 0 && error instanceof DeviceV2RouteError
+        if (!probe && attempt === 0 && error instanceof DeviceV2RouteError
           && (error.code === Bbp2ErrorCode.ManifestConflict
             || error.code === Bbp2ErrorCode.NegotiationRequired)) {
           this.store.invalidate(logicalDeviceId);
@@ -671,18 +717,35 @@ export class DeviceV2Session {
     return decodeTelemetryStatusBody(result.delivery.messageBody);
   }
 
+  private async queryCommandFields(probe: PropertyIntent, requestId: Uint8Array): Promise<Uint8Array | undefined> {
+    try {
+      const { delivery } = await this.route(probe.id, Bbp2MessageKind.CommandFields, Bbp2FrameFlag.AckRequired,
+        encodeCommandFieldsQuery(probe.revision, probe.fingerprint, probe.token), { requestId, fieldsQuery: probe });
+      this.expectDelivery(delivery, Bbp2MessageKind.CommandFields, Bbp2FrameFlag.IsResponse);
+      return delivery.messageBody;
+    } catch (error) {
+      // This query has no actuator effects. Only an explicit negative capability
+      // response can select legacy mode. Never retry a submitted property as 0x12.
+      if (error instanceof DeviceV2RouteError && (error.code === Bbp2ErrorCode.NegotiationRequired
+        || error.code === Bbp2ErrorCode.UnsupportedMessage)) return;
+      throw error;
+    }
+  }
+
   private route(
     logicalDeviceId: string,
     messageKind: Bbp2MessageKind,
     messageFlags: number,
     messageBody: Uint8Array,
-    options: { signal?: AbortSignal; release?: boolean; requestId?: Uint8Array } = {},
+    options: { signal?: AbortSignal; release?: boolean; requestId?: Uint8Array;
+      intent?: PropertyIntent; fieldsQuery?: PropertyIntent } = {},
   ): Promise<RouteResult> {
     this.assertReady();
     options.signal?.throwIfAborted();
     // Check again after command()'s await, before allocating any request identity.
     // Once published, ACK/ledger/timeout determine the result, not later Presence.
-    if (messageKind === Bbp2MessageKind.Command) this.assertTargetReachable(logicalDeviceId);
+    const command = messageKind === Bbp2MessageKind.Command || messageKind === Bbp2MessageKind.PropertyCommand;
+    if (command) this.assertTargetReachable(logicalDeviceId);
     const limit = options.release ? MAX_PUBLISHES_WITH_RELEASES : MAX_PENDING_ROUTES;
     if (this.pending.size >= limit || this.publishing >= limit) {
       return Promise.reject(new Error('Device V2 pending Route limit reached'));
@@ -692,7 +755,7 @@ export class DeviceV2Session {
       return Promise.reject(new Error('Device V2 request identity is invalid'));
     }
     const requestKey = bytesToHex(requestId);
-    if (this.pending.has(requestKey)) {
+    if (this.pending.has(requestKey) || this.lifecycle?.has(requestKey)) {
       return Promise.reject(new Error('Device V2 request identity is duplicated'));
     }
     const targetPeerId = this.peerId(logicalDeviceId);
@@ -722,7 +785,10 @@ export class DeviceV2Session {
       }),
     });
     return new Promise<RouteResult>((resolve, reject) => {
+      if (options.intent) this.lifecycle!.begin(requestKey, options.intent, peerKey, sequence);
       const pending: PendingRoute = {
+        property: !!options.intent,
+        fieldsQuery: options.fieldsQuery,
         targetPeerId,
         sequence,
         frame,
@@ -734,7 +800,8 @@ export class DeviceV2Session {
         reject: (error, stage) => {
           // This slot has been handed to publish. Transport failure, timeout,
           // malformed response or Broker Internal cannot prove non-execution.
-          const uncertain = messageKind === Bbp2MessageKind.Command
+          if (options.intent) this.lifecycle?.reject(requestKey);
+          const uncertain = command
             && (!(error instanceof DeviceV2RouteError) || error.code === Bbp2ErrorCode.Internal);
           const failure = stage ?? (error instanceof DeviceV2RouteError ? 'route-internal' : 'reply-invalid');
           reject(uncertain ? new DeviceV2CommandOutcomeUnknownError(failure, pending.publishAttempts) : error);
@@ -756,6 +823,12 @@ export class DeviceV2Session {
 
   private publishPending(requestKey: string, pending: PendingRoute): void {
     if (this.pending.get(requestKey) !== pending) return;
+    // Do not retransmit under a retired grant, target generation or carrier.
+    if ((pending.property && !this.lifecycle?.canPublish(requestKey))
+      || (pending.fieldsQuery && !this.lifecycle?.canCheck(pending.fieldsQuery))) {
+      this.rejectPending(requestKey, pending, new DeviceV2TargetUnavailableError(), 'target-lost');
+      return;
+    }
     const limit = pending.release ? MAX_PUBLISHES_WITH_RELEASES : MAX_PENDING_ROUTES;
     if (this.publishing >= limit) {
       this.rejectPending(requestKey, pending, new Error('Device V2 publish limit reached'), 'publish-capacity');
@@ -798,7 +871,11 @@ export class DeviceV2Session {
           || frame.sequence !== this.helloSequence) {
           throw new Error('Server HELLO does not match this session');
         }
-        this.negotiatedFeatures = decodeServerHelloBody(frame.body).features;
+        const hello = decodeServerHelloBody(frame.body);
+        this.negotiatedFeatures = hello.features;
+        if (hello.maxFrameSize < BBP2_COMMAND_FIELDS_FRAME_BYTES) {
+          this.negotiatedFeatures = (this.negotiatedFeatures & ~BBP2_FEATURE_COMMAND_FIELDS) >>> 0;
+        }
         this.helloResponse = true;
         this.completeHello();
         return;
@@ -838,6 +915,12 @@ export class DeviceV2Session {
   }
 
   private delivery(delivery: Bbp2Delivery): void {
+    // Optional feedback has its own frame sequence. It never consumes an ACK
+    // waiter, including when it overtakes Accepted on a cross-shard route.
+    if (delivery.messageKind === Bbp2MessageKind.CommandResult) {
+      this.lifecycle?.result(delivery);
+      return;
+    }
     if (delivery.requestId) {
       const requestKey = bytesToHex(delivery.requestId);
       const pending = this.pending.get(requestKey);
@@ -846,7 +929,22 @@ export class DeviceV2Session {
       this.pending.delete(requestKey);
       pending.dispose();
       if (delivery.messageKind === Bbp2MessageKind.Error) {
-        const error = decodeErrorBody(delivery.messageBody);
+        // The pending timer has been removed. A malformed error must still
+        // settle the original promise, never strand its endpoint gate.
+        let error: ReturnType<typeof decodeErrorBody>;
+        try { error = decodeErrorBody(delivery.messageBody); }
+        catch (invalid) {
+          pending.reject(asError(invalid, 'Malformed Route Error'), 'reply-invalid');
+          if (!pending.property) throw invalid;
+          return;
+        }
+        if ((pending.property || pending.fieldsQuery) && !(delivery.peerKind === Bbp2RoutePeerKind.LogicalDevice
+          && equalBytes(delivery.peerId, pending.targetPeerId))
+          && !(delivery.peerKind === Bbp2RoutePeerKind.Platform
+            && equalBytes(delivery.peerId, hexToBytes('00000000000000000000000000000001')))) {
+          pending.reject(new Error('Property Error source mismatch'), 'reply-invalid');
+          return;
+        }
         if (delivery.messageFlags !== Bbp2FrameFlag.IsResponse
           || error.relatedSequence !== pending.sequence) {
           pending.reject(new Error('Route Error does not match the request'));
@@ -858,6 +956,15 @@ export class DeviceV2Session {
       if (delivery.peerKind !== Bbp2RoutePeerKind.LogicalDevice
         || !equalBytes(delivery.peerId, pending.targetPeerId)) {
         pending.reject(new Error('Route Delivery source does not match the target'));
+        return;
+      }
+      if (pending.property) {
+        try {
+          const accepted = this.lifecycle!.accept(requestKey, delivery);
+          pending.resolve({ sequence: pending.sequence, delivery, accepted, publishAttempts: pending.publishAttempts });
+        } catch (error) {
+          pending.reject(asError(error, 'Invalid property acceptance'), 'reply-invalid');
+        }
         return;
       }
       pending.resolve({ sequence: pending.sequence, delivery, publishAttempts: pending.publishAttempts });
@@ -1044,6 +1151,10 @@ export class DeviceV2Session {
   private completeHello(): void {
     if (!this.helloResponse || !this.helloAck || this.stateValue !== 'negotiating') return;
     clearTimeout(this.helloTimer);
+    if (this.commandScope && (this.negotiatedFeatures & BBP2_FEATURE_COMMAND_LIFECYCLE)
+      && (this.negotiatedFeatures & BBP2_FEATURE_COMMAND_FIELDS)) {
+      this.lifecycle = new CommandLifecycle(this.store, this.commandScope, id => this.onCommandFeedback?.(id));
+    }
     this.setState('ready');
     this.resolveStart?.();
     this.resolveStart = undefined;
@@ -1117,6 +1228,8 @@ export class DeviceV2Session {
       this.rejectPending(requestKey, pending, error, 'session-ended');
     }
     this.synchronizing.clear();
+    this.lifecycle?.close();
+    this.lifecycle = undefined;
     this.presence.close();
     this.telemetry.reset();
     this.store.resetSession();

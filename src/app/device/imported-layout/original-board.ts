@@ -9,6 +9,7 @@ import { renderLayers } from './original-board-layers';
 import { OriginalTileComponent } from './original-tile';
 
 export type Cell = DraftEntry & { grid: GridsterItemConfig };
+export type SwitchTargetDisplay = Readonly<{ value: boolean | undefined; label: string }>;
 export const positions = ({ x, y, cols, rows }: GridsterItemConfig) => ({ x, y, cols, rows });
 
 // One snapshot of readable, unplaced properties. This is neither a command
@@ -79,6 +80,7 @@ function options(edit: boolean): GridsterConfig {
 export class OriginalBoardComponent implements OnChanges, OnDestroy {
   @Input({ required: true }) cells: readonly Cell[] = [];
   @Input() endpoints: readonly DeviceUiEndpoint[] = [];
+  @Input() switchTargets?: ReadonlyMap<DeviceUiEndpoint, SwitchTargetDisplay>;
   @Input() chartLookup?: ChartLookup;
   @Input() hiddenKeys: readonly string[] = [];
   @Input() pending: ReadonlySet<string> = new Set();
@@ -173,6 +175,16 @@ export class OriginalBoardComponent implements OnChanges, OnDestroy {
 
   field(w: OriginalWidget): DeviceUiEndpoint | undefined {
     return this.hiddenKeys.includes(w.key) ? undefined : originalField(w, this.endpoints);
+  }
+
+  reading(w: OriginalWidget, field?: DeviceUiEndpoint): unknown {
+    if (w.type === 'deb') return this.monitor;
+    if (!field?.readable) return;
+    if (!this.editing && !this.offline && w.type === 'btn' && Number(w['mode']) === 1) {
+      const target = this.switchTargets?.get(field);
+      if (target) return target.value; // Missing actual on failure is unknown, even if State still says off.
+    }
+    return field.value;
   }
 
   isSpacer(w: OriginalWidget): boolean {

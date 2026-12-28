@@ -18,6 +18,7 @@ import {
   Bbp2RoutePeerKind,
   Bbp2ServerHello,
   DeviceV2Ack,
+  DeviceV2CommandFields,
   DeviceV2CommandResult,
   DeviceV2CommandResultStatus,
   DeviceV2EndpointAccess,
@@ -50,7 +51,7 @@ const MAX_ITEMS = 32;
 const MAX_DEPTH = 6;
 const MAX_HELLO_VERSIONS = 4;
 const MAX_RELIABLE_RECEIVE_WINDOW = 16;
-const KNOWN_FEATURES = 0x1fb3eff | (1 << 30);
+const KNOWN_FEATURES = (0x1fb3eff | (1 << 30) | 0x80000000) >>> 0;
 const FEATURE_MANIFEST = 1 << 0;
 const FEATURE_ENDPOINT_IDS = 1 << 1;
 const FEATURE_RELIABLE_DELIVERY = 1 << 6;
@@ -71,6 +72,9 @@ export const BBP2_FEATURE_STATE_RECOVERY = 1 << 23;
 export const BBP2_FEATURE_TIME_SYNC = 1 << 24;
 // Recognized for explicit negotiation; not part of the default App HELLO.
 export const BBP2_FEATURE_COMMAND_LIFECYCLE = 1 << 30;
+export const BBP2_FEATURE_COMMAND_FIELDS = 0x80000000;
+// Full CommandFields Delivery with the maximum 256-field bitmap and uint32 revisions.
+export const BBP2_COMMAND_FIELDS_FRAME_BYTES = 154;
 
 const REQUIRED_APP_FEATURES = FEATURE_MANIFEST | FEATURE_ENDPOINT_IDS
   | FEATURE_RELIABLE_DELIVERY | FEATURE_STATE_REVISION | FEATURE_ROUTING;
@@ -88,6 +92,7 @@ const ROUTED_KINDS = new Set<number>([
   Bbp2MessageKind.Command,
   Bbp2MessageKind.PropertyCommand,
   Bbp2MessageKind.CommandResult,
+  Bbp2MessageKind.CommandFields,
   Bbp2MessageKind.Event,
   Bbp2MessageKind.Ack,
   Bbp2MessageKind.Error,
@@ -689,7 +694,11 @@ export function decodeFrame(payload: Uint8Array): Bbp2Frame {
   };
 }
 
-export function encodeAppHelloBody(maxFrameSize = 512, reliableWindow = 4): Uint8Array {
+export function encodeAppHelloBody(maxFrameSize = 512, reliableWindow = 4, offerCommandLifecycle = false,
+  offerCommandFields = false): Uint8Array {
+  if (offerCommandFields && (!offerCommandLifecycle || maxFrameSize < BBP2_COMMAND_FIELDS_FRAME_BYTES)) {
+    throw new Error('CommandFields requires Command Lifecycle and a full declaration budget');
+  }
   if (!Number.isInteger(maxFrameSize) || maxFrameSize < BBP2_HEADER_BYTES || maxFrameSize > 0xffff
     || !Number.isInteger(reliableWindow) || reliableWindow < 1 || reliableWindow > 16) {
     throw new Error('App HELLO limits are invalid');
@@ -697,7 +706,8 @@ export function encodeAppHelloBody(maxFrameSize = 512, reliableWindow = 4): Uint
   return encodeUnsignedMap([
     [0, encodeUnsigned(1)],
     [1, concat(encodeHead(4, 1), encodeUnsigned(2))],
-    [2, encodeUnsigned(APP_FEATURES)],
+    [2, encodeUnsigned((APP_FEATURES | (offerCommandLifecycle ? BBP2_FEATURE_COMMAND_LIFECYCLE : 0)
+      | (offerCommandFields ? BBP2_FEATURE_COMMAND_FIELDS : 0)) >>> 0)],
     [3, encodeUnsigned(maxFrameSize)],
     [4, encodeUnsigned(maxFrameSize)],
     [9, encodeUnsigned(reliableWindow)],
@@ -748,6 +758,9 @@ export function decodeServerHelloBody(body: Uint8Array): Bbp2ServerHello {
     || maxFrameSize < BBP2_HEADER_BYTES || maxReassemblySize < maxFrameSize
     || reliableReceiveWindow === undefined || reliableReceiveWindow === 0) {
     throw new Error('Server HELLO negotiation is invalid');
+  }
+  if ((features & BBP2_FEATURE_COMMAND_FIELDS) && !(features & BBP2_FEATURE_COMMAND_LIFECYCLE)) {
+    throw new Error('CommandFields requires Command Lifecycle');
   }
   if ((features & FEATURE_TELEMETRY) !== 0
     && (features & (FEATURE_MANIFEST | FEATURE_ENDPOINT_IDS))
@@ -1424,6 +1437,66 @@ function readCommandToken(reader: CborReader): Uint8Array {
   const token = reader.readBytes(16);
   validateCommandToken(token);
   return token;
+}
+
+// 0x41 query uses the upcoming property's token, but its own Route requestId.
+// No property value is transmitted until the complete declaration is checked.
+export function encodeCommandFieldsQuery(revision: number, fingerprint: string, token: Uint8Array): Uint8Array {
+  validateCommandToken(token);
+  if (!Number.isInteger(revision) || revision < 0 || revision > 0xffffffff || !/^[0-9a-f]{64}$/.test(fingerprint)) {
+    throw new Error('Invalid CommandFields manifest');
+  }
+  return encodeUnsignedMap([
+    [0, encodeUnsigned(1)], [1, encodeUnsigned(revision)], [2, encodeBytes(hexToBytes(fingerprint))],
+    [3, encodeBytes(token)],
+  ]);
+}
+
+export function decodeCommandFieldsBody(body: Uint8Array, manifest: DeviceV2Manifest): DeviceV2CommandFields {
+  const reader = new CborReader(body);
+  const key = (id: number) => {
+    if (reader.readUnsigned(6) !== id) throw new Error('CommandFields keys are not canonical');
+  };
+  if (reader.readMapSize(7) !== 7) throw new Error('Incomplete CommandFields');
+  key(0);
+  if (reader.readUnsigned(1) !== 1) throw new Error('Unsupported CommandFields version');
+  key(1);
+  if (reader.readUnsigned() !== manifest.revision) throw new Error('Stale CommandFields revision');
+  key(2);
+  const fp = reader.readBytes(BBP2_FINGERPRINT_BYTES);
+  if (fp.length !== BBP2_FINGERPRINT_BYTES || bytesToHex(fp) !== manifest.fingerprint) {
+    throw new Error('Stale CommandFields fingerprint');
+  }
+  key(3);
+  const epoch = reader.readUnsigned();
+  key(4);
+  const count = reader.readUnsigned(BBP2_MAX_MANIFEST_FIELDS);
+  key(5);
+  const bitmap = reader.readBytes(Math.ceil(count / 8));
+  key(6);
+  const generation = reader.readBytes(8);
+  if (!reader.finished || !epoch || generation.length !== 8 || generation[0] >= 128 || !generation.some(Boolean)
+    || count !== manifest.fields.length || bitmap.length !== Math.ceil(count / 8)
+    || ((count & 7) && (bitmap[bitmap.length - 1] >>> (count & 7)))) {
+    throw new Error('Invalid CommandFields snapshot');
+  }
+  // Rank *all* fields by numeric ID, including disabled/non-property fields.
+  // Do not reorder the canonical Manifest itself or use a sparse ID as a bit index.
+  const ordered = [...manifest.fields].sort((a, b) => a.id - b.id);
+  const enabledIds = new Set<number>();
+  let previous = 0;
+  for (let rank = 0; rank < count; ++rank) {
+    const field = ordered[rank];
+    if (!Number.isInteger(field.id) || field.id <= previous || field.id > 0xffff) {
+      throw new Error('Invalid or duplicate CommandFields ID');
+    }
+    previous = field.id;
+    if (!(bitmap[rank >> 3] & (1 << (rank & 7)))) continue;
+    requireLifecycleProperty(field);
+    if (field.type !== DeviceV2ValueType.Boolean) throw new Error('CommandFields must be boolean properties');
+    enabledIds.add(field.id);
+  }
+  return { generation: bytesToHex(generation), epoch, bitmap, enabledIds };
 }
 
 function requireLifecycleProperty(field: DeviceV2ManifestField): void {
