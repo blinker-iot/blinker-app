@@ -59,7 +59,7 @@
           <button type="button" class="save-layout" aria-label="保存布局" [disabled]="layoutConflict || !!form || !!studio || !!choosingSkin"
             (click)="save()"><i class="original-icons icon-lock"></i></button>
         </div>
-      } @else {
+      } @else if (!infoOpen) {
         <div class="view-actions">
           <button class="more" type="button" aria-label="设备菜单" [attr.aria-expanded]="menuOpen"
             (click)="openSettings()"><i class="original-icons icon-more"></i></button>

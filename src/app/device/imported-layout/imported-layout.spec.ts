@@ -1115,7 +1115,7 @@ describe('original Blinker document editing and safe endpoint binding', () => {
     view.destroy();
   });
 
-  it('guards info Back, Escape and route exit, keeping the exact preview until discard', async () => {
+  it('prevents nested settings and guards info Back, Escape and route exit until discard', async () => {
     let role = 'cancel';
     const alerts = { create: vi.fn(async () => ({ present: async () => {}, onDidDismiss: async () => ({ role }) })) };
     const { view, root, board, click, send, key } = await mountPasteEditor(alerts);
@@ -1136,6 +1136,8 @@ describe('original Blinker document editing and safe endpoint binding', () => {
     click('.device-info .parse-paste');
     const decoded = root.querySelector<HTMLTextAreaElement>('.device-info .parsed-json')!.value;
     expect(decoded).toContain('当前温度');
+    // A nested settings → edit action would destroy the pending paste without confirmation.
+    expect(root.querySelector('.original-header .more')).toBeNull();
     click('.close-info');
     // A simultaneous route request must share the same confirmation.
     expect(await board.canDeactivate()).toBe(false);
@@ -1152,6 +1154,7 @@ describe('original Blinker document editing and safe endpoint binding', () => {
     view.detectChanges();
     expect(board.infoOpen).toBe(false);
     expect(board.editing).toBe(false);
+    expect(root.querySelector('.original-header .more')).not.toBeNull();
     show();
     expect(root.querySelector<HTMLTextAreaElement>('.device-info .paste-source')!.value).toBe('');
     expect(root.querySelector('.device-info .parsed-json')).toBeNull();
