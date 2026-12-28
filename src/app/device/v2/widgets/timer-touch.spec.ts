@@ -1,4 +1,5 @@
 import { TestBed } from '@angular/core/testing';
+import { EndpointHistory } from '../../../core/device-v2/endpoint-history';
 import { TimerWidgetComponent } from './timer/timer-widget';
 import type { PanelCard } from './widget-kit';
 
@@ -23,6 +24,91 @@ describe('Timer touch presentation preserves the existing range command boundary
   afterEach(() => {
     vi.useRealTimers();
     vi.unstubAllGlobals();
+  });
+
+  function running(initial: PanelCard) {
+    const fixture = TestBed.createComponent(TimerWidgetComponent);
+    const timer = fixture.componentInstance;
+    const action = vi.fn();
+    timer.act.subscribe(action);
+    const update = (next: PanelCard) => {
+      fixture.componentRef.setInput('card', next);
+      fixture.detectChanges();
+    };
+    update(initial);
+    return { fixture, timer, action, update };
+  }
+
+  it('keeps counting through unrelated panel refreshes and restarts from a changed reading', () => {
+    const t = running(card(90));
+    const finish = t.timer.finish;
+    for (let i = 1; i <= 5; i++) {
+      vi.advanceTimersByTime(1000);
+      const next = card(90);
+      next.widget.title = '关闭延时 ' + i;
+      next.disabled = i === 2;
+      t.update(next);
+      expect(t.timer.left).toBe(90 - i);
+      expect(t.timer.finish).toBe(finish);
+    }
+    t.update(card(0));
+    expect(t.timer.left).toBe(0);
+    t.update(card(90));
+    expect(t.timer.left).toBe(90);
+    expect(t.action).not.toHaveBeenCalled();
+    t.fixture.destroy();
+  });
+
+  it('recognizes a stop and same-duration restart coalesced into one panel render', () => {
+    const history = new EndpointHistory();
+    const report = (seconds: number) => history.record('remaining', seconds, true);
+    const refresh = () => ({ ...card(60), history: history.points('remaining') });
+    report(60);
+    const t = running(refresh());
+    vi.advanceTimersByTime(4000);
+    report(60);
+    t.update(refresh());
+    expect(t.timer.left).toBe(56);
+    report(0);
+    vi.advanceTimersByTime(1000);
+    report(60);
+    t.update(refresh());
+    expect(t.timer.left).toBe(60);
+    vi.advanceTimersByTime(1000);
+    t.update(refresh());
+    expect(t.timer.left).toBe(59);
+    expect(t.action).not.toHaveBeenCalled();
+    t.fixture.destroy();
+  });
+
+  it('does not treat a late history baseline or missing reading as proof of a restart', () => {
+    const t = running(card(60));
+    vi.advanceTimersByTime(2000);
+    const history = [{ at: 1, value: 0 }, { at: 2, value: 60 }];
+    t.update({ ...card(60), history });
+    expect(t.timer.left).toBe(58);
+    vi.advanceTimersByTime(1000);
+    t.update({ ...card(60), history: [...history, { at: 3, value: null }, { at: 4, value: 60 }] });
+    expect(t.timer.left).toBe(57);
+    expect(t.action).not.toHaveBeenCalled();
+    t.fixture.destroy();
+  });
+
+  it.each(['field', 'scope'] as const)('drops the old preset and restarts an equal reading on %s replacement', change => {
+    const t = running({ ...card(), controlScope: 'A' });
+    t.timer.start(1);
+    t.update({ ...card(60), controlScope: 'A' });
+    vi.advanceTimersByTime(3000);
+    expect(t.timer.share).toBe(57 / 60);
+    const next = { ...card(60), controlScope: change === 'scope' ? 'B' : 'A' };
+    if (change === 'field') next.field.id = 2;
+    t.update(next);
+    expect(t.timer.left).toBe(60);
+    expect(t.timer.share).toBe(60 / 7200);
+    t.update({ ...next, value: 180, display: '180' });
+    expect(t.timer.share).toBe(180 / 7200);
+    expect(t.action).toHaveBeenCalledExactlyOnceWith({ kind: 'range', value: 60 });
+    t.fixture.destroy();
   });
 
   it('retains six configured presets and emits their original second values without changing the layout', () => {
