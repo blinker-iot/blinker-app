@@ -59,6 +59,55 @@ describe('QA5 confirmation ownership', () => {
     expect(t.action).toHaveBeenCalledExactlyOnceWith({ kind: 'toggle', value: true });
   });
 
+  it.each(['scope', 'field', 'disabled', 'offline', 'unavailable', 'state', 'confirm'] as const)(
+    'retires the old toggle Space activation across %s', change => {
+      const t = create('toggle');
+      const button = (): HTMLButtonElement => t.fixture.nativeElement.querySelector('button.sw');
+      const input = { ...t.model, controlScope: 'roomA', controlAvailable: true,
+        widget: { ...t.model.widget, options: { confirm: change === 'confirm' } } };
+      t.update(input);
+      const old = button();
+      old.focus();
+      old.dispatchEvent(new KeyboardEvent('keydown', { key: ' ', code: 'Space', bubbles: true }));
+      if (change === 'scope') t.update({ ...input, controlScope: 'roomB' });
+      else if (change === 'field') t.update({ ...input, widget: { ...input.widget, endpointKey: 'light' },
+        field: { ...input.field, id: 2, key: 'light' } });
+      else if (change === 'state') t.update({ ...input, value: true, display: 'true' });
+      else if (change === 'confirm') t.update({ ...input, widget: { ...input.widget, options: { confirm: false } } });
+      else {
+        t.update({ ...input, disabled: change !== 'unavailable', controlAvailable: change === 'disabled' });
+        t.update(input);
+      }
+      old.dispatchEvent(new KeyboardEvent('keyup', { key: ' ', code: 'Space', bubbles: true }));
+      // jsdom does not synthesize the native Space click.
+      old.dispatchEvent(new MouseEvent('click', { detail: 0, bubbles: true }));
+      expect(t.action).not.toHaveBeenCalled();
+      expect(button()).not.toBe(old);
+      expect(t.fixture.componentInstance.armed()).toBe(false);
+      t.click();
+      expect(t.action).toHaveBeenCalledExactlyOnceWith({ kind: 'toggle', value: change !== 'state' });
+    });
+
+  it('keeps toggle focus across a same-state rename during Space and an idle State change after release', () => {
+    const t = create('toggle');
+    t.update({ ...t.model, widget: { ...t.model.widget, options: { confirm: false } } });
+    const button = t.fixture.nativeElement.querySelector('button.sw') as HTMLButtonElement;
+    button.focus();
+    const press = (type: string) => button.dispatchEvent(new KeyboardEvent(type,
+      { key: ' ', code: 'Space', bubbles: true, cancelable: true }));
+    expect(press('keydown')).toBe(true);
+    t.update({ ...t.model, widget: { ...t.model.widget, title: '新标题' } });
+    expect(button.ownerDocument.activeElement).toBe(button);
+    expect(press('keyup')).toBe(true);
+    button.click();
+    expect(t.action).toHaveBeenCalledExactlyOnceWith({ kind: 'toggle', value: true });
+    t.update({ ...t.model, value: true, display: 'true' });
+    expect(t.fixture.nativeElement.querySelector('button.sw')).toBe(button);
+    expect(button.ownerDocument.activeElement).toBe(button);
+    button.click();
+    expect(t.action).toHaveBeenNthCalledWith(2, { kind: 'toggle', value: false });
+  });
+
   it('executes the slide keyboard shortcut only once per key press', () => {
     const fixture = TestBed.createComponent(SlideWidgetComponent), action = vi.fn();
     fixture.componentRef.setInput('card', card('slide')); fixture.detectChanges();
