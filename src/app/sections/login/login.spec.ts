@@ -2023,6 +2023,47 @@ describe('social login page availability', () => {
     f.http.expectNone(API.AUTH.GITHUB_START);
   });
 
+  it.each(['resume', 'pause again', 'leave', 'replace session', 'opened'])(
+    'reports a failed GitHub start only to the original foreground login (%s)', async action => {
+      const f = await render();
+      const auth = TestBed.inject(AuthService);
+      vi.spyOn(auth, 'githubLoginSupported', 'get').mockReturnValue(true);
+      let finish!: (opened: boolean) => void;
+      const start = vi.spyOn(auth, 'loginWithGithub').mockReturnValue(new Promise(resolve => { finish = resolve; }));
+      f.element.querySelector<HTMLButtonElement>('.github-btn')!.click();
+      await f.settle();
+      expect(start).toHaveBeenCalledOnce();
+      f.active.next(false);
+      finish(action === 'opened');
+      await f.settle();
+      expect(f.notice.showToast).not.toHaveBeenCalled();
+      if (action === 'opened') expect(f.page.socialPending).toBe(false);
+      if (action === 'leave') {
+        f.page.ionViewWillLeave();
+        f.page.ionViewWillEnter();
+      } else if (action === 'replace session') {
+        TestBed.inject(DataService).auth = null;
+      } else if (action === 'pause again') {
+        f.active.next(true);
+        f.active.next(false);
+        await f.settle();
+        expect(f.notice.showToast).not.toHaveBeenCalled();
+      }
+      f.active.next(true);
+      await f.settle();
+      f.active.next(false);
+      f.active.next(true);
+      await f.settle();
+      if (action === 'resume' || action === 'pause again') {
+        expect(f.notice.showToast).toHaveBeenCalledExactlyOnceWith('githubLoginFailed');
+      } else expect(f.notice.showToast).not.toHaveBeenCalled();
+      expect(start).toHaveBeenCalledOnce();
+      expect(f.notice.hideLoading).toHaveBeenCalledOnce();
+      expect(f.page.socialPending).toBe(false);
+      f.http.verify();
+    },
+  );
+
   it('explains GitHub availability on web without sending legacy login HTTP', async () => {
     const f = await render();
     f.element.querySelector<HTMLButtonElement>('.github-btn')!.click(); await f.settle();

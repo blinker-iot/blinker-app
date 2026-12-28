@@ -859,8 +859,9 @@ export class LoginPage implements OnDestroy {
       }
       if (provider === 'github') {
         // The browser callback completes authentication in ViewService.
-        if (!await this.authService.loginWithGithub() && current()) {
-          await this.noticeService.showToast('githubLoginFailed');
+        if (!await this.authService.loginWithGithub()) {
+          if (!this.visibility.active.value) await this.waitForForeground(request);
+          if (current()) await this.noticeService.showToast('githubLoginFailed');
         }
         return;
       }
