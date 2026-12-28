@@ -1,5 +1,5 @@
 import { DatePipe } from '@angular/common';
-import { ChangeDetectionStrategy, Component, DoCheck, ElementRef, Injector, NgZone, OnDestroy, OnInit, signal, ViewChild } from '@angular/core';
+import { AfterViewChecked, ChangeDetectionStrategy, Component, DoCheck, ElementRef, Injector, NgZone, OnDestroy, OnInit, signal, ViewChild } from '@angular/core';
 import { ActivatedRoute, Router, RouterModule } from '@angular/router';
 
 import {
@@ -27,6 +27,7 @@ import { AppVisibilityService } from 'src/app/core/services/app-visibility.servi
 import { DeviceV2ShareInvitationService, openDirectedInvitation } from 'src/app/core/services/device-v2-share-invitation.service';
 import { DEVICE_ALARM_MESSAGE_CATEGORY, MessageItem } from './message.model';
 import { MessageService } from './message.service';
+import { DotStorageFull } from './message-local-dots';
 
 interface FailedNotification {
   readonly id: string;
@@ -62,7 +63,7 @@ interface ReadAttempt {
     RouterModule,
   ],
 })
-export class MessagePage implements OnInit, DoCheck, OnDestroy {
+export class MessagePage implements OnInit, DoCheck, AfterViewChecked, OnDestroy {
   private readonly currentDetail = signal<MessageItem | null>(null);
   private readonly detailFetched = signal(false);
   private detailEpoch = -1;
@@ -159,12 +160,17 @@ export class MessagePage implements OnInit, DoCheck, OnDestroy {
   private returningHome = false;
   @ViewChild(IonContent) private content?: IonContent;
   private inboxElement?: HTMLElement;
+  private entered = false;
+  private rowObserver?: IntersectionObserver;
+  private observedRows?: readonly MessageItem[];
+  private visibilityTimer?: ReturnType<typeof setTimeout>;
   private returnRow?: { epoch: number; category: MessageService['categoryFilter']; id: string; nextId?: string; top: number };
 
   // The loading card temporarily collapses the Ionic scroll area. Restore by
   // message identity, since an incoming alarm can shift all the row indices.
   @ViewChild('inbox')
   private set inbox(value: ElementRef<HTMLElement> | undefined) {
+    this.stopWatchingRows();
     const list = this.inboxElement = value?.nativeElement;
     const anchor = this.returnRow;
     if (!list || !anchor) return;
@@ -226,6 +232,16 @@ export class MessagePage implements OnInit, DoCheck, OnDestroy {
 
   get unreadTotal(): number {
     return this.messageService.unreadTotal;
+  }
+
+  get dotTotal(): number {
+    return this.messageService.dotTotal ?? this.unreadTotal;
+  }
+
+  dotFor(row: MessageItem): 'unseen' | 'seen' | null {
+    if (!row.unread) return null;
+    const mark = this.messageService.localMarks?.get(row.id);
+    return mark === 'dismissed' ? null : mark ?? 'unseen';
   }
 
   get sharingUnreadCount(): number {
@@ -374,6 +390,77 @@ export class MessagePage implements OnInit, DoCheck, OnDestroy {
     }
   }
 
+  ionViewDidEnter(): void {
+    this.entered = true;
+    this.watchRows();
+  }
+
+  ngAfterViewChecked(): void {
+    this.watchRows();
+  }
+
+  private stopWatchingRows(): void {
+    this.rowObserver?.disconnect();
+    this.rowObserver = undefined;
+    this.observedRows = undefined;
+    clearTimeout(this.visibilityTimer);
+    this.visibilityTimer = undefined;
+  }
+
+  private watchRows(): void {
+    const list = this.inboxElement;
+    if (!list || !this.entered || !this.visible || !this.foreground || this.destroyed ||
+      this.detailItem || this.openingLinkedDetail || typeof IntersectionObserver === 'undefined') return;
+    const rows = this.messages;
+    if (this.observedRows === rows) return;
+    this.stopWatchingRows();
+    this.observedRows = rows;
+    const epoch = this.messageService.sessionEpoch;
+    const current = () => this.rowObserver === observer && this.inboxElement === list
+      && this.entered && this.foreground && this.visible && !this.destroyed && !document.hidden
+      && !this.detailItem && !this.openingLinkedDetail && epoch === this.messageService.sessionEpoch
+      && this.messages === rows;
+    const targets = new Map<Element, MessageItem>();
+    const intersecting = new Set<Element>();
+    // Require the viewport to settle on a row. Collapse initial intersections
+    // into one storage write, including after a retained Ionic view returns.
+    const observer: IntersectionObserver = new IntersectionObserver(entries => {
+      if (!current()) return;
+      for (const entry of entries) {
+        if (!targets.has(entry.target)) continue;
+        if (entry.isIntersecting && entry.intersectionRatio >= 0.5) intersecting.add(entry.target);
+        else intersecting.delete(entry.target);
+      }
+      clearTimeout(this.visibilityTimer);
+      if (!intersecting.size) return;
+      this.visibilityTimer = setTimeout(() => {
+        if (!current()) return;
+        const seen: MessageItem[] = [];
+        for (const el of intersecting) {
+          const row = targets.get(el);
+          if (!row || !list.contains(el) || this.dotFor(row) !== 'unseen') continue;
+          const box = el.getBoundingClientRect();
+          if (box.width <= 0 || box.height <= 0) continue;
+          // Fullscreen ion-content can pass behind the toolbar or an overlay.
+          if (document.elementFromPoint && !el.contains(document.elementFromPoint(
+            box.left + box.width / 2, box.top + box.height / 2))) continue;
+          seen.push(row);
+        }
+        if (!seen.length) return;
+        try { this.messageService.markVisible(seen, epoch); }
+        catch { this.actionError = '未能在本机保存浏览状态，请稍后重试'; }
+      }, 300);
+    }, { threshold: 0.5 });
+    this.rowObserver = observer;
+    list.querySelectorAll('.message-item').forEach((el, index) => {
+      const row = rows[index];
+      if (row && this.dotFor(row) === 'unseen') {
+        targets.set(el, row);
+        observer.observe(el);
+      }
+    });
+  }
+
   ngOnInit(): void {
     // The detail lives inside the inbox route. Let Ionic close overlays
     // first, but handle this view before ViewService pops the whole page.
@@ -388,11 +475,13 @@ export class MessagePage implements OnInit, DoCheck, OnDestroy {
       this.foreground = active;
       if (active) {
         this.displayDates.set(new WeakMap());
+        this.watchRows();
         this.scheduleExpiry();
         const pending = this.deferredRead;
         if (pending) void this.coordinateDetailRead(pending.item, pending.request, pending.epoch);
       }
       else {
+        this.stopWatchingRows();
         this.cancelExpiry();
         this.inviteRequest.set(null);
       }
@@ -484,6 +573,8 @@ export class MessagePage implements OnInit, DoCheck, OnDestroy {
   }
 
   ionViewWillLeave(): void {
+    this.entered = false;
+    this.stopWatchingRows();
     this.visible = false;
     this.alarmEntry = undefined;
     this.alarmQuery = false;
@@ -502,6 +593,7 @@ export class MessagePage implements OnInit, DoCheck, OnDestroy {
 
   ngOnDestroy(): void {
     this.destroyed = true;
+    this.stopWatchingRows();
     this.backSubscription?.unsubscribe();
     this.visibilitySubscription?.unsubscribe();
     this.resetDetail();
@@ -809,16 +901,19 @@ export class MessagePage implements OnInit, DoCheck, OnDestroy {
   }
 
   async markAllRead(): Promise<void> {
-    if (this.destroyed || !this.visible || this.markingAllRead || this.messageService.unreadUnavailable || this.unreadTotal === 0) return;
+    if (this.destroyed || !this.visible || !this.foreground || this.detailItem || this.openingLinkedDetail
+      || this.markingAllRead || this.messageService.unreadUnavailable || this.dotTotal === 0) return;
 
     const epoch = this.messageService.sessionEpoch;
     this.markingEpoch = epoch;
     this.actionError = '';
     try {
       await this.messageService.markAllRead();
-    } catch {
+    } catch (error) {
       if (this.destroyed || epoch !== this.messageService.sessionEpoch) return;
-      if (!this.messageService.errorMessage) this.actionError = '全部已读操作失败，请稍后重试';
+      this.actionError = error instanceof DotStorageFull
+        ? '本机存储空间不足，未完成全部已读。请清理空间或打开部分消息后重试。'
+        : '未能在本机全部标为已读，请刷新后重试';
     } finally {
       if (this.markingEpoch === epoch) this.markingEpoch = undefined;
     }

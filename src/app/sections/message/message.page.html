@@ -22,8 +22,8 @@
         class="header-action"
         [attr.aria-label]="messageService.unreadUnavailable ? '未读数暂不可用' :
           !messageService.hasUnreadSummary ? '尚未获取未读数' :
-          unreadTotal > 0 ? '将所有分类的消息标为已读，共' + unreadTotal + '条未读' : '暂无未读消息'"
-        [disabled]="markingAllRead || messageService.unreadUnavailable || unreadTotal === 0"
+          dotTotal > 0 ? '在本机将所有分类的消息标为已读，共' + dotTotal + '条' : '暂无未读消息'"
+        [disabled]="markingAllRead || messageService.unreadUnavailable || dotTotal === 0"
         (click)="markAllRead()"
       >
         @if (markingAllRead) {
@@ -94,7 +94,9 @@
       @if (categoryProgress && messages.length) {
         <div class="category-progress" role="status" data-testid="category-progress">{{ categoryProgress }}</div>
       }
-      @if (messages.length ? listError || messageService.unreadUnavailable :
+      @if (messageService.checkingLocalDots && !listError) {
+        <div class="category-progress" role="status">正在核对本机未读数…</div>
+      } @else if (messages.length ? listError || messageService.unreadUnavailable :
           messageService.unreadUnavailable && !initialLoading && !listError && (!actionError || removalConfirmed)) {
       <div class="status-banner status-banner--error" role="alert">
         <i class="fa-light fa-circle-exclamation" aria-hidden="true"></i>
@@ -179,12 +181,13 @@
       @for (message of messages; track message.id) {
       @let rowLabel = categoryTone(message) === 'alarm'
         ? message.title + '，第' + ($index + 1) + '条，' + message.body : message.title;
-      <article class="message-item" [class.is-unread]="message.unread">
+      @let dot = dotFor(message);
+      <article class="message-item" [class.is-unread]="dot === 'unseen'">
         <button
           type="button"
           class="message-open"
 
-          [attr.aria-label]="rowLabel + (message.unread ? '，未读' : '，已读')"
+          [attr.aria-label]="rowLabel + (dot === 'unseen' ? '，未读' : dot === 'seen' ? '，已浏览，未打开' : '，已读')"
           (click)="openMessage(message)"
         >
           <span
@@ -205,8 +208,8 @@
               {{ displayDate(message) | date:'MM-dd HH:mm' }}
             </time>
 
-            @if (message.unread) {
-            <span class="unread-dot" aria-label="未读"></span>
+            @if (dot) {
+            <span class="unread-dot" [class.is-seen]="dot === 'seen'" aria-hidden="true"></span>
             }
 
           </span>

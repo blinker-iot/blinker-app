@@ -527,7 +527,7 @@ describe('MessagePage', () => {
     expect(element.querySelector('.message-summary strong')?.textContent?.trim()).toBe('全部分类共 1 条未读');
     expect(element.querySelector('.category-unread-badge')?.textContent).toContain('分享 1');
     expect(element.querySelector('.message-filters [aria-pressed="true"]')?.textContent?.trim()).toBe('设备报警');
-    expect(element.querySelector('ion-button.header-action')?.getAttribute('aria-label')).toBe('将所有分类的消息标为已读，共1条未读');
+    expect(element.querySelector('ion-button.header-action')?.getAttribute('aria-label')).toBe('在本机将所有分类的消息标为已读，共1条');
     expect(service.markAllRead).not.toHaveBeenCalled();
   });
 
@@ -788,7 +788,89 @@ describe('MessagePage', () => {
     expect(service.markRead).not.toHaveBeenCalled();
   });
 
-  it('uses service-side snapshot semantics for mark all read', async () => {
+  it('renders blue, grey and dismissed dots without mutating detail-read eligibility', () => {
+    const rows = ['blue', 'grey', 'off', 'server-read'].map(id => message({ id }));
+    rows[3] = { ...rows[3], unread: false, readAt: 42 };
+    service.items = rows;
+    service.localMarks.set('grey', 'seen');
+    service.localMarks.set('off', 'dismissed');
+    Object.assign(service, { unreadTotal: 1, dotTotal: 2 });
+    createFixture();
+    const root = fixture.nativeElement as HTMLElement;
+    const buttons = root.querySelectorAll('.message-open');
+    expect(root.querySelectorAll('.unread-dot')).toHaveLength(2);
+    expect(buttons[0].querySelector('.unread-dot.is-seen')).toBeNull();
+    expect(buttons[1].querySelector('.unread-dot.is-seen')).not.toBeNull();
+    expect(buttons[1].getAttribute('aria-label')).toContain('已浏览');
+    expect(buttons[2].querySelector('.unread-dot')).toBeNull();
+    expect(buttons[3].querySelector('.unread-dot')).toBeNull();
+    service.localMarks.set('blue', 'seen');
+    service.unreadTotal = 0;
+    fixture.detectChanges();
+    expect((root.querySelector('ion-button.header-action') as HTMLButtonElement).disabled).toBe(false);
+    expect(root.querySelector('.message-summary strong')?.textContent).toContain('0 条未读');
+    expect(rows.slice(0, 3).every(row => row.unread)).toBe(true);
+    expect(service.markRead).not.toHaveBeenCalled();
+  });
+
+  it('observes only actual foreground intersections and retires pending rows on leave, epoch change and return', () => {
+    service.items = [message({ id: 'first' }), message({ id: 'second' }), message({ id: 'third' })];
+    createFixture();
+    const root = fixture.nativeElement as HTMLElement;
+    const rows = Array.from(root.querySelectorAll('.message-item'));
+    const observers: Array<{ fire: (index: number, ratio: number) => void; disconnect: ReturnType<typeof vi.fn> }> = [];
+    vi.useFakeTimers();
+    try {
+      vi.spyOn(document, 'hidden', 'get').mockReturnValue(false);
+      if (document.elementFromPoint) vi.spyOn(document, 'elementFromPoint').mockImplementation(() => rows[0]);
+      for (const row of rows) vi.spyOn(row, 'getBoundingClientRect').mockReturnValue(new DOMRect(0, 0, 300, 80));
+      vi.stubGlobal('IntersectionObserver', class {
+        disconnect = vi.fn();
+        observe = vi.fn();
+        constructor(notify: (entries: Partial<IntersectionObserverEntry>[]) => void) {
+          observers.push({ disconnect: this.disconnect, fire: (index, ratio) => notify([{
+            target: rows[index], isIntersecting: ratio > 0, intersectionRatio: ratio,
+          }]) });
+        }
+      });
+      page.ionViewDidEnter();
+      const first = observers[0];
+      expect(service.markVisible).not.toHaveBeenCalled();
+      first.fire(0, 1);
+      first.fire(1, 0.9);
+      first.fire(1, 0);
+      first.fire(2, 0.1);
+      vi.advanceTimersByTime(300);
+      expect(service.markVisible).toHaveBeenCalledTimes(1);
+      expect(service.markVisible).toHaveBeenCalledWith([service.items[0]], service.sessionEpoch);
+      first.fire(0, 1);
+      active.next(false);
+      vi.advanceTimersByTime(350);
+      expect(first.disconnect).toHaveBeenCalled();
+      active.next(true);
+      const second = observers.at(-1)!;
+      second.fire(0, 1);
+      page.ionViewWillLeave();
+      vi.advanceTimersByTime(350);
+      first.fire(0, 1);
+      expect(second.disconnect).toHaveBeenCalled();
+      page.ionViewWillEnter();
+      page.ionViewDidEnter();
+      const last = observers.at(-1)!;
+      last.fire(0, 1);
+      service.sessionEpoch++;
+      vi.advanceTimersByTime(350);
+      expect(service.markVisible).toHaveBeenCalledTimes(1);
+      expect(service.markRead).not.toHaveBeenCalled();
+      expect(service.markAllRead).not.toHaveBeenCalled();
+    } finally {
+      vi.unstubAllGlobals();
+      vi.restoreAllMocks();
+      vi.useRealTimers();
+    }
+  });
+
+  it('uses the local snapshot action for all dots', async () => {
     service.unreadTotal = 3;
     createFixture();
 
@@ -1450,6 +1532,8 @@ function createMessageService() {
     inboxRefreshed$: EMPTY,
     recheckExpiration: vi.fn().mockResolvedValue(false),
     markRead: vi.fn().mockResolvedValue(null),
+    localMarks: new Map<string, 'seen' | 'dismissed'>(),
+    markVisible: vi.fn(),
     markAllRead: vi.fn().mockResolvedValue(null),
     deleteMessage: vi.fn().mockResolvedValue(null),
   };

@@ -1,5 +1,5 @@
 import { HttpClient, HttpErrorResponse, HttpParams, HttpResponse } from '@angular/common/http';
-import { Injectable, NgZone, OnDestroy, signal } from '@angular/core';
+import { computed, Injectable, NgZone, OnDestroy, signal } from '@angular/core';
 import { filter, firstValueFrom, Subject, take, takeUntil, tap, timeout, TimeoutError } from 'rxjs';
 import { API } from 'src/app/configs/api.config';
 import { wiFiProvCloudBoundary } from 'src/app/core/device-v2/provisioning/wifiprov-cloud-boundary';
@@ -18,12 +18,13 @@ import {
   MessageDeleteResult,
   MessageItem,
   MessageListFilters,
-  MessageMarkAllReadResult,
   MessagePage,
   MessageReadResult,
   UnreadSummary,
   parseMessageAction,
 } from './message.model';
+
+import { completeUnread, dotCounts, LocalMessageDots, unreadRows, unreadSnapshot } from './message-local-dots';
 
 interface RequestContext {
   sessionEpoch: number;
@@ -52,6 +53,12 @@ export class MessageService implements OnDestroy {
   // independently, including when the screen is idle and no tap follows.
   private readonly currentItems = signal<MessageItem[]>([]);
   private readonly currentSummary = signal<UnreadSummary>(this.emptySummary());
+  private readonly dots = new LocalMessageDots();
+  private readonly knownUnread = signal<ReadonlyMap<string, string>>(new Map());
+  private readonly counts = computed(() => dotCounts(this.currentSummary(), this.knownUnread(), this.dots.marks()));
+  private localScope?: string;
+  private readonly checkingDots = signal(false);
+  private dotLookupId = 0;
   private readonly summaryUnavailable = signal(false);
   private readonly summaryReceived = signal(false);
   private currentNextCursor: string | null = null;
@@ -61,7 +68,7 @@ export class MessageService implements OnDestroy {
   // Dismissing the linked detail must leave the first page retry available.
   private firstPageFailure: string | null = null;
   // The visible filter is committed only after its first page succeeds.
-  // A mark-all acknowledgement can arrive while a different one is loading.
+  // A local dismissal must not take ownership of an in-flight category change.
   private pendingFilters?: MessageListFilters;
   private get firstPageLoading(): boolean { return this.pendingFilters !== undefined; }
   private nextPageLoading = false;
@@ -142,7 +149,17 @@ export class MessageService implements OnDestroy {
 
   get summary(): Readonly<UnreadSummary> {
     this.syncSession();
-    return this.currentSummary();
+    return this.counts().badge;
+  }
+
+  get localMarks() {
+    this.syncSession();
+    return this.dots.marks();
+  }
+
+  get dotTotal(): number {
+    this.syncSession();
+    return this.counts().remaining;
   }
 
   get categoryFilter(): string | undefined {
@@ -209,8 +226,10 @@ export class MessageService implements OnDestroy {
 
   get unreadUnavailable(): boolean {
     this.syncSession();
-    return this.summaryUnavailable();
+    return this.summaryUnavailable() || this.checkingDots();
   }
+
+  get checkingLocalDots(): boolean { return this.checkingDots(); }
 
   get hasMore(): boolean {
     // The visible rows still belong to the last successful category. Infinite
@@ -275,7 +294,7 @@ export class MessageService implements OnDestroy {
     this.firstPageFailure = null;
     this.nextPageLoading = false;
     // Once a switch fails, only an explicit retry should select that category.
-    // Push and mark-all can update the visible page without dismissing its retry.
+    // A push can update the visible page without dismissing its retry.
     const retained = preserveSwitchRetry ? this.failedSwitch : null;
     this.currentError = retained;
 
@@ -299,10 +318,11 @@ export class MessageService implements OnDestroy {
       this.acceptNextCursor(page.nextCursor);
       if (summaryRequestId === this.summaryRequestId) {
         this.summaryUnavailable.set(!summary);
-        if (summary) {
-          this.currentSummary.set(summary);
-          this.summaryReceived.set(true);
-        }
+        if (summary) this.acceptSummary(summary);
+        else this.bindDots();
+      } else if (this.summaryReceived()) {
+        // A more recent receipt supplied the totals while this list was in flight.
+        this.acceptSummary(this.currentSummary());
       }
       this.currentFilters = normalizedFilters;
       this.loaded = true;
@@ -351,6 +371,12 @@ export class MessageService implements OnDestroy {
 
       const page = this.responseData(response);
       this.currentItems.update(items => this.dedupe(items, page.items, this.currentFilters));
+      const known = new Map(this.knownUnread());
+      for (const row of this.currentItems()) {
+        if (row.unread) known.set(row.id, row.category);
+        else known.delete(row.id);
+      }
+      this.knownUnread.set(known);
       this.acceptNextCursor(page.nextCursor, cursor);
       this.scheduleExpiration();
     } catch (error) {
@@ -405,7 +431,7 @@ export class MessageService implements OnDestroy {
         // Another client may have read it. Reconcile without sending a duplicate POST.
         this.applyRead(item.id, item.readAt, item);
         if (listed?.unread || this.firstPageLoading || this.nextPageLoading
-          || (!listed && this.unreadTotal > 0)) void this.bestEffortUnreadSummary();
+          || (!listed && this.currentSummary().total > 0)) void this.bestEffortUnreadSummary();
       } else {
         this.replaceLocalItem(item);
       }
@@ -457,55 +483,114 @@ export class MessageService implements OnDestroy {
     }
   }
 
-  async markAllRead(): Promise<MessageMarkAllReadResult | null> {
+  private dotScope(): string | undefined {
+    const auth = this.dataService.auth;
+    if (!this.available || !auth?.uuid || !this.dataService.isAuthCommitted) return;
+    try {
+      const binding = getAuthSessionBinding(auth);
+      if (!binding?.isCurrent() || !isAuthSessionScopeCurrent(binding.scope)) return;
+      return JSON.stringify([binding.scope.authority, binding.scope.region, auth.uuid]);
+    } catch { return; }
+  }
+
+  private bindDots(): void {
+    this.localScope = this.dotScope();
+    this.dots.bind(this.localScope);
+  }
+
+  private acceptSummary(summary: UnreadSummary): void {
+    this.currentSummary.set(summary);
+    this.summaryReceived.set(true);
+    this.bindDots();
+    const rows = this.currentItems();
+    const visible = unreadRows(rows);
+    // Keep a previously verified off-page set across a filter change or
+    // prepend, but only while it still fits the exact server counts and head.
+    const previous = this.knownUnread();
+    if (this.localMarks.size && previous.size && visible.size < summary.total) {
+      const merged = new Map(previous);
+      for (const row of rows) {
+        if (row.unread) merged.set(row.id, row.category);
+        else merged.delete(row.id);
+      }
+      this.knownUnread.set(completeUnread(summary, merged) ? merged : visible);
+    } else {
+      this.knownUnread.set(visible);
+    }
+    this.reconcileDots(summary);
+  }
+
+  private reconcileDots(summary: UnreadSummary): void {
+    const revision = ++this.dotLookupId;
+    this.checkingDots.set(false);
+    const scope = this.localScope;
+    const marks = this.localMarks;
+    const known = this.knownUnread();
+    if (!scope || !marks.size) return;
+    if (completeUnread(summary, known)) {
+      try { this.dots.prune(scope, known); } catch { /* Pruning is optional. */ }
+      return;
+    }
+    if (!summary.total || (known.size < summary.total && [...marks.keys()].every(id => known.has(id)))) return;
+    const context = this.requestContext();
+    const current = () => this.isCurrent(context) && scope === this.dotScope()
+      && revision === this.dotLookupId && summary === this.currentSummary() && this.canRefreshInBackground();
+    // Hide the number, not the inbox, while verifying IDs outside this page.
+    // A failed lookup cannot re-light a dismissed badge or hide a fresh alert.
+    this.checkingDots.set(true);
+    void this.collectUnread(summary, current).then(ids => {
+      if (!current()) return;
+      this.knownUnread.set(ids);
+      try { this.dots.prune(scope, ids); } catch { /* Pruning is optional. */ }
+    }).catch(() => {
+      if (revision === this.dotLookupId && this.currentSummary() === summary) this.summaryUnavailable.set(true);
+    }).finally(() => {
+      if (revision === this.dotLookupId && this.currentSummary() === summary) this.checkingDots.set(false);
+    });
+  }
+
+  private collectUnread(summary: UnreadSummary, current: () => boolean) {
+    return unreadSnapshot(summary, this.knownUnread(), async cursor => {
+      if (!current() || wiFiProvCloudBoundary.blocked) throw new InvalidUnreadSummary();
+      const response = await firstValueFrom(this.http.get<AilyResponse<MessagePage>>(
+        API.MESSAGE.COLLECTION, { params: this.listParams({ unread: true, limit: 50 }, cursor) },
+      ).pipe(timeout(15000)));
+      if (!current() || response?.status !== 200 || response.errorCode != null || !response.data) {
+        throw new InvalidUnreadSummary();
+      }
+      return response.data;
+    });
+  }
+
+  markVisible(rows: readonly MessageItem[], epoch: number): void {
     this.syncSession();
-    if (!this.available || !this.dataService.auth) return null;
+    const scope = this.localScope;
+    if (!scope || scope !== this.dotScope() || epoch !== this.sessionEpoch || !this.canRefreshInBackground()) return;
+    const listed = this.currentItems();
+    const ids = rows.filter(row => row.unread && !this.localMarks.has(row.id) && listed.includes(row)).map(row => row.id);
+    if (ids.length) this.dots.update(scope, ids, 'seen');
+  }
+
+  // Explicit bulk dismissal is device-local too. Only opening a detail can POST a read.
+  async markAllRead(): Promise<number | null> {
+    this.syncSession();
+    const scope = this.localScope;
+    if (!this.canRefreshInBackground() || this.unreadUnavailable || !this.dotTotal) return null;
+    if (!scope || scope !== this.dotScope()) throw new InvalidUnreadSummary();
     const context = this.requestContext();
     const requestId = ++this.markAllRequestId;
-    const snapshot = await this.refreshUnreadSummary();
-    if (!snapshot || !this.isCurrent(context) || requestId !== this.markAllRequestId || !this.dataService.auth) return null;
-    const beforeCursor = snapshot.beforeCursor;
-    if (!beforeCursor) {
-      if (this.loaded) await this.loadFirstPage(this.pendingFilters ?? this.currentFilters, true);
-      return null;
-    }
-
-    if (!this.listRetry) this.currentError = null;
+    const snapshot = this.currentSummary();
+    const current = () => this.isCurrent(context) && requestId === this.markAllRequestId
+      && scope === this.dotScope() && this.canRefreshInBackground();
     try {
-      const response = await firstValueFrom(
-        this.http.post<AilyResponse<MessageMarkAllReadResult>>(
-          API.MESSAGE.MARK_ALL_READ,
-          { beforeCursor },
-          { observe: 'response' },
-        ),
-      );
-      if (!this.isCurrent(context)) return null;
-      const result = this.confirmReceipt(response, data =>
-        Number.isSafeInteger(data.marked) && data.marked >= 0 && validReceiptTime(data.readAt));
-      // A detail receipt can enable mark-all before the first page arrives.
-      // Its retired request cannot apply that page or service any queued push.
-      const refreshList = this.loaded || (this.foregroundListId === this.listRequestId && this.canRefreshInBackground());
-      const filters = this.pendingFilters ?? this.currentFilters;
-      this.invalidateEarlierStateRequests();
-      // The receipt covers only beforeCursor. A failed reconciliation must not
-      // re-enable mark-all with the old count or assume newer alerts were read.
-      this.summaryUnavailable.set(true);
-      try {
-        if (refreshList) await this.loadFirstPage(filters, true);
-        else await this.refreshUnreadSummary();
-      } catch {
-        // The mutation succeeded. Keep its result and expose the refresh error in state.
-      }
-      return this.isCurrent(context) ? result : null;
+      const ids = await this.collectUnread(snapshot, current);
+      if (!current()) return null;
+      this.dots.update(scope, [...ids.keys()], 'dismissed');
+      if (this.currentSummary() === snapshot) this.knownUnread.set(ids);
+      else this.reconcileDots(this.currentSummary());
+      return ids.size;
     } catch (error) {
-      if (!this.isCurrent(context)) return null;
-      const retry = this.listRetry;
-      if (retry) {
-        const action = 'filters' in retry ? '切换分类' : '加载更早的消息';
-        this.currentError = { message: `请重试${action}。全部已读状态待确认。`, retry };
-      } else {
-        this.currentError = { message: this.errorMessageFor(error) };
-      }
+      if (!current()) return null;
       throw error;
     }
   }
@@ -554,6 +639,10 @@ export class MessageService implements OnDestroy {
     this.summaryRequestId += 1;
     this.observedSessionEpoch = this.dataService.sessionEpoch;
     this.currentItems.set([]);
+    this.localScope = undefined;
+    this.dots.bind(undefined);
+    this.knownUnread.set(new Map());
+    this.checkingDots.set(false);
     this.currentSummary.set(this.emptySummary());
     this.summaryReceived.set(false);
     this.summaryUnavailable.set(false);
@@ -843,11 +932,8 @@ export class MessageService implements OnDestroy {
     try {
       const summary = await this.fetchSummary();
       if (!this.isCurrent(context)) return null;
-      // A push can replace the badge, but the user's mark-all action still
-      // needs exactly its own beforeCursor, never the newer push snapshot.
       if (requestId === this.summaryRequestId) {
-        this.currentSummary.set(summary);
-        this.summaryReceived.set(true);
+        this.acceptSummary(summary);
         this.summaryUnavailable.set(false);
       }
       return summary;
@@ -981,6 +1067,7 @@ export class MessageService implements OnDestroy {
 
   private applyRead(messageId: string, readAt: number, detail?: MessageItem): void {
     this.recordChange(messageId, readAt);
+    this.forgetUnread(messageId);
     const item = this.currentItems().find(row => row.id === messageId);
     if (!item) return;
     if (this.currentFilters.unread === true) {
@@ -993,12 +1080,14 @@ export class MessageService implements OnDestroy {
 
   private removeLocalItem(messageId: string): void {
     this.recordChange(messageId, null);
+    this.forgetUnread(messageId);
     const item = this.currentItems().find(value => value.id === messageId);
     this.currentItems.update(items => items.filter(value => value.id !== messageId));
     if (item?.unread) this.decrementUnread(item.category);
   }
 
   private decrementUnread(category: string): void {
+    this.checkingDots.set(false);
     const summary = this.currentSummary();
     const categories = { ...summary.categories };
     const categoryTotal = Math.max(0, (categories[category] || 0) - 1);
@@ -1011,14 +1100,12 @@ export class MessageService implements OnDestroy {
     });
   }
 
-  private invalidateEarlierStateRequests(): void {
-    this.pageChanges.clear();
-    this.lifecycleRefreshQueued = undefined;
-    this.foregroundListId = undefined;
-    this.listRequestId += 1;
-    this.summaryRequestId += 1;
-    this.pendingFilters = undefined;
-    this.nextPageLoading = false;
+  private forgetUnread(id: string): void {
+    const unread = this.knownUnread();
+    if (!unread.has(id)) return;
+    const next = new Map(unread);
+    next.delete(id);
+    this.knownUnread.set(next);
   }
 
   private httpStatus(error: unknown): number | undefined {
