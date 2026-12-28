@@ -53,7 +53,7 @@ import { LegacyImportService } from '../../core/services/legacy-import.service';
 import { LegacyImportRecord, hasLegacyLayout, legacyImportPath } from '../../core/model/legacy-import.model';
 import { ImportedLayoutComponent } from '../imported-layout/imported-layout';
 import { readOriginalDocument } from '../imported-layout/imported-document';
-import { acceptsOriginalCommand, originalReadings, type ImportedCommand } from '../imported-layout/original-binding';
+import { acceptsOriginalCommand, isPublicDebugText, originalReadings, type ImportedCommand } from '../imported-layout/original-binding';
 import { BlinkerDevice } from '../../core/model/device.model';
 import { capabilityBooleanLabel, capabilityDisplayName } from '../../core/device-v2/display-metadata';
 import { canWriteDeviceEndpoint } from '../../core/device-v2/endpoint-control';
@@ -418,12 +418,7 @@ export class DeviceV2Page implements OnInit, OnChanges, OnDestroy {
   protected get debugText(): string {
     const value = this.debugOpen && this.debugField?.value;
     if (typeof value !== 'string' || value.length > 4096) return '';
-    // Legacy unmatchedPrint emits name=value. Do not surface a hidden key
-    // or an explicitly labelled credential inside that text either.
-    const separator = value.indexOf('=');
-    if (separator > 0 && this.device.config.hiddenEndpointKeys?.includes(value.slice(0, separator).trim())) return '';
-    if (/(?:^|[\s,;{&?"'])(?:[_$][\w.-]*|(?:api|app|auth|device|private|public|session|access|secret)?[-_]?key|[\w.-]*(?:credentials?|password|passwd|secret|token|authorization))["']?\s*[:=]/i.test(value)) return '';
-    return value;
+    return isPublicDebugText(value, this.device.config.hiddenEndpointKeys) ? value : '';
   }
 
   get canOpenBlankOriginal(): boolean {

@@ -124,6 +124,10 @@ describe('embedded DeviceV2 asynchronous status rendering', () => {
     const message = '温度=<b>23</b>\n下一行';
     state.next({ ...live, stateRevision: 2, endpoints: [{ ...field, value: message }] });
     await vi.waitFor(() => expect(readout()?.textContent).toBe(message));
+    device.subject.next({ key: 'hiddenEndpointKeys', value: ['温度'] });
+    await vi.waitFor(() => expect(readout()?.textContent).toBe('暂无调试数据'));
+    device.subject.next({ key: 'hiddenEndpointKeys', value: [] });
+    await vi.waitFor(() => expect(readout()?.textContent).toBe(message));
     expect(readout()!.children).toHaveLength(0);
     root.querySelector<HTMLElement>('ion-modal.debug-readout ion-button')!.click();
     await vi.waitFor(() => expect(readout()).toBeNull());

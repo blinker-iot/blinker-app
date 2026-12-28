@@ -26,6 +26,26 @@ describe('legacy print monitor', () => {
     expect(monitorText(board, [], [])).toBe('');
   });
 
+  it('tracks hide and unhide of a printed name without changing the live text', () => {
+    const component = new OriginalBoardComponent();
+    component.cells = board;
+    component.endpoints = [prop('debug', ' temp =23'), prop('n', 0)];
+    expect(component.monitor).toBe(' temp =23\n{"n":0}');
+    component.hiddenKeys = ['temp'];
+    expect(component.monitor).toBe('{"n":0}');
+    component.hiddenKeys = [];
+    expect(component.monitor).toBe(' temp =23\n{"n":0}');
+  });
+
+  it('omits private debug labels while preserving public readings and ordinary print text', () => {
+    const render = (value: string) => monitorText(board, [prop('debug', value), prop('n', 0)], []);
+    expect(render('deviceKey=fixture')).toBe('{"n":0}');
+    expect(render('_internal=fixture')).toBe('{"n":0}');
+    expect(render('温度=<b>23</b>\n下一行')).toBe('温度=<b>23</b>\n下一行\n{"n":0}');
+    expect(render('光照=0')).toBe('光照=0\n{"n":0}');
+    expect(render('就绪')).toBe('就绪\n{"n":0}');
+  });
+
   it('reserves debug before truncating other properties even when it is discovered last', () => {
     const readings = Array.from({ length: 40 }, (_, i) => prop(('a' + i).padEnd(64, 'x'), 'x'.repeat(32)));
     const debug = prop('debug', 'abc=12');
@@ -58,6 +78,8 @@ describe('legacy print monitor', () => {
     expect(monitorText(board, [n, { ...debug, writable: true }], [])).toBe(normal);
     expect(monitorText(board, [n, { ...debug, role: 'action' }], [])).toBe(normal);
     expect(monitorText(board, [n, { ...debug, role: 'event' }], [])).toBe(normal);
+    expect(monitorText(board, [n, { ...debug, valueType: 'bytes' }], [])).toBe(normal);
+    expect(monitorText(board, [n, { ...debug, value: 42 }], [])).toBe(normal);
     const placed = { ...widget(2), widget: { ...widget(2).widget, key: 'debug' } };
     expect(monitorText([...board, placed], [n, debug], [])).toBe(normal);
   });

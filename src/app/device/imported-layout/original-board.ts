@@ -3,7 +3,7 @@ import { Component, EventEmitter, Input, OnChanges, OnDestroy, Output, SimpleCha
 import { DisplayGrid, Gridster, GridsterItem, GridType, type GridsterConfig, type GridsterItemConfig } from 'angular-gridster2';
 import type { DeviceUiEndpoint } from '../../core/device-v2/device-ui.port';
 import { originalBackground, type OriginalWidget } from './imported-document';
-import { originalField } from './original-binding';
+import { isPublicDebugText, originalField } from './original-binding';
 import type { DraftEntry } from './original-draft';
 import { renderLayers } from './original-board-layers';
 import { OriginalTileComponent } from './original-tile';
@@ -27,8 +27,10 @@ export function monitorText(cells: readonly Cell[], endpoints: readonly DeviceUi
   for (const field of endpoints) {
     const { key } = field;
     if (!key || skip.has(key) || !field.readable || field.writable || field.role !== 'property') continue;
-    if (key === 'debug') visible.unshift(field);
-    else visible.push(field);
+    if (key === 'debug') {
+      if (field.valueType !== 'text' || typeof field.value !== 'string' || !isPublicDebugText(field.value, hiddenKeys)) continue;
+      visible.unshift(field);
+    } else visible.push(field);
   }
   const lines: string[] = [];
   let remaining = 4096;
