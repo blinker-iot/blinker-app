@@ -57,6 +57,8 @@ export enum Bbp2MessageKind {
   InitialCloudNetworkAccepted = 0x3c,
   AdminBleTaskDeviceProof = 0x3d,
   NetworkMaintenance = 0x3e,
+  PropertyCommand = 0x3f,
+  CommandResult = 0x40,
 }
 
 export enum Bbp2FrameFlag {
@@ -259,7 +261,32 @@ export interface DeviceV2Presence {
 export interface DeviceV2Ack {
   acknowledgedSequence: number;
   stateRevision?: number;
+  // Present only in an explicitly negotiated Command Lifecycle acknowledgement.
+  // stateRevision, when present, still belongs to the reported state plane.
+  acceptedToken?: Uint8Array;
 }
+
+export interface DeviceV2PropertyCommand {
+  token: Uint8Array;
+  values: Record<string, DeviceV2Value>;
+}
+
+export enum DeviceV2CommandResultStatus {
+  Succeeded = 0,
+  Failed = 1,
+}
+
+export type DeviceV2CommandResult = {
+  token: Uint8Array;
+  commandSequence: number;
+  actual?: Record<string, DeviceV2Value>;
+} & ({
+  status: DeviceV2CommandResultStatus.Succeeded;
+  reason?: never;
+} | {
+  status: DeviceV2CommandResultStatus.Failed;
+  reason: number;
+});
 
 export interface DeviceV2ErrorBody {
   errorCode: number;
