@@ -23,6 +23,15 @@ export class DialWidgetComponent extends RangeWidgetBase {
   private pointerId?: number;
   private startValue = 0;
   private startLocal: number | null = null;
+  buttonKeys: { id: string }[] = [];
+
+  override ngOnChanges(): void {
+    super.ngOnChanges();
+    // Retire a held Space target on rebinding or loss of control, but keep
+    // focus and pointer capture across ordinary value reports.
+    const id = JSON.stringify([this.controlBinding, this.min, this.max, this.step, this.rangeBlocked]);
+    if (this.buttonKeys[0]?.id !== id) this.buttonKeys = [{ id }];
+  }
 
   get half(): number { return (this.options.sweep ?? 270) / 2; }
   get thickness(): number { return this.options.thickness ?? 12; }

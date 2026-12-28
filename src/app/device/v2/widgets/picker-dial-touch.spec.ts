@@ -183,6 +183,60 @@ describe('UI3 picker and dial touch presentation keeps the original command cont
     fixture.destroy();
   });
 
+  it.each([
+    ['scope', '升高', 15],
+    ['field', '降低', 9],
+    ['disabled', '升高', 9],
+    ['unavailable', '降低', 3],
+    ['report', '降低', 9],
+  ] as const)('keeps dial Space activation with its original target across %s', (change, label, expected) => {
+    const fixture = TestBed.createComponent(DialWidgetComponent);
+    const input = card('dial');
+    input.controlScope = 'roomA';
+    input.controlAvailable = true;
+    input.value = 6;
+    input.field = { ...input.field, minimum: 0, maximum: 30, step: 3, value: 6 };
+    const update = (next: PanelCard) => {
+      fixture.componentRef.setInput('card', next);
+      fixture.detectChanges();
+    };
+    const button = (): HTMLButtonElement => fixture.nativeElement.querySelector(`button[aria-label="${label}"]`);
+    const action = vi.fn();
+    fixture.componentInstance.act.subscribe(action);
+    update(input);
+    const old = button();
+    old.focus();
+    old.dispatchEvent(new KeyboardEvent('keydown', { key: ' ', code: 'Space', bubbles: true }));
+    if (change === 'disabled' || change === 'unavailable') {
+      update({ ...input, disabled: change === 'disabled', controlAvailable: change !== 'unavailable' });
+      expect(button().disabled).toBe(true);
+      update(input);
+    } else {
+      const next = { ...input, value: 12, field: { ...input.field, value: 12 } };
+      if (change === 'scope') next.controlScope = 'roomB';
+      if (change === 'field') {
+        next.widget = { ...input.widget, endpointKey: 'levelB' };
+        next.field = { ...next.field, id: 2, key: 'levelB' };
+      }
+      update(next);
+    }
+    expect(action).not.toHaveBeenCalled();
+    old.dispatchEvent(new KeyboardEvent('keyup', { key: ' ', code: 'Space', bubbles: true }));
+    // jsdom needs an explicit replay of the browser's native Space click.
+    old.dispatchEvent(new MouseEvent('click', { bubbles: true, detail: 0 }));
+    if (change === 'report') {
+      expect(button()).toBe(old);
+      expect(old.ownerDocument.activeElement).toBe(old);
+    } else {
+      expect(action).not.toHaveBeenCalled();
+      expect(button()).not.toBe(old);
+      expect(old.ownerDocument.activeElement).not.toBe(old);
+      button().click();
+    }
+    expect(action).toHaveBeenCalledExactlyOnceWith({ kind: 'range', value: expected });
+    fixture.destroy();
+  });
+
   function offGridDial(value: number) {
     const fixture = TestBed.createComponent(DialWidgetComponent);
     const input = card('dial');
