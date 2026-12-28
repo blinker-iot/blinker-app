@@ -148,6 +148,62 @@ describe('stepper native numeric entry', () => {
     expect(t.act).toHaveBeenCalledTimes(1);
   });
 
+  it.each([0, -20])('distinguishes a missing reading from a reported minimum of %i on both step paths', minimum => {
+    for (const activation of ['pointer', 'assistive']) {
+      const t = create();
+      t.update({ ...t.model, field: { ...t.model.field, minimum }, value: undefined, controlAvailable: false });
+      t.update({ ...t.model, controlAvailable: true });
+      const decrement = () => {
+        t.focus(); t.type(String(minimum + 1));
+        if (activation === 'pointer') {
+          t.step('pointerdown', '减少');
+          expect(t.act).not.toHaveBeenCalled();
+          t.step('pointerup', '减少');
+        } else {
+          t.fixture.nativeElement.querySelector('button[aria-label="减少"]').click();
+        }
+        t.blur();
+      };
+      decrement();
+      expect(t.act).toHaveBeenCalledExactlyOnceWith({ kind: 'range', value: minimum });
+      expect(t.input.value).toBe(String(minimum));
+      t.update({ ...t.model, value: minimum });
+      t.act.mockClear();
+      decrement();
+      expect(t.act).not.toHaveBeenCalled();
+      t.fixture.destroy();
+    }
+  });
+
+  it.each([0, 7])('honors the first reading %i arriving before a typed decrement is released', value => {
+    const t = create();
+    t.update({ ...t.model, value: undefined, controlAvailable: true });
+    t.focus(); t.type('1'); t.step('pointerdown', '减少');
+    t.update({ ...t.model, value });
+    expect(t.act).not.toHaveBeenCalled();
+    t.step('pointerup', '减少'); t.blur();
+    if (value === 0) expect(t.act).not.toHaveBeenCalled();
+    else expect(t.act).toHaveBeenCalledExactlyOnceWith({ kind: 'range', value: 0 });
+  });
+
+  it.each(['cancel', 'rebind', 'revoke'])('discards a missing-reading decrement on %s', change => {
+    const t = create();
+    t.update({ ...t.model, value: undefined, controlAvailable: true });
+    t.focus(); t.type('1');
+    const button: HTMLButtonElement = t.fixture.nativeElement.querySelector('button[aria-label="减少"]');
+    t.step('pointerdown', '减少');
+    if (change === 'cancel') t.step('pointercancel', '减少');
+    else if (change === 'rebind') t.update({ ...t.model, controlScope: 'other' });
+    else t.update({ ...t.model, controlAvailable: false });
+    const up = new Event('pointerup', { bubbles: true });
+    Object.defineProperty(up, 'pointerId', { value: 3 });
+    button.dispatchEvent(up);
+    t.blur();
+    vi.advanceTimersByTime(500);
+    expect(t.act).not.toHaveBeenCalled();
+    expect(t.component.entryValue).toBe('');
+  });
+
   it('keeps the explicit send default on a stateless action', () => {
     const t = create('action');
     t.update({ ...t.model, value: undefined });

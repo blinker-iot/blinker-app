@@ -28,6 +28,7 @@ export class StepperWidgetComponent extends RangeWidgetBase implements OnDestroy
   numberInvalid = false;
   numberComposing = false;
   private numberStart = '';
+  private stepStartedEmpty = false;
   private sentTimer?: ReturnType<typeof setTimeout>;
   private binding?: string;
   lastStep = 0;
@@ -105,12 +106,17 @@ export class StepperWidgetComponent extends RangeWidgetBase implements OnDestroy
 
   override nudge(direction: number): void {
     if (this.inputBlocked || this.dragging) return;
+    const editing = this.numberEditing;
     const base = this.takeStepBase();
-    if (base !== undefined) this.commit(base + direction * this.step);
+    if (base === undefined) return;
+    const next = base + direction * this.step;
+    if (editing && !this.command && !this.missingReading && quantize(next, this.min, this.max, this.step) === this.value) return;
+    this.commit(next);
   }
 
   override repeatStart(event: PointerEvent, direction: number, hold = true): void {
     if (this.inputBlocked || this.dragging) return;
+    this.stepStartedEmpty = this.numberEditing && this.missingReading;
     if (!this.numberEditing) return super.repeatStart(event, direction, hold);
 
     event.preventDefault();
@@ -208,7 +214,13 @@ export class StepperWidgetComponent extends RangeWidgetBase implements OnDestroy
 
   protected override settle(startValue: number): void {
     if (this.command) this.dragging = false;
-    else super.settle(startValue);
+    else if (this.stepStartedEmpty && this.dragging) {
+      // The range's start was a fallback. Drop the preview to see any first
+      // report that arrived during the press before deciding whether to send.
+      const selected = this.local();
+      this.discardInteraction(null);
+      if (selected !== null && (this.missingReading || selected !== this.value)) this.commit(selected);
+    } else super.settle(startValue);
   }
 
   override ngOnDestroy(): void {
