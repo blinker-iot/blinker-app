@@ -7,7 +7,7 @@ import { environment } from '../../../environments/environment';
 import { API } from '../../configs/api.config';
 import { deviceV2AccountCacheScope } from '../device-v2/account-scope';
 import { DeviceDisplayMetadata, parseDeviceDisplayMetadata } from '../device-v2/display-metadata';
-import { DeviceCatalogItem, loadDeviceCatalog, removeDeviceCatalog, saveDeviceCatalog } from '../device-v2/device-catalog-cache';
+import { catalogOwnerImages, DeviceCatalogItem, loadDeviceCatalog, removeDeviceCatalog, saveDeviceCatalog } from '../device-v2/device-catalog-cache';
 import { createGuestDevicePreview } from '../data/guest-device-preview.data';
 import { AuthData, OrderData, ShareDate, UserData } from '../model/data.model';
 import { BlinkerDevice, DEFAULT_INVENTORY_IMAGE } from '../model/device.model';
@@ -468,7 +468,7 @@ export class DataService {
     captureDeviceGuideRetirement(this, this.authScope)();
     const scope = deviceV2AccountCacheScope(this, API.BASE_URL);
 
-    if (scope) removeDeviceCatalog(scope);
+    if (scope) removeDeviceCatalog(scope, true);
 
     this._sessionEpoch += 1;
     this.expiryNoticeEpoch = reason === 'expired' && this._auth ? this._sessionEpoch : undefined;
@@ -547,7 +547,7 @@ export class DataService {
       const saved = loadDeviceCatalog(scope);
       if (saved) {
         const kept = saved.filter(item => item.shared || item.device.logicalDeviceId !== deviceId);
-        if (kept.length !== saved.length) saveDeviceCatalog(scope, kept);
+        if (kept.length !== saved.length) saveDeviceCatalog(scope, kept, { removedOwner: deviceId });
       }
     }
 
@@ -588,7 +588,7 @@ export class DataService {
       if (saved) {
         const kept = saved.filter(item => !item.shared || item.device.logicalDeviceId !== deviceId ||
           item.access?.shareId !== shareId);
-        if (kept.length !== saved.length) saveDeviceCatalog(scope, kept);
+        if (kept.length !== saved.length) saveDeviceCatalog(scope, kept, 'partial');
       }
     }
 
@@ -638,16 +638,18 @@ export class DataService {
 
     this.share.received = received.filter(device => !ownedIds.has(device.logicalDeviceId) && device.share.state === 'active');
     // Subscribers must see the same directory and grants in a single update.
-    this.applyDeviceInventory(inventory);
-
-    const scope = deviceV2AccountCacheScope(this, API.BASE_URL);
+    // Login can resolve the account ID only at /me. Join visual history to
+    // these authoritative rows before replacing the previous envelope.
+    const scope = this.auth?.uuid === currentUser.id ? this.currentCatalogScope() : undefined;
+    this.applyDeviceInventory(inventory, false, undefined, scope && catalogOwnerImages(scope, inventory));
 
     if (scope) {
       // The owner request completed even if the separate share lookup failed.
       // Never carry an unverified grant into the replacement snapshot.
       const cacheable = complete ? inventory : inventory.filter(item => !item.shared);
-      if (complete || cacheable.length) saveDeviceCatalog(scope, cacheable.map(item => this.catalogEntry(item)));
-      else removeDeviceCatalog(scope);
+      if (complete || cacheable.length) saveDeviceCatalog(scope, cacheable.map(item => this.catalogEntry(item)),
+        complete ? 'complete' : 'partial');
+      else removeDeviceCatalog(scope, true);
     }
     // A synchronous subscriber can remove a card or switch account. Finish
     // writing this snapshot first so it cannot undo that later change.
@@ -737,7 +739,7 @@ export class DataService {
       const grant = confirmed.get(id)?.share;
       return displays.has(id) && grant && row.access?.shareId === grant.shareId && row.access.role === grant.role
         ? this.catalogEntry(row) : row;
-    }));
+    }), 'partial');
     const inventory = this.device;
     for (const [id, displayMetadata] of displays) {
       if (this.device !== inventory) return;
@@ -763,16 +765,27 @@ export class DataService {
     const cached = scope && loadDeviceCatalog(scope);
     if (scope && cached) saveDeviceCatalog(scope, [
       ...cached.filter(row => !row.shared), ...shares.map(row => this.catalogEntry(row)),
-    ]);
+    ], 'partial');
     this.publishDeviceInventory();
   }
 
+  private currentCatalogScope() {
+    try {
+      return this.authScope && isAuthSessionScopeCurrent(this.authScope)
+        ? deviceV2AccountCacheScope(this, this.authScope.authority) : undefined;
+    } catch { return; }
+  }
+
   private restoreDeviceCatalog(): void {
-    const scope = deviceV2AccountCacheScope(this, API.BASE_URL);
+    if (this.ownedDeviceCount !== null) return;
+    const scope = this.currentCatalogScope();
     const inventory = scope && loadDeviceCatalog(scope);
 
     if (inventory) {
-      this.applyDeviceInventory(inventory, true);
+      // Cold restore has a committed session and a previously verified directory.
+      // Visual history alone never restores cards or grants on a new login.
+      const icons = this.isAuthCommitted ? catalogOwnerImages(scope, inventory) : undefined;
+      this.applyDeviceInventory(inventory, true, undefined, icons);
       this.publishDeviceInventory();
     }
   }
@@ -781,6 +794,7 @@ export class DataService {
     inventory: (DeviceCatalogItem & { device: DeviceCatalogItem['device'] & DeviceV2PresenceMetadata })[],
     restored = false,
     retain?: 'owners' | 'all',
+    icons?: ReadonlyMap<string, string>,
   ): void {
     const previousDevices = this.device?.dict || {};
     const deviceDict: Record<string, BlinkerDevice> = Object.create(null);
@@ -799,7 +813,7 @@ export class DataService {
 
       // A changed grant shouldn't inherit a different role's panel or callbacks.
       const old = previousDevices[id];
-      const previous = old && !!old.config?.isShared === item.shared
+      const previous = old && old.deviceType === gatewayDevice.deviceType && !!old.config?.isShared === item.shared
         && (!item.shared || (old.data?.shareId === item.access?.shareId && old.data?.accessRole === item.access?.role))
         ? old : undefined;
       const previousConfig = this.isRecord(previous?.config)
@@ -844,11 +858,14 @@ export class DataService {
         displayMetadata = previousDisplay;
       }
       const customName = displayMetadata?.name || gatewayDevice.name || id;
+      const priorImage = this.nonEmptyString(previousConfig['image']);
       // Active views and pending UI-config requests share this object. Copying
       // it during inventory refresh would fork the device's current panel mode.
       const config = Object.assign(previousConfig, {
         customName,
-        image: this.nonEmptyString(previousConfig['image']) || DEFAULT_INVENTORY_IMAGE,
+        image: item.state !== 'active' ? DEFAULT_INVENTORY_IMAGE
+          : priorImage && priorImage !== DEFAULT_INVENTORY_IMAGE ? priorImage
+          : icons?.get(id) ?? DEFAULT_INVENTORY_IMAGE,
         broker: 'blinker',
         mode: 'bbp2',
         disabled: item.state !== 'active',
@@ -929,7 +946,7 @@ export class DataService {
         item.device.name = metadata.name;
         item.device.displayMetadata = metadata;
       }
-      saveDeviceCatalog(scope, catalog);
+      saveDeviceCatalog(scope, catalog, 'partial');
     }
     device.subject?.next({ displayMetadata: metadata });
     this.deviceDataLoader.next(true);

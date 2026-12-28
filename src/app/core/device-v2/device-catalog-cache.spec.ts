@@ -1,5 +1,6 @@
 import { deviceV2AccountCacheScope, deviceV2AccountStoragePrefix } from './account-scope';
-import { DeviceCatalogItem, loadDeviceCatalog, removeDeviceCatalog, saveDeviceCatalog } from './device-catalog-cache';
+import { catalogOwnerImages, DeviceCatalogItem, loadDeviceCatalog, rememberCatalogImage,
+  removeDeviceCatalog, saveDeviceCatalog } from './device-catalog-cache';
 
 const scope = { authority: 'https://gateway-a.example', accountId: 'user-a' };
 const entry = (): DeviceCatalogItem => ({ device: { logicalDeviceId: 'ble_one', name: 'Sensor',
@@ -8,6 +9,58 @@ const cacheKey = () => deviceV2AccountStoragePrefix('blinker-v2-catalog:', scope
 const manifestKey = (id: string, owner = scope) =>
   deviceV2AccountStoragePrefix('blinker-v2-manifest:', owner) + encodeURIComponent(id);
 beforeEach(() => localStorage.clear());
+
+describe('non-authorizing owner icon history', () => {
+  const image = 'development-boards/ai-vox.webp';
+  const id = entry().device.logicalDeviceId;
+  const lookup = (row = entry(), account = scope) => catalogOwnerImages(account, [row]).get(id);
+
+  it('leaves only a scoped icon after logout and never rebuilds rows from it', () => {
+    saveDeviceCatalog(scope, [entry()]);
+    rememberCatalogImage(scope, id, 'ble', image);
+    localStorage.setItem(manifestKey(id), 'old');
+    removeDeviceCatalog(scope, true);
+    expect(loadDeviceCatalog(scope)).toBeUndefined();
+    expect(localStorage.getItem(manifestKey(id))).toBeNull();
+    expect(JSON.parse(localStorage.getItem(cacheKey())!)).toEqual({
+      version: 1, ...scope, region: 'China', images: [{ id, type: 'ble', image }],
+    });
+    expect(lookup()).toBe(image);
+    expect(lookup(entry(), { ...scope, accountId: 'other' })).toBeUndefined();
+    expect(lookup(entry(), { ...scope, authority: 'https://other.example' })).toBeUndefined();
+    expect(lookup({ ...entry(), shared: true, access: { shareId: 's', role: 'viewer' } })).toBeUndefined();
+    expect(lookup({ ...entry(), state: 'disabled' })).toBeUndefined();
+    expect(lookup({ ...entry(), device: { ...entry().device, deviceType: 'other' } })).toBeUndefined();
+    localStorage.setItem('service-region', 'Global');
+    expect(lookup()).toBeUndefined();
+  });
+
+  it('accepts old v1 rows but not unscoped images, and prunes on complete replacement only', () => {
+    localStorage.setItem(cacheKey(), JSON.stringify({ version: 1, ...scope, entries: [entry()],
+      images: [{ id, type: 'ble', image }] }));
+    expect(loadDeviceCatalog(scope)).toEqual([entry()]);
+    expect(lookup()).toBeUndefined();
+    rememberCatalogImage(scope, id, 'ble', image);
+    expect(lookup()).toBe(image);
+    saveDeviceCatalog(scope, [], 'partial');
+    expect(lookup()).toBe(image);
+    saveDeviceCatalog(scope, []);
+    rememberCatalogImage(scope, id, 'ble', image);
+    expect(lookup()).toBeUndefined();
+    expect(loadDeviceCatalog(scope)).toEqual([]);
+  });
+
+  it.each(['https://example.invalid/a.webp', 'home-living/a.webp?key=value', '../a.webp',
+    'home-living/%2fsecret.webp', 'other/a.webp', 'home-living/../a.webp', 'data:image/png,abc'])
+  ('rejects non-gallery paths at write and read: %s', invalid => {
+    saveDeviceCatalog(scope, [entry()]);
+    rememberCatalogImage(scope, id, 'ble', invalid);
+    expect(localStorage.getItem(cacheKey())).not.toContain(invalid);
+    localStorage.setItem(cacheKey(), JSON.stringify({ version: 1, ...scope, region: 'China',
+      entries: [entry()], images: [{ id, type: 'ble', image: invalid }] }));
+    expect(lookup()).toBeUndefined();
+  });
+});
 
 describe('minimal device catalog', () => {
   it('persists only validated display metadata in the same authority/account/device directory', () => {

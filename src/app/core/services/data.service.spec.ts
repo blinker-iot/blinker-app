@@ -1823,6 +1823,7 @@ describe('DataService', () => {
       list: [deviceId],
       dict: {
         [deviceId]: {
+          deviceType: 'diy',
           config: { customName: 'Previous name' },
           data: { humidity: 45, state: 'offline' },
           storage,
@@ -1926,6 +1927,27 @@ describe('DataService', () => {
       uuid: 'user-1',
       token: 'access',
     });
+  });
+
+  it('retires the old reading, artwork and bindings when an owned logical ID changes device type', async () => {
+    await service.setAuthData(auth);
+    const user = { id: auth.uuid } as any;
+    const owner = { ...item.device, state: 'active', credentialVersion: 1, locator: null,
+      tenantId: 'tenant-1', createdAt: 1, updatedAt: 2 };
+    service.loadGatewayData(user, [owner]);
+    const original = service.getDevice(owner.logicalDeviceId)!;
+    original.data.humidity = 45;
+    original.config.image = 'development-boards/ai-vox.webp';
+    original.storage.cached = true;
+
+    service.loadGatewayData(user, [{ ...owner, deviceType: 'diy' }]);
+    const next = service.getDevice(owner.logicalDeviceId)!;
+    expect(next.deviceType).toBe('diy');
+    expect(next.data.humidity).toBeUndefined();
+    expect(next.config.image).toBe('diyarduino.png');
+    expect(next.config).not.toBe(original.config);
+    expect(next.storage).not.toBe(original.storage);
+    expect(next.subject).not.toBe(original.subject);
   });
 
   it('falls back to the full email when the nickname is blank', () => {
