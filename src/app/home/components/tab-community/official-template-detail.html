@@ -61,6 +61,9 @@
           <img [src]="picture.path" [alt]="item.name + '案例'" [attr.width]="picture.width" [attr.height]="picture.height"
             loading="lazy" decoding="async" />
         </button>
+        @if (picture.caption) {
+          <p class="picture-caption">{{ picture.caption }}</p>
+        }
       }
     }
   </main>

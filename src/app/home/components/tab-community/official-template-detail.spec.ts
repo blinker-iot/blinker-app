@@ -70,7 +70,7 @@ describe('official template detail', () => {
     vi.unstubAllGlobals();
   });
 
-  it('renders three distinct actions before the actual screenshot and only mapped case images', async () => {
+  async function renderDetail(selected = item) {
     const f = setup();
     f.component.ngOnDestroy();
     await TestBed.configureTestingModule({
@@ -81,15 +81,35 @@ describe('official template detail', () => {
         { provide: DeviceConsoleService, useValue: f.consoles }, { provide: LegacyImportService, useValue: f.imports }],
     }).compileComponents();
     const fixture = TestBed.createComponent(OfficialTemplateDetailComponent);
-    fixture.componentRef.setInput('view', { item, opened: true });
+    fixture.componentRef.setInput('view', { item: selected, opened: true });
     fixture.detectChanges();
     const el = fixture.nativeElement as HTMLElement;
+    return { f, fixture, el };
+  }
+
+  it('renders three distinct actions before the actual screenshot and only mapped case images', async () => {
+    const { f, el } = await renderDetail();
     expect([...el.querySelectorAll('main > .actions button')].map(button => button.textContent?.trim()))
       .toEqual(['复制ZIPSON', '加载到设备列表', '加载到现成设备']);
     expect([...el.querySelectorAll('main img')].map(img => img.getAttribute('src')))
       .toEqual([item.screenshot.path, ...item.projectImages.map(image => image.path)]);
     expect(f.fetch).not.toHaveBeenCalled();
     expect(f.users.getAllInfo).not.toHaveBeenCalled();
+  });
+
+  it('shows the socket collage caption below its image only while that case is displayed', async () => {
+    const socket = officialTemplates.find(template => template.id === 'blinker-socket')!;
+    const { fixture, el } = await renderDetail(socket);
+    const captions = el.querySelectorAll('main .picture-caption');
+    expect(captions.length).toBe(1);
+    expect(captions[0].textContent?.trim()).toBe('案例拼图');
+    expect(captions[0].previousElementSibling?.querySelector('img')?.getAttribute('src'))
+      .toBe(socket.projectImages[0].path);
+
+    const strip = officialTemplates.find(template => template.id === 'blinker-strip')!;
+    fixture.componentRef.setInput('view', { item: strip, opened: true });
+    fixture.detectChanges();
+    expect(el.querySelector('.picture-caption')).toBeNull();
   });
 
   it('copies the selected ZIPSON independently of the two loading paths', async () => {

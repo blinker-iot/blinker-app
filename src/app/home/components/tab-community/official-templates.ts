@@ -6,6 +6,7 @@ interface Asset {
   readonly sha256: string;
   readonly width?: number;
   readonly height?: number;
+  readonly caption?: string;
 }
 export interface OfficialTemplate {
   readonly id: string;
