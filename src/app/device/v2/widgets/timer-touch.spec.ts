@@ -131,6 +131,56 @@ describe('Timer touch presentation preserves the existing range command boundary
     fixture.destroy();
   });
 
+  it.each([120, 300])('rejects a one-minute preset instead of rounding to another duration on step %i', step => {
+    const input = card();
+    input.field.step = step;
+    const t = running(input);
+    const choices = t.fixture.nativeElement.querySelectorAll('.tm-p') as NodeListOf<HTMLButtonElement>;
+    expect(choices[0].disabled).toBe(true);
+    choices[0].click();
+    t.timer.start(1);
+    expect(t.action).not.toHaveBeenCalled();
+
+    // An unrelated countdown must not inherit a rejected preset's duration.
+    t.update({ ...input, value: step, display: String(step) });
+    expect(t.timer.share).toBe(step / 7200);
+    (t.fixture.nativeElement.querySelector('.tm-x') as HTMLButtonElement).click();
+    expect(t.action).toHaveBeenCalledExactlyOnceWith({ kind: 'range', value: 0 });
+    t.fixture.destroy();
+  });
+
+  it('checks default presets against the current step and keeps exact choices available after a rebind', () => {
+    const input = card();
+    input.widget.options = {};
+    input.field.step = 3600;
+    const t = running(input);
+    const buttons = () => [...t.fixture.nativeElement.querySelectorAll('.tm-p')] as HTMLButtonElement[];
+    expect(buttons().map(button => button.disabled)).toEqual([true, true, false, false]);
+    buttons()[0].click();
+    t.timer.start(15);
+    expect(t.action).not.toHaveBeenCalled();
+    buttons()[2].click();
+    expect(t.action).toHaveBeenCalledExactlyOnceWith({ kind: 'range', value: 3600 });
+
+    t.update({ ...input, field: { ...input.field, id: 2, step: 60 } });
+    expect(buttons()[0].disabled).toBe(false);
+    buttons()[0].click();
+    expect(t.action).toHaveBeenNthCalledWith(2, { kind: 'range', value: 900 });
+    t.fixture.destroy();
+  });
+
+  it('does not start or seed progress while control is unavailable', () => {
+    const t = running({ ...card(), controlAvailable: false });
+    const button = t.fixture.nativeElement.querySelector('.tm-p') as HTMLButtonElement;
+    expect(button.disabled).toBe(true);
+    button.click();
+    t.timer.start(1);
+    t.update({ ...card(60), controlAvailable: false });
+    expect(t.timer.share).toBe(60 / 7200);
+    expect(t.action).not.toHaveBeenCalled();
+    t.fixture.destroy();
+  });
+
   it('keeps the default preset selection and endpoint maximum clamp', () => {
     const fixture = TestBed.createComponent(TimerWidgetComponent);
     const input = card();

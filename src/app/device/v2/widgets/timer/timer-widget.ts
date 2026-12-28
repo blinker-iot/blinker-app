@@ -4,7 +4,7 @@ import { parseList } from '../../../../core/device-v2/page-widget';
 import { UiIconComponent } from '../icon/ui-icon';
 import { ValueTransitionDirective } from '../value-transition.directive';
 import { RangeWidgetBase } from '../range-base';
-import { arcPath, duration, numeric } from '../widget-kit';
+import { arcPath, duration, numeric, numericDraft } from '../widget-kit';
 
 const DEFAULT_PRESETS = '15,30,60,120';
 
@@ -82,9 +82,20 @@ export class TimerWidgetComponent extends RangeWidgetBase implements OnInit, OnC
     this.now.set(this.reportedAt);
   }
 
+  presetSeconds(minutes: number): number | undefined {
+    const { field } = this.card;
+    if (this.rangeBlocked || !field.writable || field.role !== 'property' || !Number.isFinite(minutes)) return;
+    const seconds = Math.min(this.max, minutes * 60);
+    if (seconds <= 0 || seconds === this.min) return;
+    // Keep the maximum clamp, but never snap a preset to another duration or cancel.
+    return numericDraft(field.step == null ? { ...field, step: this.step } : field, String(seconds));
+  }
+
   start(minutes: number): void {
-    this.total = Math.min(this.max, minutes * 60);
-    this.commit(this.total);
+    const seconds = this.presetSeconds(minutes);
+    if (seconds === undefined) return;
+    this.total = seconds;
+    this.commit(seconds);
   }
 
   cancel(): void {
