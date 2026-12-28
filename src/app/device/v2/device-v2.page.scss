@@ -70,6 +70,22 @@ ion-back-button[originalBack] { display: block; --color: var(--legacy-header); }
   text-decoration: none;
 }
 
+ion-modal.debug-readout {
+  --width: min(420px, calc(100% - 28px));
+  --height: min(320px, calc(100% - 48px));
+  --border-radius: 22px;
+  --background: var(--blinker-surface);
+
+  pre {
+    margin: 0;
+    padding: 16px;
+    overflow: auto;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    color: var(--blinker-text-primary);
+  }
+}
+
 // The document owns its spacing and scrolling. The host only reserves chrome.
 .v2-content.custom-panel-view {
   --section-main-max-width: none;

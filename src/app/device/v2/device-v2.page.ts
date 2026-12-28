@@ -28,7 +28,9 @@ import {
   OnDestroy,
   OnInit,
   SimpleChanges,
+  TemplateRef,
   ViewChild,
+  ViewContainerRef,
 } from '@angular/core';
 
 import { RouterModule } from '@angular/router';
@@ -39,6 +41,7 @@ import {
   IonButtons,
   IonContent,
   IonHeader,
+  IonModal,
   IonRouterLink,
   IonSpinner,
   IonTitle,
@@ -159,6 +162,7 @@ function emptySnapshot(): DeviceUiSnapshot {
     IonButtons,
     IonContent,
     IonHeader,
+    IonModal,
     IonRouterLink,
     IonSpinner,
     IonTitle,
@@ -175,8 +179,10 @@ function emptySnapshot(): DeviceUiSnapshot {
 })
 
 export class DeviceV2Page implements OnInit, OnChanges, OnDestroy {
+  @ViewChild('headerActions', { static: true }) headerActions?: TemplateRef<unknown>;
   @ViewChild(PanelEditorPage) panelEditor?: PanelEditorPage;
   @ViewChild(ImportedLayoutComponent) originalEditor?: ImportedLayoutComponent;
+  @ViewChild(ImportedLayoutComponent, { read: ViewContainerRef }) private originalHost?: ViewContainerRef;
   @Output() panelEditChanged = new EventEmitter<void>();
   @Output() themePickerRequested = new EventEmitter<void>();
   panelEditSession?: EmbeddedPanelSession;
@@ -377,6 +383,49 @@ export class DeviceV2Page implements OnInit, OnChanges, OnDestroy {
     if (!this.telemetryActive || !this.snapshot.manifestAccepted || this.snapshot.fromCache) return fields;
     return originalReadings(fields, key => this.telemetryFields.get(key)?.value);
   }
+
+  protected debugOpen = false;
+  // The layout may retain a previous panel across a disconnect or a cached
+  // schema emission. Only a live State observation can enable this readout.
+  private liveDebugState = false;
+
+  protected get debugField(): DeviceUiEndpoint | undefined {
+    const config = this.device.config;
+    if (!this.liveDebugState || !this.connectionReady || this.destroyed || !this.host.authenticated
+      || this.historySession !== this.host.sessionVersion || !this.logicalDeviceId || !this.snapshot.manifestFingerprint
+      || config.mode !== 'bbp2' || config.isShared !== false || config.isPreview || config.disabled
+      || config.hiddenEndpointKeys?.includes('debug') || this.customMode || this.panelEditSession
+      || this.editingOriginal || this.openingOriginal || this.legacyRecord?.previewOnly
+      || this.legacyRecord?.snapshot.disabled || this.savedCanvasReadOnly) return;
+
+    // The keyed map collapses duplicates. Reject ambiguous declarations.
+    const matches = this.snapshot.endpoints.filter(field => field.key === 'debug');
+    const field = matches[0];
+    return matches.length === 1 && field.role === 'property' && field.valueType === 'text'
+      && field.manifestKind === DeviceV2EndpointKind.Property && field.manifestType === DeviceV2ValueType.Text
+      && field.readable === true && field.writable === false ? field : undefined;
+  }
+
+  protected openDebugData(): void {
+    if (!this.debugField) return;
+    this.originalEditor?.closeSettings();
+    // The projected action belongs to this page. Its click doesn't mark
+    // the OnPush layout that owns the menu for a refresh.
+    this.originalHost?.injector.get(ChangeDetectorRef).markForCheck();
+    this.debugOpen = true;
+  }
+
+  protected get debugText(): string {
+    const value = this.debugOpen && this.debugField?.value;
+    if (typeof value !== 'string' || value.length > 4096) return '';
+    // Legacy unmatchedPrint emits name=value. Do not surface a hidden key
+    // or an explicitly labelled credential inside that text either.
+    const separator = value.indexOf('=');
+    if (separator > 0 && this.device.config.hiddenEndpointKeys?.includes(value.slice(0, separator).trim())) return '';
+    if (/(?:^|[\s,;{&?"'])(?:[_$][\w.-]*|(?:api|app|auth|device|private|public|session|access|secret)?[-_]?key|[\w.-]*(?:credentials?|password|passwd|secret|token|authorization))["']?\s*[:=]/i.test(value)) return '';
+    return value;
+  }
+
   get canOpenBlankOriginal(): boolean {
     // A previously saved local board must remain reachable before the manifest arrives.
     return this.nativeOriginalAllowed || (this.mayEditLinkedDevice && !!this.legacyRecord && !this.hasOriginal && !hasLegacyLayout(this.legacyRecord));
@@ -1088,16 +1137,16 @@ export class DeviceV2Page implements OnInit, OnChanges, OnDestroy {
     this.useModern = this.legacyThemes?.readNative(nextId) !== 'legacy';
     this.creatingOriginal = !this.useModern;
     if (!nextId) return;
-    if (this.previews && cloudConsole(this.device)) {
-      // A session can end before the pending console GET settles. Token renewal
-      // in the same session is not an account change.
-      this.deviceSubscriptions.add(this.host.sessionChanges?.subscribe(() => {
-        if ((this.previewFallback === 'opening' || this.previewFallback === 'last')
-          && (!this.host.authenticated || this.historySession !== this.host.sessionVersion)) {
-          this.applySnapshot({ ...emptySnapshot(), accessInvalidated: true });
-        }
-      }));
-    }
+    // Token renewal in the same session is not an account change.
+    this.deviceSubscriptions.add(this.host.sessionChanges?.subscribe(() => {
+      if (this.host.authenticated && this.historySession === this.host.sessionVersion) return;
+      this.debugOpen = false;
+      this.requestRender();
+      if (this.previews && cloudConsole(this.device)
+        && (this.previewFallback === 'opening' || this.previewFallback === 'last')) {
+        this.applySnapshot({ ...emptySnapshot(), accessInvalidated: true });
+      }
+    }));
     if (this.host.authenticated && !this.device.config.isShared && this.legacyImports) {
       const session = this.host.sessionVersion;
       this.linkedSession = session;
@@ -1156,6 +1205,7 @@ export class DeviceV2Page implements OnInit, OnChanges, OnDestroy {
     try {
       this.deviceSubscriptions.add(this.deviceUi.watchConnection(nextId).subscribe(state => {
         if (this.accountState === 'ready' && state !== 'ready') {
+          this.liveDebugState = false;
           this.holdEpoch += 1;
           this.retireCommandRoute();
         }
@@ -1191,8 +1241,13 @@ export class DeviceV2Page implements OnInit, OnChanges, OnDestroy {
       ));
 
       this.deviceSubscriptions.add(this.deviceUi.watchState(nextId).subscribe({
-        next: snapshot => this.applySnapshot(snapshot),
+        next: snapshot => {
+          this.liveDebugState = snapshot.stateFresh && !snapshot.fromCache;
+          this.applySnapshot(snapshot);
+          if (!this.liveDebugState) this.requestRender();
+        },
         error: error => {
+          this.liveDebugState = false;
           this.error = this.messageOf(error, '设备状态读取失败');
 
           this.requestRender();
@@ -1746,6 +1801,7 @@ export class DeviceV2Page implements OnInit, OnChanges, OnDestroy {
       this.holdEpoch += 1;
       this.retireCommandRoute();
       this.synchronized = false;
+      this.liveDebugState = false;
 
       this.requestRender();
     });
@@ -1793,6 +1849,9 @@ export class DeviceV2Page implements OnInit, OnChanges, OnDestroy {
   }
 
   private cancelSynchronization(): void {
+    if (this.debugOpen) this.requestRender();
+    this.debugOpen = false;
+    this.liveDebugState = false;
     this.stopWaitingTimer();
     this.slowConnection = false;
     this.storedReadEpoch++;

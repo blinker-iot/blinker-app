@@ -1,11 +1,13 @@
-import { ChangeDetectionStrategy, Component, signal } from '@angular/core';
+import { ChangeDetectionStrategy, Component, ContentChild, EventEmitter, Input, Output, signal, TemplateRef } from '@angular/core';
+import { NgTemplateOutlet } from '@angular/common';
 import { TestBed } from '@angular/core/testing';
 import { By } from '@angular/platform-browser';
-import { provideRouter } from '@angular/router';
-import { provideIonicAngular } from '@ionic/angular/standalone';
+import { provideRouter, Router } from '@angular/router';
+import { IonButtons, IonModal, provideIonicAngular } from '@ionic/angular/standalone';
 import { BehaviorSubject, Subject, of, throwError } from 'rxjs';
 import { HttpClient, HttpErrorResponse } from '@angular/common/http';
-import { DeviceUiConnectivitySnapshot, DeviceUiPort, DeviceUiSnapshot } from '../../core/device-v2/device-ui.port';
+import { DeviceUiConnectivitySnapshot, DeviceUiEndpoint, DeviceUiPort, DeviceUiSnapshot } from '../../core/device-v2/device-ui.port';
+import { DeviceV2EndpointKind, DeviceV2ValueType } from '../../core/protocol/device-v2';
 import { BlinkerDevice } from '../../core/model/device.model';
 import { DeviceV2PageLayoutService } from '../../core/services/device-v2-page-layout.service';
 import { DeviceConsoleService } from '../../core/services/device-console.service';
@@ -21,16 +23,165 @@ import { clientTimings } from '../../core/device-v2/client-timings';
 
 // Retain the production child/render lifecycle, with an OnPush parent reading
 // its label exactly as the dynamic DevicePage header does. No device/network I/O.
-@Component({ imports: [DeviceV2Page], changeDetection: ChangeDetectionStrategy.OnPush,
-  template: '<span class="shell-state">{{ child()?.stateLabel }}</span><app-device-v2-page [device]="device" [embedded]="true" />' })
+@Component({ imports: [DeviceV2Page, NgTemplateOutlet, IonButtons], changeDetection: ChangeDetectionStrategy.OnPush,
+  template: `<span class="shell-state">{{ child()?.stateLabel }}</span>
+    @if (!child()?.showOriginal) {
+      <ion-buttons slot="end" class="shell-actions"><ng-container [ngTemplateOutlet]="child()?.headerActions ?? null" /></ion-buttons>
+    }
+    <app-device-v2-page [device]="device" [embedded]="true" />` })
 class EmbeddedDeviceHost {
   readonly child = signal<DeviceV2Page | undefined>(undefined);
   device = { deviceName: 'test-device', config: { mode: 'bbp2', customName: '测试设备' },
     data: {}, subject: new Subject() } as BlinkerDevice;
 }
 
+// Only replace Ionic's overlay portal. The page and projected menus use their real templates.
+@Component({
+  // eslint-disable-next-line @angular-eslint/component-selector -- match the Ionic element
+  selector: 'ion-modal', imports: [NgTemplateOutlet],
+  template: '@if (isOpen) { <ng-container [ngTemplateOutlet]="body" /> }',
+})
+class ReadoutModal {
+  @Input() isOpen = false;
+  @Output() didDismiss = new EventEmitter<void>();
+  @ContentChild(TemplateRef) body!: TemplateRef<unknown>;
+}
+
 describe('embedded DeviceV2 asynchronous status rendering', () => {
   afterEach(() => TestBed.resetTestingModule());
+
+  async function openReadout(theme: 'legacy' | 'modern') {
+    const record = { logicalDeviceId: 'test-device', sourceCollection: 'devices', sourceId: 'd'.repeat(24),
+      snapshot: { displayName: '灯', layout: { format: 'layouter', data: { dashboard: [
+        { type: 'tex', key: 'label', t0: '客厅', x: 0, y: 0, cols: 4, rows: 1, lstyle: 1 },
+      ] } } } };
+    const field: DeviceUiEndpoint = { id: 1, key: 'debug', role: 'property', valueType: 'text',
+      manifestKind: DeviceV2EndpointKind.Property, manifestType: DeviceV2ValueType.Text,
+      readable: true, writable: false, notifies: true, value: '光照=0' };
+    const live: DeviceUiSnapshot = { manifestRevision: 1, manifestFingerprint: 'ab'.repeat(32),
+      manifestAccepted: true, stateRevision: 1, stateFresh: true, endpoints: [field,
+        { ...field, id: 2, key: 'other', value: 'unrelated' }] };
+    const state = new BehaviorSubject(live);
+    const connection = new BehaviorSubject('ready');
+    const host = { authenticated: true, sessionVersion: 1, sessionChanges: new Subject<void>() };
+    const save = vi.fn(), close = vi.fn();
+    const cards: Record<string, BlinkerDevice> = {};
+    const port = { appActive: new BehaviorSubject(true), isBleDirect: () => true,
+      watchConnection: () => connection, watchConnectivity: () => new Subject(),
+      watchState: vi.fn(() => state), watchEvents: () => new Subject(), sendCommand: vi.fn(),
+      openConnection: vi.fn((_id: string, signal: AbortSignal) => ({
+        signal, ready: Promise.resolve(), closed: new Promise<void>(() => {}), close,
+      })) };
+    await TestBed.configureTestingModule({ imports: [EmbeddedDeviceHost], providers: [
+      provideRouter([]), provideIonicAngular({ animated: false }), { provide: DeviceUiPort, useValue: port },
+      { provide: DeviceV2PageLayoutService, useValue: { get: async () => null, saveCandidate: save } },
+      { provide: DeviceConsoleService, useValue: { save } },
+      { provide: DataService, useValue: { auth: { uuid: 'readout-owner' }, sessionEpoch: 1,
+        device: { list: [record.logicalDeviceId], dict: cards }, getDevice: DataService.prototype.getDevice,
+        authDataChanged: new Subject<void>(), deviceDataLoader: new Subject<void>() } },
+      { provide: LegacyImportService, useValue: { linkedLayout: () => of(record) } },
+      { provide: LegacyDeviceThemeService, useValue: { readNative: () => theme, read: () => theme, save } },
+      { provide: DEVICE_CONSOLE_HOST, useValue: host },
+    ] }).overrideComponent(DeviceV2Page, { remove: { imports: [IonModal] }, add: { imports: [ReadoutModal] } })
+      .compileComponents();
+    const fixture = TestBed.createComponent(EmbeddedDeviceHost);
+    const device = fixture.componentInstance.device;
+    Object.assign(device.config, { isShared: false, component: 'DeviceV2' });
+    cards[device.deviceName] = device;
+    fixture.autoDetectChanges();
+    const root: HTMLElement = fixture.nativeElement;
+    const page: DeviceV2Page = fixture.debugElement.query(By.directive(DeviceV2Page)).componentInstance;
+    fixture.componentInstance.child.set(page);
+    const trigger = () => theme === 'legacy'
+      ? Array.from(root.querySelectorAll<HTMLButtonElement>('.original-menu button')).find(b => b.textContent.trim() === '查看调试数据')
+      : root.querySelector<HTMLElement>('.shell-actions ion-button[title="查看调试数据"]');
+    if (theme === 'legacy') {
+      await vi.waitFor(() => expect(root.querySelector('.more')).toBeTruthy());
+      root.querySelector<HTMLButtonElement>('.more')!.click();
+    }
+    await vi.waitFor(() => {
+      const button = trigger();
+      expect(button).toBeTruthy();
+      if (theme === 'modern') {
+        expect(page.headerActions).toBeTruthy();
+        // Ionic transfers aria-label to the native shadow button during hydration.
+        const native = button?.shadowRoot?.querySelector('button');
+        expect(native?.getAttribute('aria-label') ?? button?.getAttribute('aria-label')).toBe('查看调试数据');
+      }
+    });
+    const navigate = vi.spyOn(TestBed.inject(Router), 'navigateByUrl');
+    const before = port.openConnection.mock.calls.length;
+    const readout = () => root.querySelector('ion-modal.debug-readout pre');
+    trigger()!.click();
+    await vi.waitFor(() => expect(readout()?.textContent).toBe('光照=0'));
+    if (theme === 'legacy') expect(page.originalEditor?.menuOpen).toBe(false);
+    expect(root.querySelector('.original-menu')).toBeNull();
+    return { fixture, root, device, field, live, state, connection, host, port, readout, trigger, before, navigate, save, close };
+  }
+
+  it.each(['legacy', 'modern'] as const)('reads live debug in place on the %s layout without a monitor widget', async theme => {
+    const { fixture, root, device, field, live, state, port, readout, before, navigate, save, close } = await openReadout(theme);
+    const message = '温度=<b>23</b>\n下一行';
+    state.next({ ...live, stateRevision: 2, endpoints: [{ ...field, value: message }] });
+    await vi.waitFor(() => expect(readout()?.textContent).toBe(message));
+    expect(readout()!.children).toHaveLength(0);
+    root.querySelector<HTMLElement>('ion-modal.debug-readout ion-button')!.click();
+    await vi.waitFor(() => expect(readout()).toBeNull());
+    expect(root.querySelector(theme === 'legacy' ? '[data-key="label"]' : 'app-page-layout-panel')).toBeTruthy();
+    expect(device.config.component).toBe('DeviceV2');
+    expect(port.openConnection).toHaveBeenCalledTimes(before);
+    expect(port.watchState).toHaveBeenCalledOnce();
+    for (const action of [save, close, navigate, port.sendCommand]) expect(action).not.toHaveBeenCalled();
+    fixture.destroy();
+  });
+
+  it('clears unavailable, ambiguous, private and non-text values without falling back to old State', async () => {
+    const { fixture, field, live, state, connection, device, readout, trigger } = await openReadout('modern');
+    const empty = () => expect(readout()?.textContent).toBe('暂无调试数据');
+    const rejected: DeviceUiEndpoint[][] = [
+      [], [field, { ...field, id: 2 }], [{ ...field, readable: false }], [{ ...field, writable: true }],
+      [{ ...field, key: 'credential' }], [{ ...field, role: 'event' }], [{ ...field, manifestKind: undefined }],
+      [{ ...field, valueType: 'bytes' }], [{ ...field, manifestType: DeviceV2ValueType.Bytes }],
+      [{ ...field, value: 42 }], [{ ...field, value: 'deviceKey=fixture' }], [{ ...field, value: '_internal=fixture' }],
+    ];
+    for (const endpoints of rejected) {
+      state.next({ ...live, endpoints });
+      await vi.waitFor(empty);
+      state.next(live);
+      await vi.waitFor(() => expect(readout()?.textContent).toBe('光照=0'));
+    }
+    device.subject.next({ key: 'hiddenEndpointKeys', value: ['debug'] });
+    await vi.waitFor(empty);
+    expect(trigger()).toBeNull();
+    device.subject.next({ key: 'hiddenEndpointKeys', value: [] });
+    await vi.waitFor(() => expect(readout()?.textContent).toBe('光照=0'));
+    state.next({ ...live, fromCache: true, stateFresh: false });
+    await vi.waitFor(empty);
+    state.next(live);
+    await vi.waitFor(() => expect(readout()?.textContent).toBe('光照=0'));
+    connection.next('retrying');
+    await vi.waitFor(empty);
+    connection.next('ready');
+    await fixture.whenStable();
+    empty();
+    state.next(live);
+    await vi.waitFor(() => expect(readout()?.textContent).toBe('光照=0'));
+    state.next({ ...live, accessInvalidated: true });
+    state.next(live);
+    await vi.waitFor(() => expect(readout()).toBeNull());
+    expect(trigger()).toBeNull();
+    fixture.destroy();
+  });
+
+  it('closes the readout on session replacement even without a cloud console', async () => {
+    const { fixture, host, state, live, readout, trigger } = await openReadout('modern');
+    host.sessionVersion++;
+    host.sessionChanges.next();
+    state.next(live);
+    await vi.waitFor(() => expect(readout()).toBeNull());
+    expect(trigger()).toBeNull();
+    fixture.destroy();
+  });
 
   it('keeps live readings and sizes consistent across original preview, editor and saved board', { timeout: 20000 }, async () => {
     const record = { logicalDeviceId: 'test-device', sourceCollection: 'devices', sourceId: 'f'.repeat(24),
