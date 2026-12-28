@@ -1,4 +1,4 @@
-import { linkedPanelMode, savePanelMode } from './theme-link';
+import { linkedPanelMode, savePanelMode, themeLinkEnabled } from './theme-link';
 import { Injectable } from '@angular/core';
 import { API } from '../../configs/api.config';
 import { getServiceRegion } from '../../configs/service-region.config';
@@ -56,17 +56,22 @@ export class LegacyDeviceThemeService {
     }
   }
 
-  /** One user action, one scoped set of source keys. A quota error must not leave a half-themed batch. */
+  /** Linked imports use the account palette. Only independent imports persist per-source choices. */
   saveBatch(sources: readonly LegacySource[], theme: LegacyDeviceTheme, applyHome: () => boolean): boolean {
     if (!this.data.auth?.accessToken || !sources.length || (theme !== 'legacy' && theme !== 'modern')) return false;
     const before = new Map<string, string | null>();
     const writes: string[] = [];
     try {
+      const keys = new Set<string>();
       for (const source of sources) {
         const key = this.key(source);
-        if (!key || before.has(key)) return false;
-        before.set(key, localStorage.getItem(key));
+        if (!key || keys.has(key)) return false;
+        keys.add(key);
       }
+      const linked = themeLinkEnabled(this.data);
+      if (linked === undefined) return false;
+      if (linked) return applyHome();
+      for (const key of keys) before.set(key, localStorage.getItem(key));
       for (const [key, old] of before) {
         if (old === theme) continue;
         writes.push(key);

@@ -45,20 +45,26 @@ function readLink(key: string): LinkPreference {
   return { theme: 'on' };
 }
 
-function preference(data: DataService): LinkPreference {
+function preference(data: DataService): LinkPreference | undefined {
   try {
     const key = keyFor(data);
-    return key ? readLink(key) : { theme: 'off' };
-  } catch { return { theme: 'off' }; }
+    return key ? readLink(key) : undefined;
+  } catch { return undefined; }
+}
+
+// Only an explicit 'off' authorizes an import to replace individual preferences.
+export function themeLinkEnabled(data: DataService): boolean | undefined {
+  const theme = preference(data)?.theme;
+  return theme === undefined ? undefined : theme !== 'off';
 }
 
 export function linkedDeviceDefault(data: DataService): LinkedDeviceTheme | undefined {
-  const value = preference(data).theme;
+  const value = preference(data)?.theme;
   return isTheme(value) ? value : undefined;
 }
 
 export function linkedPanelMode(data: DataService, panelKey: string): LegacyDeviceTheme | undefined {
-  const { theme, exceptions } = preference(data);
+  const { theme, exceptions } = preference(data) ?? {};
   if (!isTheme(theme)) return;
   const opposite = exceptions?.includes(panelKey) ?? false;
   return (theme === 'legacy') !== opposite ? 'legacy' : 'modern';
@@ -87,7 +93,7 @@ export class ThemeLinkService {
   available(): boolean {
     try { return !!keyFor(this.data); } catch { return false; }
   }
-  enabled(): boolean { return preference(this.data).theme !== 'off'; }
+  enabled(): boolean { return themeLinkEnabled(this.data) === true; }
   deviceDefault(): LinkedDeviceTheme | undefined { return linkedDeviceDefault(this.data); }
 
   setEnabled(value: boolean): boolean {
@@ -112,9 +118,11 @@ export class ThemeLinkService {
   // The wizard describes the scope before applying. In independent mode
   // only the home and the sources saved by the wizard are affected.
   applyImport(style: 'legacy' | 'modern'): boolean {
-    if (!this.available() || (style !== 'legacy' && style !== 'modern')) return false;
+    if (style !== 'legacy' && style !== 'modern') return false;
+    const linked = themeLinkEnabled(this.data);
+    if (linked === undefined) return false;
     const theme = style === 'legacy' ? 'legacy' : 'natural';
-    return this.applyHome(theme, this.enabled());
+    return this.applyHome(theme, linked);
   }
 
   private applyHome(theme: LinkedDeviceTheme, linked: boolean): boolean {

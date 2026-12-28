@@ -1,7 +1,9 @@
+import { Injector } from '@angular/core';
 import { getServiceRegion, setServiceRegion } from '../../configs/service-region.config';
 import type { LegacyImportRecord, LegacySource } from '../model/legacy-import.model';
 import type { DataService } from './data.service';
 import { LegacyDeviceThemeService } from './legacy-device-theme.service';
+import { ThemeLinkService } from './theme-link';
 import { originalDraftKey, originalLinkedBlankDraftKey, originalPendingDraftKey, storeOriginalDraft } from '../../device/imported-layout/original-draft';
 
 describe('LegacyDeviceThemeService', () => {
@@ -14,6 +16,10 @@ describe('LegacyDeviceThemeService', () => {
   };
   const data = { auth: { uuid: 'account-a', accessToken: 'private-test' } as { uuid: string; accessToken: string } | null };
   const service = () => new LegacyDeviceThemeService(data as unknown as DataService);
+  function independentMode(): void {
+    const link = new ThemeLinkService(data as unknown as DataService, Injector.NULL);
+    expect(link.setEnabled(false)).toBe(true);
+  }
 
   beforeEach(() => {
     data.auth = { uuid: 'account-a', accessToken: 'private-test' };
@@ -22,27 +28,32 @@ describe('LegacyDeviceThemeService', () => {
   });
   afterEach(() => vi.unstubAllGlobals());
 
-  it('saves 100 distinct sources and recreates their selection without a global default', () => {
+  it('saves 100 distinct sources and recreates their selection with linking off', () => {
+    independentMode();
+    const initialSize = values.size;
     const sources = Array.from({ length: 100 }, (_, n) => ({ ...source, sourceId: (n + 1).toString(16).padStart(24, '0') }));
     const home = vi.fn(() => true);
     expect(service().saveBatch(sources, 'modern', home)).toBe(true);
     expect(home).toHaveBeenCalledTimes(1);
     expect(sources.every(row => service().read(row) === 'modern')).toBe(true);
-    expect(values.size).toBe(100);
+    expect(values.size - initialSize).toBe(100);
   });
 
   it('rejects duplicate sources before writes but keeps the same ID in different collections independent', () => {
+    independentMode();
+    const before = new Map(values);
     const home = vi.fn(() => true);
     expect(service().saveBatch([source, { ...source }], 'modern', home)).toBe(false);
-    expect(values.size).toBe(0); expect(home).not.toHaveBeenCalled();
+    expect(values).toEqual(before); expect(home).not.toHaveBeenCalled();
     const other = { ...source, sourceCollection: 'diy_devices' as const };
     expect(service().saveBatch([source, other], 'modern', home)).toBe(true);
-    expect(values.size).toBe(2);
+    expect(values.size - before.size).toBe(2);
     expect(service().save(source, 'legacy')).toBe(true);
     expect(service().read(other)).toBe('modern');
   });
 
   it.each(['throw', 'ignored', 'home'] as const)('rolls back both existing and absent keys after %s failure', failure => {
+    independentMode();
     const second = { ...source, sourceId: 'b'.repeat(24) };
     const third = { ...source, sourceId: 'c'.repeat(24) };
     expect(service().save(source, 'legacy')).toBe(true);
@@ -73,6 +84,7 @@ describe('LegacyDeviceThemeService', () => {
   });
 
   it('isolates batch choices from a different account and region', () => {
+    independentMode();
     expect(service().saveBatch([source], 'modern', () => true)).toBe(true);
     data.auth!.uuid = 'account-b'; expect(service().read(source)).toBe('legacy');
     data.auth!.uuid = 'account-a';
