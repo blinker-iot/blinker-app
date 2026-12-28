@@ -1,5 +1,5 @@
 import { DatePipe } from '@angular/common';
-import { AfterViewChecked, ChangeDetectionStrategy, Component, DoCheck, ElementRef, Injector, NgZone, OnDestroy, OnInit, signal, ViewChild } from '@angular/core';
+import { afterNextRender, AfterRenderRef, AfterViewChecked, ChangeDetectionStrategy, ChangeDetectorRef, Component, DoCheck, ElementRef, Injector, NgZone, OnDestroy, OnInit, signal, ViewChild } from '@angular/core';
 import { ActivatedRoute, Router, RouterModule } from '@angular/router';
 
 import {
@@ -164,6 +164,9 @@ export class MessagePage implements OnInit, DoCheck, AfterViewChecked, OnDestroy
   private rowObserver?: IntersectionObserver;
   private observedRows?: readonly MessageItem[];
   private visibilityTimer?: ReturnType<typeof setTimeout>;
+  private stopCoverWatch?: () => void;
+  private rowRefresh?: Subscription;
+  private rowRender?: AfterRenderRef;
   private returnRow?: { epoch: number; category: MessageService['categoryFilter']; id: string; nextId?: string; top: number };
 
   // The loading card temporarily collapses the Ionic scroll area. Restore by
@@ -399,12 +402,66 @@ export class MessagePage implements OnInit, DoCheck, AfterViewChecked, OnDestroy
     this.watchRows();
   }
 
+  // A foreground refresh can replace every row while Ionic retains the list.
+  // Never pair freshly returned messages with the previous render's elements.
+  private refreshRowWatch(): void {
+    const list = this.inboxElement;
+    if (!this.injector || !list || !this.entered || !this.visible || !this.foreground || this.destroyed ||
+      this.detailItem || this.openingLinkedDetail || this.observedRows === this.messages) return;
+    const rows = this.messages;
+    const epoch = this.messageService.sessionEpoch;
+    this.stopWatchingRows();
+    const render = afterNextRender(() => {
+      if (this.rowRender !== render) return;
+      this.rowRender = undefined;
+      if (this.inboxElement !== list || epoch !== this.messageService.sessionEpoch || this.messages !== rows) return;
+      this.watchRows();
+    }, { injector: this.injector });
+    this.rowRender = render;
+    this.injector.get(ChangeDetectorRef).markForCheck();
+  }
+
   private stopWatchingRows(): void {
+    this.rowRender?.destroy();
+    this.rowRender = undefined;
     this.rowObserver?.disconnect();
     this.rowObserver = undefined;
     this.observedRows = undefined;
+    this.stopCoverWatch?.();
     clearTimeout(this.visibilityTimer);
     this.visibilityTimer = undefined;
+  }
+
+  // Removing a fixed overlay does not change any intersection ratio. Watch
+  // only the elements blocking row centres and their direct ancestry.
+  private watchCovers(blockers: Set<Element>, settle: () => void): void {
+    if (!blockers.size || typeof MutationObserver === 'undefined') return;
+    const chain = new Set<Element>();
+    for (const blocker of blockers) {
+      for (let el: Element | null = blocker; el && !chain.has(el); el = el.parentElement) {
+        chain.add(el);
+      }
+    }
+    const changes = new MutationObserver(records => {
+      if (records.some(record => record.type === 'attributes'
+        || Array.from(record.removedNodes).some(node => chain.has(node as Element)))) settle();
+    });
+    const finished = (event: Event) => {
+      if (event.target === event.currentTarget) settle();
+    };
+    for (const el of chain) {
+      changes.observe(el, { childList: true, attributes: true, attributeFilter: ['class', 'style', 'hidden', 'open'] });
+      el.addEventListener('transitionend', finished);
+      el.addEventListener('animationend', finished);
+    }
+    this.stopCoverWatch = () => {
+      changes.disconnect();
+      for (const el of chain) {
+        el.removeEventListener('transitionend', finished);
+        el.removeEventListener('animationend', finished);
+      }
+      this.stopCoverWatch = undefined;
+    };
   }
 
   private watchRows(): void {
@@ -424,17 +481,18 @@ export class MessagePage implements OnInit, DoCheck, AfterViewChecked, OnDestroy
     const intersecting = new Set<Element>();
     // Require the viewport to settle on a row. Collapse initial intersections
     // into one storage write, including after a retained Ionic view returns.
-    const observer: IntersectionObserver = new IntersectionObserver(entries => {
+    const settle = () => {
       if (!current()) return;
-      for (const entry of entries) {
-        if (!targets.has(entry.target)) continue;
-        if (entry.isIntersecting && entry.intersectionRatio >= 0.5) intersecting.add(entry.target);
-        else intersecting.delete(entry.target);
-      }
       clearTimeout(this.visibilityTimer);
-      if (!intersecting.size) return;
+      if (!intersecting.size) {
+        this.stopCoverWatch?.();
+        return;
+      }
       this.visibilityTimer = setTimeout(() => {
         if (!current()) return;
+        this.visibilityTimer = undefined;
+        this.stopCoverWatch?.();
+        const blockers = new Set<Element>();
         const seen: MessageItem[] = [];
         for (const el of intersecting) {
           const row = targets.get(el);
@@ -442,14 +500,29 @@ export class MessagePage implements OnInit, DoCheck, AfterViewChecked, OnDestroy
           const box = el.getBoundingClientRect();
           if (box.width <= 0 || box.height <= 0) continue;
           // Fullscreen ion-content can pass behind the toolbar or an overlay.
-          if (document.elementFromPoint && !el.contains(document.elementFromPoint(
-            box.left + box.width / 2, box.top + box.height / 2))) continue;
+          if (document.elementFromPoint) {
+            const hit = document.elementFromPoint(box.left + box.width / 2, box.top + box.height / 2);
+            if (!el.contains(hit)) {
+              if (hit) blockers.add(hit);
+              continue;
+            }
+          }
           seen.push(row);
         }
+        this.watchCovers(blockers, settle);
         if (!seen.length) return;
         try { this.messageService.markVisible(seen, epoch); }
         catch { this.actionError = '未能在本机保存浏览状态，请稍后重试'; }
       }, 300);
+    };
+    const observer: IntersectionObserver = new IntersectionObserver(entries => {
+      if (!current()) return;
+      for (const entry of entries) {
+        if (!targets.has(entry.target)) continue;
+        if (entry.isIntersecting && entry.intersectionRatio >= 0.5) intersecting.add(entry.target);
+        else intersecting.delete(entry.target);
+      }
+      settle();
     }, { threshold: 0.5 });
     this.rowObserver = observer;
     list.querySelectorAll('.message-item').forEach((el, index) => {
@@ -471,6 +544,7 @@ export class MessagePage implements OnInit, DoCheck, AfterViewChecked, OnDestroy
       }
       next();
     });
+    this.rowRefresh = this.messageService.inboxRefreshed$?.subscribe(() => this.refreshRowWatch());
     this.visibilitySubscription = this.injector?.get(AppVisibilityService).active.subscribe(active => {
       this.foreground = active;
       if (active) {
@@ -596,6 +670,7 @@ export class MessagePage implements OnInit, DoCheck, AfterViewChecked, OnDestroy
     this.stopWatchingRows();
     this.backSubscription?.unsubscribe();
     this.visibilitySubscription?.unsubscribe();
+    this.rowRefresh?.unsubscribe();
     this.resetDetail();
     this.routeSubscription?.unsubscribe();
   }
