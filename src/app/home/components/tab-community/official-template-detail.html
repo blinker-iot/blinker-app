@@ -51,13 +51,13 @@
       </section>
     }
     <h2>界面预览</h2>
-    <button type="button" class="picture" aria-label="放大界面截图" (click)="enlarge.emit(item.screenshot.path)">
+    <button type="button" class="picture" aria-label="放大界面截图" [disabled]="busy()" (click)="enlargePicture(item.screenshot)">
       <img [src]="item.screenshot.path" [alt]="item.name + '界面截图'" loading="lazy" decoding="async" />
     </button>
     @if (item.projectImages.length) {
       <h2>官方案例</h2>
       @for (picture of item.projectImages; track picture.path) {
-        <button type="button" class="picture" aria-label="放大案例图" (click)="enlarge.emit(picture.path)">
+        <button type="button" class="picture" aria-label="放大案例图" [disabled]="busy()" (click)="enlargePicture(picture)">
           <img [src]="picture.path" [alt]="item.name + '案例'" [attr.width]="picture.width" [attr.height]="picture.height"
             loading="lazy" decoding="async" />
         </button>

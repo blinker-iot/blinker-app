@@ -1,7 +1,8 @@
 import { TestBed } from '@angular/core/testing';
-import { provideRouter } from '@angular/router';
+import { NavigationCancel, NavigationEnd, provideRouter, Router } from '@angular/router';
 import { provideIonicAngular } from '@ionic/angular/standalone';
 import { TranslateService, provideTranslateService } from '@ngx-translate/core';
+import { EMPTY, Subject } from 'rxjs';
 import { PROJECT_FEED, publicProjectCards } from './project-feed';
 import { TabCommunityComponent } from './tab-community';
 import { officialTemplates } from './official-templates';
@@ -44,9 +45,11 @@ const categories = [
 
 describe('discover local content filtering', () => {
   function component() {
+    // Direct construction only needs the tab's router event stream.
+    const router: Pick<Router, 'events'> = { events: EMPTY };
     return new TabCommunityComponent({
       instant: (key: string) => labels[key.replace(/^COMMUNITY\./, '')] ?? key,
-    } as TranslateService);
+    } as TranslateService, router as unknown as Router);
   }
 
   it.each(categories)('filters %s consistently across stories and products', (id, stories, products) => {
@@ -79,6 +82,179 @@ describe('discover local content filtering', () => {
     expect(page.searchKeyword).toBe('');
     expect(page.filteredCards).toHaveLength(1);
     expect(page.filteredProducts).toHaveLength(0);
+  });
+});
+
+describe('official template overlay ownership', () => {
+  function community() {
+    const events = new Subject<NavigationEnd | NavigationCancel>();
+    const page = new TabCommunityComponent({} as TranslateService, { events } as unknown as Router);
+    return { page, events };
+  }
+
+  function opened() {
+    const { page, events } = community();
+    page.openTemplate(officialTemplates[0]);
+    const dismiss = vi.fn(async () => true);
+    page.detailOverlay = { dismiss };
+    return { page, events, view: page.detail!, dismiss };
+  }
+
+  it('closes both sibling overlays on external navigation without relying on a tab leave callback', async () => {
+    const { page, events, view, dismiss } = opened();
+    const pictureDismiss = vi.fn(async () => true);
+    page.openPicture(view.item.projectImages[0].path, view);
+    const image = page.picture!;
+    expect(image.owner).toBe(view);
+    page.pictureOverlay = { dismiss: pictureDismiss };
+    events.next(new NavigationCancel(1, '/device/a', 'cancelled'));
+    expect(pictureDismiss).not.toHaveBeenCalled();
+    expect(dismiss).not.toHaveBeenCalled();
+    events.next(new NavigationEnd(2, '/outside', '/device/a'));
+    expect(image.opened).toBe(false);
+    expect(view.opened).toBe(false);
+    expect(pictureDismiss).toHaveBeenCalledTimes(1);
+    expect(dismiss).toHaveBeenCalledTimes(1);
+    await Promise.resolve();
+    expect(page.picture).toBeUndefined();
+    expect(page.detail).toBeUndefined();
+    expect(events.observed).toBe(false);
+  });
+
+  it.each(['navigation', 'leave', 'destroy'] as const)('retires the standalone poster on %s', async reason => {
+    const { page, events } = community();
+    page.openPicture(page.poster.path);
+    const image = page.picture!;
+    expect(image.path).toBe(page.poster.path);
+    expect(page.detail).toBeUndefined();
+    const dismiss = vi.fn(async () => true);
+    page.pictureOverlay = { dismiss };
+    events.next(new NavigationEnd(1, '/home/community', '/home/community#templates'));
+    expect(dismiss).not.toHaveBeenCalled();
+    if (reason === 'navigation') events.next(new NavigationEnd(2, '/home/device', '/home/device'));
+    if (reason === 'leave') page.ionViewWillLeave();
+    if (reason === 'destroy') page.ngOnDestroy();
+    expect(dismiss).toHaveBeenCalledTimes(1);
+    expect(image.opened).toBe(false);
+    await Promise.resolve();
+    expect(page.picture).toBeUndefined();
+    expect(events.observed).toBe(false);
+  });
+
+  it('ignores late events and resolution from an earlier opening of the same image', async () => {
+    const { page, view, events, dismiss } = opened();
+    const path = view.item.screenshot.path;
+    page.openPicture(path, view);
+    const first = page.picture!;
+    first.zoomed = true;
+    let finish!: (ok: boolean) => void;
+    page.pictureOverlay = { dismiss: () => new Promise<boolean>(resolve => { finish = resolve; }) };
+    const closing = page.closePicture(first);
+    page.pictureDismissed(first);
+    expect(page.detail).toBe(view);
+    expect(events.observed).toBe(true);
+    page.openPicture(path, view);
+    const next = page.picture!;
+    expect(next).not.toBe(first);
+    expect(next.zoomed).toBe(false);
+    const nextDismiss = vi.fn(async () => true);
+    page.pictureOverlay = { dismiss: nextDismiss };
+    finish(true);
+    await closing;
+    page.picturePresented(first);
+    page.pictureDismissed(first);
+    await page.closePicture(first);
+    expect(page.picture).toBe(next);
+    expect(next.opened).toBe(true);
+    expect(nextDismiss).not.toHaveBeenCalled();
+    expect(dismiss).not.toHaveBeenCalled();
+    await page.closeTemplate(view);
+    expect(nextDismiss).toHaveBeenCalledTimes(1);
+    expect(dismiss).toHaveBeenCalledTimes(1);
+    expect(events.observed).toBe(false);
+  });
+
+  it('cannot open a picture from a retired detail, an arbitrary path or a different template', async () => {
+    const { page, view } = opened();
+    page.openPicture(officialTemplates[1].screenshot.path, view);
+    page.openPicture(page.poster.path);
+    expect(page.picture).toBeUndefined();
+    await page.closeTemplate(view);
+    page.openPicture(view.item.screenshot.path, view);
+    page.openPicture('https://unrelated.example/image');
+    expect(page.picture).toBeUndefined();
+  });
+
+  it('dismisses only after a committed route change even if the tab receives no further view checks', async () => {
+    const { page, events, view, dismiss } = opened();
+    events.next(new NavigationCancel(1, '/guide/key', 'cancelled'));
+    events.next(new NavigationEnd(2, '/home/community', '/home/community?from=home'));
+    events.next(new NavigationEnd(3, '/home/community', '/home/community#templates'));
+    expect(view.opened).toBe(true);
+    expect(dismiss).not.toHaveBeenCalled();
+    events.next(new NavigationEnd(4, '/outside', '/home/device'));
+    expect(dismiss).toHaveBeenCalledTimes(1);
+    expect(view.opened).toBe(false);
+    await Promise.resolve();
+    expect(page.detail).toBeUndefined();
+    expect(events.observed).toBe(false);
+  });
+
+  it('coalesces simultaneous close signals and ignores a late dismissal from an earlier template', async () => {
+    const { page, events, view, dismiss } = opened();
+    let finish!: (ok: boolean) => void;
+    dismiss.mockImplementationOnce(() => new Promise<boolean>(resolve => { finish = resolve; }));
+    const closing = page.closeTemplate(view);
+    page.ionViewWillLeave();
+    events.next(new NavigationEnd(1, '/guide/key', '/guide/key'));
+    expect(view.opened).toBe(false);
+    expect(page.detail).toBe(view);
+    expect(dismiss).toHaveBeenCalledTimes(1);
+    page.templateDismissed(view);
+    page.ionViewWillEnter();
+    page.openTemplate(officialTemplates[1]);
+    const next = page.detail!;
+    const nextDismiss = vi.fn(async () => true);
+    page.detailOverlay = { dismiss: nextDismiss };
+    finish(true);
+    await closing;
+    page.templatePresented(view);
+    page.templateDismissed(view);
+    await page.closeTemplate(view);
+    expect(next.item).toBe(officialTemplates[1]);
+    expect(page.detail).toBe(next);
+    expect(next.opened).toBe(true);
+    expect(nextDismiss).not.toHaveBeenCalled();
+    page.ngOnDestroy();
+    expect(nextDismiss).toHaveBeenCalledTimes(1);
+    expect(events.observed).toBe(false);
+  });
+
+  it('dismisses a late first presentation only when the same view has already retired', async () => {
+    const { page, view, dismiss } = opened();
+    page.templatePresented(view);
+    expect(dismiss).not.toHaveBeenCalled();
+    dismiss.mockResolvedValueOnce(false);
+    page.ionViewWillLeave();
+    await Promise.resolve();
+    expect(page.detail).toBe(view);
+    expect(view.opened).toBe(false);
+    page.templatePresented(view);
+    await Promise.resolve();
+    expect(dismiss).toHaveBeenCalledTimes(2);
+    expect(page.detail).toBeUndefined();
+  });
+
+  it('does not claim a refused or rejected exit, and allows another explicit close', async () => {
+    const { page, view, dismiss } = opened();
+    dismiss.mockResolvedValueOnce(false).mockRejectedValueOnce(new Error('overlay'));
+    await page.closeTemplate(view);
+    expect(page.detail).toBe(view);
+    await page.closeTemplate(view);
+    expect(page.detail).toBe(view);
+    await page.closeTemplate(view);
+    expect(dismiss).toHaveBeenCalledTimes(3);
+    expect(page.detail).toBeUndefined();
   });
 });
 

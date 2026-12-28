@@ -1,7 +1,9 @@
 import { AfterViewChecked, ChangeDetectionStrategy, Component, ElementRef, OnDestroy, signal, ViewChild } from '@angular/core';
 import { FormsModule } from '@angular/forms';
+import { NavigationEnd, Router } from '@angular/router';
 import { IonButtons, IonContent, IonHeader, IonModal, IonTitle, IonToolbar } from '@ionic/angular/standalone';
 import { TranslatePipe, TranslateService } from '@ngx-translate/core';
+import type { Subscription } from 'rxjs';
 
 import {
   COMMUNITY_CATEGORIES, COMMUNITY_PRODUCTS, COMMUNITY_STORIES, CommunityCategoryId,
@@ -11,6 +13,10 @@ import {
 import { ProjectCard, ProjectNetworkError, readProjects } from './project-feed';
 import { officialPoster, officialTemplates, type OfficialTemplate } from './official-templates';
 import { OfficialTemplateDetailComponent } from './official-template-detail';
+
+type OverlayView = { opened: boolean; closing?: boolean };
+type TemplateView = OverlayView & { item: OfficialTemplate };
+type PictureView = OverlayView & { path: string; zoomed: boolean; owner?: TemplateView };
 
 @Component({
   selector: 'app-tab-community',
@@ -28,13 +34,15 @@ import { OfficialTemplateDetailComponent } from './official-template-detail';
 export class TabCommunityComponent implements AfterViewChecked, OnDestroy {
   @ViewChild(IonContent) private content?: IonContent;
   @ViewChild('categoryTabs') private categoryTabs?: ElementRef<HTMLElement>;
+  @ViewChild('detailOverlay') detailOverlay?: Pick<IonModal, 'dismiss'>;
+  @ViewChild('pictureOverlay') pictureOverlay?: Pick<IonModal, 'dismiss'>;
   readonly categories = COMMUNITY_CATEGORIES;
   readonly inspirationCards = COMMUNITY_STORIES;
   readonly products = COMMUNITY_PRODUCTS;
   readonly poster = officialPoster;
-  detail?: { item: OfficialTemplate; opened: boolean };
-  picture?: string;
-  zoomed = false;
+  detail?: TemplateView;
+  picture?: PictureView;
+  private overlayNavigation?: Subscription;
   private online = navigator.onLine !== false;
   private tabActive = true;
   private request?: AbortController;
@@ -97,16 +105,106 @@ export class TabCommunityComponent implements AfterViewChecked, OnDestroy {
   }
 
   openTemplate(item: OfficialTemplate): void {
-    if (this.tabActive && !this.detail) this.detail = { item, opened: true };
+    if (!this.tabActive || this.destroyed || this.detail || this.picture) return;
+    this.detail = { item, opened: true };
+    this.watchOverlayNavigation();
+  }
+
+  openPicture(path: string, owner?: TemplateView): void {
+    if (!this.tabActive || this.destroyed || this.picture || this.detail !== owner) return;
+    if (owner) {
+      if (!owner.opened || (owner.item.screenshot.path !== path &&
+        !owner.item.projectImages.some(image => image.path === path))) return;
+    } else if (!this.poster || path !== this.poster.path) return;
+    this.picture = { path, owner, opened: true, zoomed: false };
+    this.watchOverlayNavigation();
+  }
+
+  private watchOverlayNavigation(): void {
+    if (this.overlayNavigation) return;
+    // Leaving the entire tabs outlet can cache this tab without a child leave event.
+    // A cancelled navigation must leave the detail (and any saved result) available.
+    this.overlayNavigation = this.router.events.subscribe(event => {
+      if (event instanceof NavigationEnd && event.urlAfterRedirects.split(/[?#]/, 1)[0] !== '/home/community') {
+        this.closeOverlays();
+      }
+    });
+  }
+
+  private stopWatchingIfClosed(): void {
+    if (this.picture || this.detail) return;
+    this.overlayNavigation?.unsubscribe();
+    this.overlayNavigation = undefined;
+  }
+
+  templatePresented(view: TemplateView): void {
+    // Ionic defers the first present() to the next frame. A close before
+    // that frame can return false, followed by a real presentation.
+    if (!view.opened) void this.closeTemplate(view);
+  }
+
+  picturePresented(image: PictureView): void {
+    if (!image.opened) void this.closePicture(image);
+  }
+
+  closeTemplate(view: TemplateView): Promise<void> {
+    if (this.detail !== view) return Promise.resolve();
+    if (this.picture?.owner === view) void this.closePicture(this.picture);
+    return this.dismissOverlay(view, this.detailOverlay, () => this.templateDismissed(view));
+  }
+
+  closePicture(image: PictureView): Promise<void> {
+    if (this.picture !== image) return Promise.resolve();
+    return this.dismissOverlay(image, this.pictureOverlay, () => this.pictureDismissed(image));
+  }
+
+  private async dismissOverlay(view: OverlayView, modal: Pick<IonModal, 'dismiss'> | undefined,
+    done: () => void): Promise<void> {
+    if (view.closing) return;
+    view.opened = false;
+    if (!modal) {
+      // The tab left before Angular instantiated the inline modal.
+      done();
+      return;
+    }
+    view.closing = true;
+    try {
+      // A cached Ionic page no longer propagates input changes to its overlay.
+      // Only dismiss this view's modal, never an unrelated topmost overlay.
+      if (await modal.dismiss()) done();
+    } catch {
+      // Keep the close button usable if Ionic didn't complete the dismissal.
+    } finally {
+      view.closing = false;
+    }
+  }
+
+  templateDismissed(view: TemplateView): void {
+    if (this.detail !== view) return;
+    view.opened = false;
+    if (this.picture?.owner === view && this.picture.opened) void this.closePicture(this.picture);
+    this.detail = undefined;
+    this.stopWatchingIfClosed();
+  }
+
+  pictureDismissed(image: PictureView): void {
+    if (this.picture !== image) return;
+    image.opened = false;
+    this.picture = undefined;
+    this.stopWatchingIfClosed();
+  }
+
+  private closeOverlays(): void {
+    // The full-size picture is a sibling of the detail, not a nested Ionic modal.
+    if (this.detail) void this.closeTemplate(this.detail);
+    else if (this.picture) void this.closePicture(this.picture);
   }
 
   ionViewWillLeave(): void {
-    this.picture = undefined;
-    this.zoomed = false;
-    if (this.detail) this.detail.opened = false;
+    this.closeOverlays();
   }
 
-  constructor(private translate: TranslateService) {}
+  constructor(private translate: TranslateService, private readonly router: Router) {}
 
   ionViewWillEnter() {
     this.tabActive = true;
@@ -248,6 +346,7 @@ export class TabCommunityComponent implements AfterViewChecked, OnDestroy {
 
   ngOnDestroy() {
     this.ionViewWillLeave();
+    this.overlayNavigation?.unsubscribe();
     this.destroyed = true; this.clearProjects(); this.scrollRevision++; this.scrollElement = undefined;
   }
 }

@@ -6,7 +6,7 @@ import { DataService } from '../../../core/services/data.service';
 import { UserService } from '../../../core/services/user.service';
 import { OriginalLayoutApplyService, type TemplateApplication } from '../../../sections/device/device-uic/original-layout-apply.service';
 import { requestTemplateKey, takeTemplateKeyRequest, templateSession } from '../../../sections/guide/key-device/official-template-request';
-import { loadOfficialLayout, type OfficialTemplate } from './official-templates';
+import { loadOfficialLayout, officialTemplates, type OfficialTemplate } from './official-templates';
 
 @Component({
   selector: 'app-official-template-detail',
@@ -83,6 +83,14 @@ export class OfficialTemplateDetailComponent implements OnDestroy {
       window.clearTimeout(timeout);
       this.request = undefined;
     }
+  }
+
+  enlargePicture(picture: OfficialTemplate['screenshot']): void {
+    // A second click may arrive before Angular renders the disabled buttons.
+    if (!this.active || !this.view.opened || this.busy()) return;
+    const item = this.item;
+    if (!officialTemplates.includes(item) || (picture !== item.screenshot && !item.projectImages.includes(picture))) return;
+    this.enlarge.emit(picture.path);
   }
 
   copy() {

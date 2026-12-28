@@ -1,7 +1,9 @@
 import { TestBed } from '@angular/core/testing';
+import type { Router } from '@angular/router';
 import { Clipboard } from '@capacitor/clipboard';
 import { NavController, provideIonicAngular } from '@ionic/angular/standalone';
-import { BehaviorSubject, Subject } from 'rxjs';
+import type { TranslateService } from '@ngx-translate/core';
+import { BehaviorSubject, EMPTY, Subject } from 'rxjs';
 import { DataService } from '../../../core/services/data.service';
 import { LegacyImportService } from '../../../core/services/legacy-import.service';
 import { DeviceConsoleService } from '../../../core/services/device-console.service';
@@ -13,6 +15,7 @@ import { takeTemplateKeyRequest } from '../../../sections/guide/key-device/offic
 import { KeyDeviceGuidePage } from '../../../sections/guide/key-device/key-device.page';
 import { officialTemplates } from './official-templates';
 import { OfficialTemplateDetailComponent } from './official-template-detail';
+import { TabCommunityComponent } from './tab-community';
 
 vi.mock('@capacitor/clipboard', () => ({ Clipboard: { write: vi.fn() } }));
 
@@ -61,6 +64,20 @@ describe('official template detail', () => {
     const native: NativeOriginalContext = { kind: 'native-device', logicalDeviceId: owner, snapshot: { displayName: '同名' } };
     const key = originalDraftKey(native, data.auth)!;
     return { component, data, users, imports, consoles, themes, layouts, nav, view, fetch, digest, key };
+  }
+
+  function withParent() {
+    const f = setup();
+    // Keep the parent event stream idle while the detail drives navigation.
+    const router: Pick<Router, 'events'> = { events: EMPTY };
+    const page = new TabCommunityComponent({} as TranslateService, router as unknown as Router);
+    page.openTemplate(item);
+    const view = page.detail!;
+    const dismiss = vi.fn(async () => true);
+    page.detailOverlay = { dismiss };
+    f.component.view = view;
+    f.component.closeDetail.subscribe(() => { void page.closeTemplate(view); });
+    return { ...f, view, page, dismiss };
   }
 
   afterEach(() => {
@@ -112,6 +129,42 @@ describe('official template detail', () => {
     expect(el.querySelector('.picture-caption')).toBeNull();
   });
 
+  it('blocks both pictures during guide navigation, including a click before render, then allows zoom on cancellation', async () => {
+    const { f, fixture, el } = await renderDetail();
+    const detail = fixture.componentInstance;
+    const paths: string[] = [];
+    detail.enlarge.subscribe(path => paths.push(path));
+    const pictures = [...el.querySelectorAll<HTMLButtonElement>('button.picture')];
+    expect(pictures.length).toBeGreaterThan(1);
+    f.nav.navigateForward.mockResolvedValueOnce(false);
+    const pending = detail.create();
+    expect(detail.busy()).toBe(true);
+    for (const picture of pictures) picture.dispatchEvent(new MouseEvent('click'));
+    expect(paths).toEqual([]);
+    fixture.detectChanges();
+    expect(pictures.every(button => button.disabled)).toBe(true);
+    await pending;
+    expect(f.nav.navigateForward).toHaveBeenCalledTimes(1);
+    fixture.detectChanges();
+    expect(pictures.every(button => !button.disabled)).toBe(true);
+    for (const picture of pictures) picture.click();
+    expect(paths).toEqual([item.screenshot.path, ...item.projectImages.map(image => image.path)]);
+  });
+
+  it('only enlarges this live template’s own catalog assets', () => {
+    const { component, view } = setup();
+    const show = vi.fn();
+    component.enlarge.subscribe(show);
+    component.enlargePicture(officialTemplates[1].screenshot);
+    component.enlargePicture({ ...item.screenshot, path: 'https://unrelated.example/image' });
+    view.opened = false;
+    component.enlargePicture(item.screenshot);
+    view.opened = true;
+    component.retire();
+    component.enlargePicture(item.projectImages[0]);
+    expect(show).not.toHaveBeenCalled();
+  });
+
   it('copies the selected ZIPSON independently of the two loading paths', async () => {
     const f = setup();
     await f.component.copy();
@@ -130,12 +183,18 @@ describe('official template detail', () => {
     expect(f.nav.navigateForward).not.toHaveBeenCalled();
   });
 
-  it('revokes a cancelled navigation and passes only one unforgeable info object on success', async () => {
-    const f = setup();
-    f.nav.navigateForward.mockResolvedValueOnce(false);
+  it.each(['cancelled', 'rejected'] as const)('revokes a %s navigation and passes only one unforgeable info object on success', async reason => {
+    const f = withParent();
+    if (reason === 'cancelled') f.nav.navigateForward.mockResolvedValueOnce(false);
+    else f.nav.navigateForward.mockRejectedValueOnce(new Error('route'));
     await f.component.create();
     expect(takeTemplateKeyRequest(f.nav.navigateForward.mock.calls[0][1].info)).toBeUndefined();
+    expect(f.dismiss).not.toHaveBeenCalled();
+    expect(f.view.opened).toBe(true);
+    expect(f.component.message()).toContain('请重试');
     await Promise.all([f.component.create(), f.component.create()]);
+    expect(f.dismiss).toHaveBeenCalledTimes(1);
+    expect(f.page.detail).toBeUndefined();
     expect(f.nav.navigateForward).toHaveBeenCalledTimes(2);
     const [path, options] = f.nav.navigateForward.mock.calls[1];
     expect(path).toBe('/guide/key');
@@ -148,7 +207,7 @@ describe('official template detail', () => {
   });
 
   it('requires explicit owner selection and confirmation, then retries navigation without a second write', async () => {
-    const f = setup();
+    const f = withParent();
     await f.component.existing();
     const choices = f.component.choices()!;
     expect(choices.map(c => c.id)).toEqual([owner]);
@@ -158,11 +217,30 @@ describe('official template detail', () => {
     f.nav.navigateForward.mockResolvedValueOnce(false);
     const write = vi.spyOn(f.themes, 'saveNative');
     await Promise.all([f.component.apply(), f.component.apply()]);
+    expect(f.dismiss).not.toHaveBeenCalled();
+    expect(f.view.opened).toBe(true);
+    expect(f.component.message()).toContain('模板已保存');
     expect(f.themes.readNative(owner)).toBe('legacy');
     expect(restoreOriginalDraft(localStorage.getItem(f.key)!, { dashboard: [], config: {} })![0].widget['t0']).toBe('测试');
     await f.component.reopen();
+    expect(f.dismiss).toHaveBeenCalledTimes(1);
+    expect(f.page.detail).toBeUndefined();
     expect(write).toHaveBeenCalledExactlyOnceWith(owner, 'legacy');
     expect(f.nav.navigateForward.mock.calls).toEqual([['/device/device-a'], ['/device/device-a']]);
+  });
+
+  it.each(['close', 'leave', 'account'] as const)('does not navigate after %s during a pending template read', async reason => {
+    const f = withParent();
+    const pending = f.component.create();
+    expect(f.fetch).toHaveBeenCalledTimes(1);
+    if (reason === 'close') f.component.closeDetail.emit();
+    if (reason === 'leave') f.page.ionViewWillLeave();
+    if (reason === 'account') { f.data.sessionEpoch++; f.data.authDataChanged.next(); }
+    expect(f.view.opened).toBe(false);
+    expect(f.dismiss).toHaveBeenCalledTimes(1);
+    await pending;
+    expect(f.nav.navigateForward).not.toHaveBeenCalled();
+    expect(f.page.detail).toBeUndefined();
   });
 
   it('carries the selected layout through the key page and saves the original UI only for the fresh receipt card', async () => {
