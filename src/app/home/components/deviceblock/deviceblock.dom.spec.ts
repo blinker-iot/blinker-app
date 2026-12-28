@@ -4,6 +4,7 @@ import { BehaviorSubject, Subject } from 'rxjs';
 import { BDeviceImgComponent } from '../../../core/components/b-device-img/b-device-img.component';
 import { DeviceUiPort, DeviceUiSnapshot, DeviceUiConnectivitySnapshot } from '../../../core/device-v2/device-ui.port';
 import { Deviceblock } from './deviceblock';
+import { homeCardStyle, saveHomeCardStyle } from '../../../core/services/home-card-style';
 import type { HomeCardBinding } from '../../device-card-preferences';
 
 @Component({ selector: 'b-device-img', template: '<img alt="" />' })
@@ -39,6 +40,17 @@ describe('device card production template (state/connectivity/image doubles)', (
   afterEach(() => { fixture.destroy(); vi.unstubAllGlobals(); });
 
   const card = () => fixture.nativeElement.querySelector('.device-card') as HTMLElement;
+
+  it.each([false, true])('keeps nearby evidence labelled without changing the Cloud route (linked=%s)', linked => {
+    if (linked) fixture.componentRef.setInput('linkedArtwork', { name: '旧卡', image: 'img/legacy-import/devices/plant1.png' });
+    connectivity.next({ ...connectivity.value, bleNearby: true });
+    fixture.detectChanges();
+    const nearby = card().querySelector('.device-nearby')!;
+    expect(nearby.getAttribute('aria-label')).toBe('蓝牙在附近，非当前控制通道');
+    expect(nearby.getAttribute('title')).toBe(nearby.getAttribute('aria-label'));
+    expect(card().querySelector('.device-status')?.getAttribute('aria-label')).toBe('云端已同步');
+    expect(card().querySelector('.device-state-icon')?.classList.contains('fa-wifi')).toBe(true);
+  });
 
   it('uses one header, image and single footer in either size, leaving the wide side empty', () => {
     expect(card().children.length).toBe(3);
@@ -637,6 +649,62 @@ describe('device card production template (state/connectivity/image doubles)', (
     fixture.componentRef.setInput('controlsEnabled', enabled);
     fixture.detectChanges();
   }
+  it('uses the 2.0 list for shared, automatic and wide cards and restores the latest 3.0 readings', () => {
+    const before = homeCardStyle();
+    try {
+      saveHomeCardStyle('classic');
+      fixture.componentRef.setInput('device', { ...source(), config: { isShared: true } });
+      fixture.componentRef.setInput('wide', true);
+      fixture.detectChanges();
+      expect(card().querySelector('.device-name')?.textContent).toContain('客厅设备');
+      expect(card().querySelector('.device-state')?.textContent?.trim()).toBe('在线');
+      expect(card().querySelector('.shared-device-badge')).not.toBeNull();
+      expect(card().querySelector('img.device-art')?.getAttribute('src')).toContain('diyarduino.png');
+      expect(card().classList.contains('wide')).toBe(false);
+      expect(card().querySelector('.device-extension,.device-metrics,.device-metric')).toBeNull();
+      state.next({ ...state.value, stateRevision: 2, endpoints: [{ ...state.value.endpoints[0], value: 37 }] });
+      fixture.detectChanges();
+      expect(card().textContent).not.toContain('37');
+      saveHomeCardStyle('modern'); fixture.detectChanges();
+      expect(card().classList.contains('wide')).toBe(true);
+      expect(card().querySelector('.extension-metric')?.textContent).toContain('37');
+      expect(port.watchState).toHaveBeenCalledTimes(2);
+    } finally { saveHomeCardStyle(before); }
+  });
+
+  it('omits bound controls, cache labels and editor slots on 2.0 without discarding 3.0 assignments', () => {
+    const before = homeCardStyle();
+    try {
+      saveHomeCardStyle('modern');
+      controlFixture();
+      const bindings = [controls[0]];
+      fixture.componentRef.setInput('bindings', bindings);
+      fixture.componentRef.setInput('linkedArtwork', { name: '旧灯', image: 'img/legacy-import/devices/ownlight.png' });
+      fixture.detectChanges();
+      const power = fixture.componentInstance.linkedPower!;
+      expect(power).toBeDefined();
+      const emit = vi.fn();
+      fixture.componentInstance.control.subscribe(emit);
+      saveHomeCardStyle('classic');
+      fixture.componentInstance.activateControl(power, new Event('click'));
+      expect(emit).not.toHaveBeenCalled();
+      state.next({ ...state.value, stateFresh: false, fromCache: true });
+      fixture.detectChanges();
+      expect(card().querySelector('img.device-art')?.getAttribute('src')).toContain('ownlight.png');
+      expect(card().querySelector('.last-power,.linked-cache,.device-metrics,button,input')).toBeNull();
+      expect(card().classList.contains('legacy-power')).toBe(false);
+      fixture.componentRef.setInput('bindings', controls);
+      fixture.componentRef.setInput('editing', true);
+      fixture.detectChanges();
+      expect(card().querySelector('.device-metric,.device-metrics,[role="button"]')).toBeNull();
+      fixture.componentRef.setInput('editing', false);
+      fixture.componentRef.setInput('bindings', bindings);
+      saveHomeCardStyle('modern'); fixture.detectChanges();
+      expect(card().querySelector('.last-power')?.textContent).toContain('缓存');
+      expect(card().querySelector('.device-control')).not.toBeNull();
+    } finally { saveHomeCardStyle(before); }
+  });
+
   it.each(['power', 'switch'])('restores the original power face for an explicitly bound %s without guessing its state', key => {
     controlFixture();
     const binding = { ...controls[0], key };

@@ -7,6 +7,8 @@ import {
   ElementRef,
   EventEmitter,
   Input,
+  Injector,
+  HostListener,
   OnInit,
   Output,
   ViewChild,
@@ -22,6 +24,11 @@ import { LegacyImportCards } from './legacy-import-cards';
 import { LegacyCardIndex } from '../deviceblock-list/legacy-card-index';
 import { DeviceblockZone } from '../deviceblock-zone/deviceblock-zone';
 import { DataService } from '../../../core/services/data.service';
+import { homeCardStyle } from '../../../core/services/home-card-style';
+import { DeviceV2ShareInvitationService } from '../../../core/services/device-v2-share-invitation.service';
+import {
+  consoleLinkUnavailable, openPastedInvitation, pastedShare, readPastedShare, type PastedShare,
+} from '../../../core/services/share-paste';
 import { UserService } from '../../../core/services/user.service';
 import { wiFiProvCloudBoundary } from '../../../core/device-v2/provisioning/wifiprov-cloud-boundary';
 import { DeviceUiPort } from '../../../core/device-v2/device-ui.port';
@@ -34,7 +41,7 @@ import { DeviceCardControl } from '../../device-card-control.service';
 import { environment } from 'src/environments/environment';
 
 @Component({
-  selector: 'tab-device',
+  selector: 'app-tab-device',
   templateUrl: 'tab-device.html',
   styleUrls: ['tab-device.scss'],
   standalone: true,
@@ -57,11 +64,13 @@ import { environment } from 'src/environments/environment';
 })
 
 export class TabDeviceComponent implements OnInit {
+  readonly homeCardStyle = homeCardStyle;
   readonly messagesAvailable = environment.deployment.messages;
   private _roomid = -1;
   private addMenuLayoutFrame?: number;
   private readonly presenceRefresh: BlePresenceRefresh;
   private readonly homeVisible = new BehaviorSubject(false);
+  private inventoryVisit = 0;
   private bleEnabled: boolean | null = null;
   private exitDecision?: Promise<boolean>;
   private discardAlert?: HTMLIonAlertElement;
@@ -118,7 +127,12 @@ export class TabDeviceComponent implements OnInit {
       return this.deviceNum ? '列表未能更新，仍可查看已有设备。' : '暂时无法获取设备列表，请检查网络后重试。';
     }
     if (this.deviceUi.inventoryCloudPause === 'released') return '云端连接已暂停，重新加载可更新设备状态。';
-    if (data.configLoadError?.value) return '部分区域或共享信息未能更新。';
+    if (data.configLoadError?.value) {
+      const gap = this.users?.inventoryGap?.source;
+      if (gap === 'received') return '共享设备列表暂未更新。';
+      if (gap === 'regions') return '设备区域暂未更新。';
+      return '部分区域或共享信息未能更新。';
+    }
     if (data.ownedDeviceCount === null) {
       if (this.deviceNum) return '当前显示上次获取的设备列表。';
       return '还未获取设备列表，请检查连接后重新加载。';
@@ -156,6 +170,7 @@ export class TabDeviceComponent implements OnInit {
     platform: Platform,
     readonly cardControls?: DeviceCardControl,
     private readonly users?: UserService,
+    private readonly injector?: Injector,
   ) {
     this.destroyRef.onDestroy(wiFiProvCloudBoundary.subscribe(() => this.cd.markForCheck()));
     this.presenceRefresh = new BlePresenceRefresh((ids, signal) => this.deviceUi.refreshBlePresence(ids, signal));
@@ -232,15 +247,36 @@ export class TabDeviceComponent implements OnInit {
         this.retryFailed = false;
         this.cd.markForCheck();
       });
-    for (const source of [this.dataService.userLoadError, this.dataService.deviceLoadError, this.dataService.configLoadError]) {
-      source?.pipe(takeUntilDestroyed(this.destroyRef)).subscribe(() => this.cd.markForCheck());
-    }
     combineLatest([this.homeVisible, this.visibility.active])
-      .pipe(takeUntilDestroyed(this.destroyRef))
-      .subscribe(([home, active]) => {
-        this.cardEditor.setActive(home && active);
-        this.cardControls?.setVisible(home && active);
+      .pipe(map(([home, active]) => home && active), distinctUntilChanged(), takeUntilDestroyed(this.destroyRef))
+      .subscribe(visible => {
+        this.cardEditor.setActive(visible);
+        this.cardControls?.setVisible(visible);
+        // A notification can open the inbox before the first home visit.
+        // Startup and recent successful reads are deduplicated by UserService.
+        const visit = ++this.inventoryVisit;
+        if (!visible || (visit === 1 && !this.dataService.initCompleted?.value)
+          || !this.users?.refreshInventoryOnReturn) return;
+        const current = this.inventoryGuard(visit);
+        if (current()) void this.users.refreshInventoryOnReturn(current).catch(() => undefined);
       });
+    let recovery: ReturnType<typeof setTimeout> | undefined;
+    this.destroyRef.onDestroy(() => clearTimeout(recovery));
+    const scheduleRecovery = (cause: unknown) => {
+      this.cd.markForCheck();
+      const gap = this.users?.inventoryGap;
+      if (!gap?.retryable) { clearTimeout(recovery); return; }
+      if (!cause || gap.cause !== cause) return;
+      clearTimeout(recovery);
+      const current = this.inventoryGuard(this.inventoryVisit);
+      if (!current()) return;
+      recovery = setTimeout(() => {
+        if (current()) void this.users?.recoverInventoryGap(cause, current).catch(() => undefined);
+      }, 3000);
+    };
+    for (const source of [this.dataService.userLoadError, this.dataService.deviceLoadError, this.dataService.configLoadError]) {
+      source?.pipe(takeUntilDestroyed(this.destroyRef)).subscribe(scheduleRecovery);
+    }
     combineLatest([this.homeVisible, this.visibility.active])
       .pipe(
         map(([home, active]) => home && active),
@@ -249,6 +285,15 @@ export class TabDeviceComponent implements OnInit {
         takeUntilDestroyed(this.destroyRef),
       )
       .subscribe(enabled => { this.bleEnabled = enabled; this.refreshPresenceDemand(); });
+  }
+
+  private inventoryGuard(visit: number): () => boolean {
+    const generation = this.cardEditor.generation();
+    const epoch = this.dataService.sessionEpoch;
+    return () => visit === this.inventoryVisit && !this.destroyRef.destroyed
+      && this.homeVisible.value && this.visibility.active.value && epoch === this.dataService.sessionEpoch
+      && generation === this.cardEditor.generation() && !this.cardEditor.editing()
+      && !this.retrying && !this.inventoryBlocked && !this.deviceUi.inventoryCloudPause;
   }
 
   private refreshPresenceDemand(): void {
@@ -315,13 +360,87 @@ export class TabDeviceComponent implements OnInit {
 
   private openingAddPage = false;
 
-  async openAddPage(url: '/guide' | '/room-manager' | '/share-manager'): Promise<void> {
+  @HostListener('document:paste', ['$event'])
+  onSharePaste(event: ClipboardEvent): void {
+    // Never take a paste intended for an input, editor, modal or another tab.
+    if (!event.isTrusted || event.defaultPrevented || this.openingAddPage
+      || !this.canPasteShare() || !this.shareEntryActive()) return;
+    const path = event.composedPath?.() ?? [];
+    if ([event.target, document.activeElement, ...path].some(node => node instanceof HTMLElement &&
+      (node.isContentEditable || node.closest('input,textarea,select,ion-input,ion-textarea,ion-searchbar,[role="textbox"],[contenteditable]:not([contenteditable="false"])')))) return;
+    let link: PastedShare | null;
+    try {
+      const data = event.clipboardData;
+      link = pastedShare(data?.getData('text/plain') || data?.getData('Text'), environment.consoleWebBaseUrl);
+    } catch { return; } // A denied paste must never trigger a second, system clipboard read.
+    if (!link) return;
+    event.preventDefault();
+    void this.openAddPage('/share-manager', link);
+  }
+
+  private canPasteShare(): boolean {
+    return !!this.injector && !!this.dataService.auth?.uuid && this.dataService.isAuthCommitted;
+  }
+
+  private shareEntryActive(menuGesture = false): boolean {
+    if (this.destroyRef.destroyed || !this.homeVisible.value || !this.visibility.active.value
+      || document.hidden || this.cardEditor.editing() || this.router.currentNavigation?.()
+      || this.router.url.split(/[?#]/, 1)[0] !== '/home/device'
+      || (this.dataService.auth?.uuid && this.dataService.isAuthCommitted === false)) return false;
+    const guard = document.getElementById('blinker-lab-screen-guard');
+    if (guard && guard.style.display !== 'none') return false;
+    // Only the Receive button may start inside the add menu. An ordinary paste
+    // must leave every open overlay alone, including that same menu.
+    const menu = menuGesture ? this.deviceAddMenu?.nativeElement : undefined;
+    const overlays = document.querySelectorAll('ion-modal:not(.overlay-hidden),ion-alert:not(.overlay-hidden),ion-action-sheet:not(.overlay-hidden),ion-popover:not(.overlay-hidden),ion-loading:not(.overlay-hidden),dialog[open]');
+    return !Array.from(overlays).some(el => el !== menu) && !this.injector?.get(DeviceV2ShareInvitationService).hasPending;
+  }
+
+  private async openPastedShare(link: PastedShare, current: () => boolean): Promise<void> {
+    if (link.kind === 'console') {
+      if (!environment.deployment.consoleLinks) {
+        const alert = await this.alerts.create({
+          header: '这是多人查看链接',
+          message: consoleLinkUnavailable,
+          buttons: ['知道了'],
+        });
+        if (current() && this.canPasteShare()) await alert.present();
+        else alert.remove();
+        return;
+      }
+      await this.navController.navigateForward(['/s', link.token]);
+      return;
+    }
+    const flow = this.injector!.get(DeviceV2ShareInvitationService);
+    await openPastedInvitation(flow, this.navController, link.code, 'home');
+  }
+
+  async openAddPage(url: '/guide' | '/room-manager' | '/share-manager', pasted?: PastedShare): Promise<void> {
     if (this.openingAddPage || this.cardEditor.editing()) return;
+    if (url === '/share-manager' && !this.shareEntryActive(!pasted)) return;
     this.openingAddPage = true;
     const epoch = this.dataService.sessionEpoch;
+    const account = this.dataService.auth?.uuid;
+    const visit = this.inventoryVisit;
+    const current = () => !this.destroyRef.destroyed && this.homeVisible.value && this.visibility.active.value
+      && !this.cardEditor.editing() && visit === this.inventoryVisit
+      && this.dataService.sessionEpoch === epoch && this.dataService.auth?.uuid === account
+      && (url !== '/share-manager' || this.shareEntryActive());
     try {
+      // Read during the menu gesture, before the popover's asynchronous dismissal.
+      const input = url === '/share-manager' && this.canPasteShare()
+        ? pasted ?? readPastedShare(environment.consoleWebBaseUrl) : null;
       await this.dismissAddMenu();
-      if (!this.homeVisible.value || this.dataService.sessionEpoch !== epoch) return;
+      const link = await input;
+      if (!current()) return;
+      if (link) {
+        // Only missing or unreadable input opens the manual dialog. A cancelled
+        // preview must not supersede the user's next navigation with a second one.
+        if (this.canPasteShare()) {
+          try { await this.openPastedShare(link, current); } catch { /* Retry on a new gesture. */ }
+        }
+        return;
+      }
       const state = url === '/share-manager'
         ? { backHref: '/home/device', receiveShare: true }
         : url === '/room-manager' ? { backHref: '/home/device' } : undefined;

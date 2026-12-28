@@ -79,19 +79,21 @@ export function decodeOriginalZipson(input: string): unknown {
     return name;
   }
 
-  // Several consecutive records can share a template. An empty template
-  // would consume no input per record and must never enter the value loop.
-  function template(depth: number): Field[] | undefined {
+  // Object values still consume their explicit keys with an empty template.
+  // Array records have no keys, so their template must consume a value.
+  function template(depth: number, keyed = false): Field[] | undefined {
     if (input[pos] !== '¦') return undefined;
     pos++;
     if (depth > 20) throw new RangeError();
     const fields: Field[] = [];
     while (input[pos] !== '‡') {
       if (fields.length >= 32 || --nodes < 0) throw new RangeError();
-      fields.push({ name: key(), nested: template(depth + 1) });
+      const name = key();
+      if (fields.some(field => field.name === name)) throw new SyntaxError();
+      fields.push({ name, nested: template(depth + 1) });
     }
     pos++;
-    if (!fields.length) throw new SyntaxError();
+    if (!fields.length && !keyed) throw new SyntaxError();
     return fields;
   }
 
@@ -107,12 +109,16 @@ export function decodeOriginalZipson(input: string): unknown {
     switch (token) {
       case '{': {
         const result = Object.create(null);
-        let shape = template(depth + 1);
+        let shape = template(depth + 1, true);
         while (shape || input[pos] !== '}') {
           if (shape && input[pos] === '—') {
             pos++;
             shape = undefined;
-          } else result[key()] = read(depth + 1, shape);
+          } else {
+            const name = key();
+            if (name in result) throw new SyntaxError();
+            result[name] = read(depth + 1, shape);
+          }
         }
         pos++;
         return result;

@@ -97,6 +97,7 @@ export class SharedConsolePage implements OnDestroy {
   status = '正在连接';
   online = false;
   savingBookmark = false;
+  confirmingRemoval = false;
   bookmarkError = '';
   private session?: ConsoleViewSession;
   private source?: ViewSnapshot;
@@ -279,8 +280,9 @@ export class SharedConsolePage implements OnDestroy {
     return !!this.console && this.bookmarks.has(this.console.logicalDeviceId, this.token, this.region);
   }
 
-  async addBookmark(): Promise<void> {
-    if (!this.console || this.savingBookmark || this.bookmarked) return;
+  async saveBookmark(add: boolean): Promise<void> {
+    if (!this.console || this.savingBookmark || this.bookmarks.loading() || this.bookmarks.error()
+      || add === this.bookmarked || (!add && !this.confirmingRemoval)) return;
 
     const epoch = this.epoch;
 
@@ -288,13 +290,16 @@ export class SharedConsolePage implements OnDestroy {
     this.bookmarkError = '';
 
     try {
-      await this.bookmarks.add(this.console, this.token, this.region);
+      if (add) await this.bookmarks.add(this.console, this.token, this.region);
+      else await this.bookmarks.remove(this.console.logicalDeviceId, this.region);
+      if (this.current(epoch)) this.confirmingRemoval = false;
     } catch {
-      if (this.current(epoch)) this.bookmarkError = '未能保存到本机，请重试';
+      if (this.current(epoch)) this.bookmarkError = add ? '未能保存到本机，请重试' : '未能移除本机收藏，请重试';
     } finally {
-      this.savingBookmark = false;
-
-      this.cd.markForCheck();
+      if (this.current(epoch)) {
+        this.savingBookmark = false;
+        this.cd.markForCheck();
+      }
     }
   }
 
@@ -500,6 +505,8 @@ export class SharedConsolePage implements OnDestroy {
 
   private stop(): void {
     this.epoch += 1;
+    this.savingBookmark = false;
+    this.confirmingRemoval = false;
 
     clearTimeout(this.retryTimer);
     this.controller?.abort();

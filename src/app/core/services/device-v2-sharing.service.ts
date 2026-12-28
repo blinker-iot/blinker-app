@@ -4,6 +4,7 @@ import { AppVisibilityService } from './app-visibility.service';
 import { NtfyService } from './ntfy.service';
 import { firstValueFrom, map, Observable, Subscription } from 'rxjs';
 import { API } from '../../configs/api.config';
+import type { DataService } from './data.service';
 import {
   receivedDirectory, shareDeviceId, shareEndpointKeys, shareGrant, shareRole, shareText,
 } from '../device-v2/sharing/received-directory';
@@ -63,8 +64,72 @@ export function hasNewShareMember(before: DeviceV2OwnerShares | undefined, after
     !before.shares.some(old => old.state === 'active' && old.shareId === member.shareId));
 }
 
+// Reuse the existing 5 s foreground timer for the first 20 s after a grant
+// changes. The gateway keeps createdAt when re-granting, so use updatedAt.
+// This is only a scheduling hint. Never infer access from the client clock.
+export function recentlyChangedGrant(grant: DeviceV2ShareGrant | undefined, now: number): boolean {
+  if (grant?.state !== 'active' || !Number.isSafeInteger(grant.updatedAt)) return false;
+  const age = now - grant.updatedAt;
+  return age >= 0 && age <= 20_000;
+}
+
+// A failed poll can span the local invitation deadline. The recipient may
+// already have accepted, so keep two more chances on the watcher's existing
+// backoff. Expiry by itself never starts reads and cannot establish a grant.
+export class OwnerPollRetries {
+  private readonly checks = new Map<string, { remaining: number; current: () => boolean }>();
+
+  due(id: string): boolean {
+    const check = this.checks.get(id);
+    if (check?.current()) return check.remaining > 0;
+    this.checks.delete(id);
+    return false;
+  }
+
+  failed(id: string, wasPending: boolean, current: () => boolean): void {
+    const remaining = wasPending ? 2 : (this.checks.get(id)?.remaining ?? 0) - 1;
+    // A zero balance never polls. Retain only the failed invitation's
+    // snapshot so a later network recovery can check its actual outcome.
+    if (remaining >= 0) this.checks.set(id, { remaining, current });
+    else this.checks.delete(id);
+  }
+
+  resumeOnReconnect(): string | undefined {
+    let first: string | undefined;
+    for (const [id, check] of this.checks) {
+      if (!check.current()) { this.checks.delete(id); continue; }
+      if (check.remaining === 0) check.remaining = 1;
+      first ??= id;
+    }
+    return first;
+  }
+
+  clear(id?: string): void {
+    if (id === undefined) this.checks.clear();
+    else this.checks.delete(id);
+  }
+}
+
+// Both owner screens use the same account inventory. Leaving either screen
+// must not make an older member response valid again. Keep only IDs/versions
+// in memory, scoped to this instance, gateway, signed-in user and session.
+const removedOwnerGrants = new WeakMap<DataService, {
+  authority: string; account: string; epoch: number;
+  devices: Map<string, Map<string, number>>;
+}>();
+
+export function ownerGrantRemovals(data: DataService): Map<string, Map<string, number>> {
+  const authority = API.BASE_URL, account = data.auth?.uuid ?? '', epoch = data.sessionEpoch;
+  let state = removedOwnerGrants.get(data);
+  if (!state || state.epoch !== epoch || state.account !== account || state.authority !== authority) {
+    state = { authority, account, epoch, devices: new Map() };
+    removedOwnerGrants.set(data, state);
+  }
+  return state.devices;
+}
+
 // A full owner list defines membership, but its grants can lag a confirmed
-// permission change. Scope removed versions to one device in the current view.
+// permission change. A new grant ID starts a separate version sequence.
 export function reconcileOwnerShares(
   next: DeviceV2OwnerShares,
   before: DeviceV2OwnerShares | undefined,
@@ -72,18 +137,26 @@ export function reconcileOwnerShares(
 ): DeviceV2OwnerShares {
   const previous = new Map(before?.shares.map(grant => [grant.shareId, grant] as const));
   const shares: DeviceV2ShareGrant[] = [];
+  let stale = false;
   for (const grant of next.shares) {
     const old = previous.get(grant.shareId);
     previous.delete(grant.shareId);
     const retired = removed.get(grant.shareId);
-    if (retired !== undefined && grant.version <= retired) continue;
+    if (retired !== undefined && grant.version <= retired) {
+      if (grant.state === 'active') stale = true;
+      continue;
+    }
     removed.delete(grant.shareId);
     const keepOld = old && (old.version > grant.version ||
       (old.version === grant.version && old.state === 'revoked'));
+    if (keepOld && grant.state === 'active') stale = true;
     shares.push(keepOld ? old : grant);
   }
-  for (const { shareId, version } of previous.values()) {
-    removed.set(shareId, Math.max(version, removed.get(shareId) ?? 0));
+  for (const grant of previous.values()) {
+    // An older active grant proves this list can predate its replacement.
+    // Do not permanently retire a newer member on that omission alone.
+    if (stale && grant.state === 'active') shares.push(grant);
+    else removed.set(grant.shareId, Math.max(grant.version, removed.get(grant.shareId) ?? 0));
   }
   return shares.length === next.shares.length && shares.every((grant, i) => grant === next.shares[i])
     ? next : { ...next, shares };
@@ -101,18 +174,22 @@ export class DeviceV2SharingService {
 
   // A push ID is only a hint. Only the authenticated owner list may change
   // membership. The caller selects pending invitations for the slower fallback.
-  watchOwnerChanges(read: (hint: boolean, current: () => boolean) => Promise<void>): Subscription {
+  watchOwnerChanges(read: (hint: boolean, current: () => boolean, reconnected?: boolean) => Promise<void>): Subscription {
     const watch = new Subscription();
     let active = this.visibility?.active.value ?? true;
     let timer: ReturnType<typeof setTimeout> | undefined;
     let generation = 0;
     let hinted = false;
+    let reconnected = false;
+    let failedSinceReconnect = false;
+    let ordinaryAt = 0;
     let reading = false;
     let delay = 5000;
     let nextHintAt = 0;
-    const schedule = (ms: number) => {
+    const schedule = (ms: number, recoveryOnly = false) => {
       clearTimeout(timer);
       if (!active || watch.closed || reading) return;
+      if (!recoveryOnly) ordinaryAt = Date.now() + ms;
       const arm = () => setTimeout(check, ms);
       timer = this.zone ? this.zone.runOutsideAngular(arm) : arm();
     };
@@ -122,17 +199,31 @@ export class DeviceV2SharingService {
       if (!current()) return;
       reading = true;
       nextHintAt = Date.now() + 2000;
-      const hint = hinted;
-      hinted = false;
+      const hint = hinted, online = reconnected && !hint;
+      // An expedited targeted read must not move the last pre-expiry poll
+      // of a different device. Keep both reads serial on this one timer.
+      const restoreAt = online ? ordinaryAt : 0;
+      if (online) failedSinceReconnect = false;
+      hinted = reconnected = false;
       try {
-        await read(hint, current);
+        await read(hint, current, online);
         delay = 5000;
       } catch {
         // Keep confirmed members usable and cap retries while offline.
+        if (current()) failedSinceReconnect = true;
         delay = Math.min(60000, delay * 2);
       } finally {
         reading = false;
-        schedule(hinted ? 2000 : delay);
+        if (hinted) schedule(2000);
+        else if (reconnected) {
+          // Online arrived during a pending read; its trailing check does
+          // not itself count as the next regular tick.
+          ordinaryAt = restoreAt || Date.now() + delay;
+          schedule(2000, true);
+        } else {
+          const remaining = restoreAt ? Math.max(0, restoreAt - Date.now()) : delay;
+          schedule(Math.min(remaining, delay));
+        }
       }
     };
     const wake = () => {
@@ -141,13 +232,27 @@ export class DeviceV2SharingService {
         schedule(Math.max(300, Math.min(2000, nextHintAt - Date.now())));
       }
     };
+    // An online event carries no share information. Coalesce it with the
+    // existing timer, but never turn it into a full inventory/push sweep.
+    if (typeof window !== 'undefined') {
+      const online = () => {
+        if (!active || reconnected || hinted || (!failedSinceReconnect && !reading)) return;
+        reconnected = true;
+        if (reading) return;
+        const now = Date.now();
+        schedule(Math.min(Math.max(0, ordinaryAt - now), Math.max(300, nextHintAt - now)), true);
+      };
+      window.addEventListener('online', online);
+      watch.add(() => window.removeEventListener('online', online));
+    }
     watch.add(() => clearTimeout(timer));
     watch.add(this.visibility?.active.subscribe(next => {
       if (active === next) return;
       active = next;
       generation++;
       clearTimeout(timer);
-      hinted = false;
+      failedSinceReconnect = false;
+      hinted = reconnected = false;
       if (active) wake();
     }));
     watch.add(this.push?.messageIds$.subscribe(wake));

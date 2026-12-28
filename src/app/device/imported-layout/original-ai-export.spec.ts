@@ -4,6 +4,7 @@ import { DeviceV2EndpointKind as Kind, DeviceV2ValueType as Type } from '../../c
 import { originalSkin, readOriginalDocument, type OriginalSkin } from './imported-document';
 import { originalAiArrangement, originalAiTiles } from './original-ai-layout';
 import { originalAiExport } from './original-ai-export';
+import { exportOriginalConfig } from './original-config-export';
 import { decodeOriginalZipson } from './original-zipson';
 
 const power: DeviceUiEndpoint = {
@@ -93,6 +94,22 @@ describe('copy a new AI dashboard into the original Blinker editor', () => {
     expect(decodeOriginalZipson(originalAiExport(entries))).toMatchObject({
       dashboard: [{ min: -Number.MAX_SAFE_INTEGER, max: Number.MAX_SAFE_INTEGER, step: 62 }],
     });
+  });
+
+  it('round-trips the explicit slider unit in AI and saved ZIPSON without inventing units on old sliders', () => {
+    const slider = { ...level, key: 'temperature', minimum: 5, maximum: 40, step: 0.25, unit: '°C' };
+    const entries = generate([slider]);
+    for (const data of [originalAiExport(entries), exportOriginalConfig(entries, originalSkin())]) {
+      expect(readOriginalDocument({ format: 'layouter', data })!.dashboard[0]).toMatchObject({
+        type: 'ran', key: 'temperature', min: 5, max: 40, step: 0.25, uni: '°C',
+      });
+      expect(data).not.toContain('28.625');
+    }
+    const plain = generate([level]);
+    expect(plain[0].widget).not.toHaveProperty('uni');
+    expect(readOriginalDocument({ format: 'layouter', data: originalAiExport(plain) })!.dashboard[0]).not.toHaveProperty('uni');
+    Object.defineProperty(entries[0].widget, 'uni', { get: () => { throw Error('live read'); } });
+    expect(() => originalAiExport(entries)).toThrow('ORIGINAL_AI_EXPORT_INVALID');
   });
 
   it('rejects unrepresentable ranges rather than rounding or clipping them', () => {

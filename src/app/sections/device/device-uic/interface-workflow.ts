@@ -4,7 +4,7 @@ import {
   MAX_EXTRA_KEYS, PAGE_WIDGET_OPTION_RULES, PAGE_WIDGET_TONES, PAGE_WIDGET_TYPES, PAGE_WIDGET_VARIANTS, PageWidgetVariant,
   VARIANT_SIZES, acceptsExtras, widgetVariant,
 } from '../../../core/device-v2/page-widget';
-import { variantsFor } from '../../../core/device-v2/page-layout';
+import { isExtraReading, variantsFor } from '../../../core/device-v2/page-layout';
 import { presetForVariant } from '../../../core/device-v2/widget-presets';
 import { toPageLayout, validateProposal, type InterfaceTile } from './interface-draft';
 
@@ -69,7 +69,7 @@ export function validateWorkflowProposal(input: unknown, source: InterfaceTile[]
     || (widget.tone !== undefined && !(PAGE_WIDGET_TONES as readonly unknown[]).includes(widget.tone))
     || !sizeFits(widget)
     || !['default', 'compact', 'emphasized'].includes(widget.appearance)
-    || !extrasFit(widget, source))
+    || !extrasFit(widget, source, snapshot))
     || widgets.filter(widget => widget.appearance === 'emphasized').length > 1) throw invalid();
   // Every source component appears exactly once: as a widget or as an extra reading.
   const placed = widgets.flatMap(widget => [widget.id, ...widget.extras ?? []]);
@@ -104,12 +104,17 @@ export function draftProposal(tiles: InterfaceTile[], summary: string) {
     ...(tile.extras ? { extras: tile.extras.map(extra => extra.id) } : {}) })) };
 }
 
-// Extra readings: up to three other display components, on a number, ring or status card.
-function extrasFit(widget: WorkflowWidget, source: InterfaceTile[]): boolean {
+// A readable field may default to a control. Use the same display capability
+// as the editor and bind only its local key, never the control's write action.
+function extrasFit(widget: WorkflowWidget, source: InterfaceTile[], snapshot: DeviceUiSnapshot): boolean {
   if (widget.extras === undefined) return true;
   return Array.isArray(widget.extras) && widget.extras.length > 0 && widget.extras.length <= MAX_EXTRA_KEYS
     && acceptsExtras(widget.type, widget.variant as PageWidgetVariant | undefined)
-    && widget.extras.every(id => source.some(tile => tile.id === id && tile.type === 'value'));
+    && widget.extras.every(id => {
+      const tile = source.find(item => item.id === id);
+      return !!tile && isExtraReading(snapshot.endpoints.find(field => field.key === tile.key),
+        widget.variant as PageWidgetVariant | undefined);
+    });
 }
 
 // Width and, when given, height must be sizes the widget's variant allows.

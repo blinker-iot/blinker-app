@@ -3,6 +3,9 @@ import { BehaviorSubject, Subject } from 'rxjs';
 import type { DeviceUiConnection, DeviceUiSnapshot } from '../core/device-v2/device-ui.port';
 import type { LegacyBinding, LegacyPanel } from '../core/device-v2/legacy-panel';
 import type { BlinkerDevice } from '../core/model/device.model';
+import type { DataService } from '../core/services/data.service';
+import { rememberNewDevice } from '../core/services/first-device-guide';
+import { homeCardStyle } from '../core/services/home-card-style';
 import type { DevicePanelRecord } from '../core/services/device-panel.service';
 import type { DeviceV2PageLayoutRecord } from '../core/services/device-v2-page-layout.service';
 import type { PanelEditorPage } from '../sections/device/panel-editor/panel-editor.page';
@@ -93,8 +96,89 @@ describe('device detail inline editing ownership', () => {
       { showToast: vi.fn(async () => undefined) } as never, { get: vi.fn(async () => null) } as never);
     shell.ngOnInit(); shell.deviceView = view as never;
     cleanup.push(() => shell.ngOnDestroy());
-    return { ...f, shell, editor, view, ref, router, events, service, modal, modals };
+    return { ...f, shell, editor, view, ref, router, events, service, modal, modals, data };
   }
+
+  function newOwnerHarness() {
+    const f = shellHarness();
+    f.device.config.isShared = false;
+    f.page.useModern = true;
+    const source = Object.assign(f.data, {
+      sessionEpoch: 1, auth: { uuid: 'inline-guide-' + Math.random().toString(36).slice(2), accessToken: 'fixture' },
+    });
+    rememberNewDevice(source as unknown as DataService, f.id);
+    return { ...f, source };
+  }
+
+  it('retains the offer through interrupted navigation and enters the real modern editor only on completion', async () => {
+    const f = newOwnerHarness();
+    await Promise.resolve();
+    expect(f.shell.showGuide).toBe(true);
+    f.events.next(new NavigationStart(1, '/home/device'));
+    expect(f.shell.showGuide).toBe(false);
+    f.events.next(new NavigationCancel(1, '/home/device', 'test'));
+    await Promise.resolve();
+    expect(f.shell.showGuide).toBe(true);
+    expect(f.shell.guideEditorReady).toBe(true);
+    f.shell.finishGuide({ edit: true });
+    expect(f.shell.showGuide).toBe(false);
+    expect(f.page.panelEditSession?.document).toEqual(f.page.layout);
+    expect(f.router.navigate).not.toHaveBeenCalled();
+    expect(f.port.sendCommand).not.toHaveBeenCalled();
+  });
+
+  it('opens only the original editor for a legacy choice and leaves the home preference alone', async () => {
+    const f = newOwnerHarness();
+    const edit = vi.fn();
+    f.page.originalEditor = { edit } as never;
+    const before = homeCardStyle();
+    await Promise.resolve();
+    expect(f.shell.showGuide).toBe(true);
+    f.shell.finishGuide({ panel: 'legacy', edit: true });
+    expect(f.shell.originalThemeSelected).toBe(true);
+    expect(edit).toHaveBeenCalledOnce();
+    expect(f.page.panelEditSession).toBeUndefined();
+    expect(homeCardStyle()).toBe(before);
+    expect(f.port.sendCommand).not.toHaveBeenCalled();
+  });
+
+  it('materializes the legacy view before entering it in the same turn as the theme change', async () => {
+    const f = newOwnerHarness();
+    await Promise.resolve();
+    const edit = vi.fn();
+    const detector = f.page['changeDetector'];
+    vi.mocked(detector.detectChanges).mockImplementation(() => {
+      if (f.page.showOriginal) f.page.originalEditor = { edit } as never;
+    });
+    expect(f.page.originalEditor).toBeUndefined();
+    f.shell.finishGuide({ panel: 'legacy', edit: true });
+    expect(edit).toHaveBeenCalledOnce();
+    expect(f.page.panelEditSession).toBeUndefined();
+    expect(f.port.sendCommand).not.toHaveBeenCalled();
+  });
+
+  it('does not fall through to the modern editor if a legacy child is missing', async () => {
+    const f = newOwnerHarness();
+    await Promise.resolve();
+    f.page.selectOriginalTheme();
+    expect(f.page.showOriginal).toBe(true);
+    expect(f.page.originalEditor).toBeUndefined();
+    expect(f.page.beginPanelEdit()).toBe(false);
+    expect(f.page.panelEditSession).toBeUndefined();
+  });
+
+  it('ignores both preferences and edit requests from a guide dismissed after an account switch', async () => {
+    const f = newOwnerHarness();
+    const before = homeCardStyle();
+    await Promise.resolve();
+    expect(f.shell.showGuide).toBe(true);
+    f.source.sessionEpoch++;
+    expect(f.shell.showGuide).toBe(false);
+    f.shell.finishGuide({ panel: 'legacy', home: before === 'classic' ? 'modern' : 'classic', edit: true });
+    expect(f.shell.originalThemeSelected).toBe(false);
+    expect(homeCardStyle()).toBe(before);
+    expect(f.page.panelEditSession).toBeUndefined();
+  });
 
   it('enters and cancels V2 editing with the same host connection and the current persisted revision', () => {
     const f = v2Harness(), before = structuredClone(f.page.layout);

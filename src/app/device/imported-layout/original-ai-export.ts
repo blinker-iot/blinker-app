@@ -1,8 +1,7 @@
 import type { DraftEntry } from './original-draft';
 import { checkedOriginalSkin, isOriginalImagePath, type OriginalSkin } from './imported-document';
 
-// The stand-alone Blinker app's layouter2 grid is shorter than the
-// imported layout editor in this app. This limit applies only to copies.
+// Only newly generated layouts target the shorter standalone layouter2 grid.
 export const ORIGINAL_COPY_MAX_ROWS = 20;
 
 const bytes = new TextEncoder();
@@ -33,12 +32,13 @@ function numeric(value: number): string {
   return '¥' + encoded + ',' + fraction;
 }
 
-function encode(value: LayoutData): string {
+// Callers must project their own portable display data before encoding.
+export function encodeOriginalZipson(value: LayoutData): string {
   if (typeof value === 'string') return '´' + value.replace(/[\\´]/g, '\\$&') + '´';
   if (typeof value === 'number') return numeric(value);
   if (typeof value === 'boolean') return value ? '»' : '«';
-  if (Array.isArray(value)) return '|' + value.map(encode).join('') + '÷';
-  return '{' + Object.entries(value).map(([key, item]) => encode(key) + encode(item)).join('') + '}';
+  if (Array.isArray(value)) return '|' + value.map(encodeOriginalZipson).join('') + '÷';
+  return '{' + Object.entries(value).map(([key, item]) => encodeOriginalZipson(key) + encodeOriginalZipson(item)).join('') + '}';
 }
 
 function own(source: object, name: string): unknown {
@@ -106,7 +106,8 @@ export function originalAiExport(entries: readonly DraftEntry[], skin?: Original
         });
         if (lstyle !== 0 || max <= min || step <= 0 || !Number.isFinite(max - min)
           || min + step <= min || max - step >= max) invalid('NUMBER');
-        dashboard.push({ ...item, min, max, step });
+        const unit = Object.prototype.hasOwnProperty.call(widget, 'uni') ? { uni: label(get('uni'), true) } : {};
+        dashboard.push({ ...item, min, max, step, ...unit });
         break;
       }
       case 'inp':
@@ -124,7 +125,7 @@ export function originalAiExport(entries: readonly DraftEntry[], skin?: Original
       default: invalid();
     }
   }
-  return encode({
+  return encodeOriginalZipson({
     version: '2.0.0',
     config: { ...config },
     dashboard, actions: [], triggers: [],

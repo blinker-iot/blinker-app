@@ -1,12 +1,14 @@
 // @vitest-environment jsdom
 import '@angular/compiler';
+import { HttpErrorResponse } from '@angular/common/http';
 import { SecureStorage } from '@aparajita/capacitor-secure-storage';
 import { Capacitor } from '@capacitor/core';
 import { Wechat } from 'capacitor-wechat';
-import { BehaviorSubject, of, Subject } from 'rxjs';
+import { BehaviorSubject, of, Subject, throwError, TimeoutError } from 'rxjs';
 import { afterEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 import { API } from '../../configs/api.config';
 import { setServiceRegion } from '../../configs/service-region.config';
+import { GatewayHttpError } from '../../core/model/response.model';
 import { AuthService } from '../../core/services/auth.service';
 import { DataService } from '../../core/services/data.service';
 import { UserService } from '../../core/services/user.service';
@@ -37,7 +39,7 @@ function deferred<T = void>() {
 }
 
 // Keep the page, login attempt, epoch changes and persistence rollback on their real code paths.
-function setup() {
+function setup(returnSharing = false) {
   vi.spyOn(Capacitor, 'isNativePlatform').mockReturnValue(true);
   vi.spyOn(Capacitor, 'getPlatform').mockReturnValue('android');
   vi.spyOn(Capacitor, 'isPluginAvailable').mockReturnValue(true);
@@ -59,7 +61,9 @@ function setup() {
   const auth = new AuthService(http as any, data, nav as any, {} as any);
   const user = new UserService(http as any, data, notice as any);
   const page = new LoginPage(auth, user, notice as any, nav as any, {} as any, data,
-    { hasPending: false } as any, { snapshot: { queryParamMap: { get: () => null } } } as any,
+    { hasPending: false } as any, { snapshot: { queryParamMap: {
+      get: (key: string) => returnSharing && key === 'returnSharing' ? '1' : null,
+    } } } as any,
     { markForCheck: vi.fn() } as any, { active } as any);
   page.ionViewWillEnter();
   page.selectMethod('email');
@@ -91,6 +95,74 @@ afterEach(() => {
 });
 
 describe('Login recovery with real session ownership', () => {
+  it('retries only the failed profile read with the committed GitHub session and returns to sharing', async () => {
+    const f = setup(true);
+    await f.data.setAuthData(saved);
+    const epoch = f.data.sessionEpoch;
+    f.http.get.mockImplementationOnce(() => throwError(() => new HttpErrorResponse({ status: 0 })));
+    expect(await f.user.getAllInfo()).toBe(false);
+    expect(f.page.canRestoreSession).toBe(false);
+    expect(f.page.canRetryProfile).toBe(true);
+    const github = vi.spyOn(f.auth, 'loginWithGithub');
+    await Promise.all([f.page.loginWithGithub(), f.page.restoreSession()]);
+    expect(f.http.get.mock.calls.filter(([url]) => url === API.AUTH.ME)).toHaveLength(2);
+    expect(github).not.toHaveBeenCalled();
+    expect(f.http.post).not.toHaveBeenCalled();
+    expect(f.data.sessionEpoch).toBe(epoch);
+    expect(f.data.auth?.uuid).toBe('fixture-user');
+    expect(f.page.canRetryProfile).toBe(false);
+    expect(f.nav.navigateRoot).toHaveBeenCalledExactlyOnceWith('/share-manager');
+  });
+
+  it('keeps retry available on a second timeout but not after a denial or session expiry', async () => {
+    const f = setup();
+    await f.data.setAuthData(saved);
+    f.data.userLoadError.next(new TimeoutError());
+    f.http.get.mockImplementationOnce(() => throwError(() =>
+      new GatewayHttpError({ code: 'NETWORK_ERROR', httpStatus: 0, message: 'offline' })));
+    await f.page.restoreSession();
+    expect(f.page.canRetryProfile).toBe(true);
+    expect(f.page.socialPending).toBe(false);
+    for (const status of [401, 403, 410, 429]) {
+      f.data.userLoadError.next(new HttpErrorResponse({ status }));
+      expect(f.page.canRetryProfile).toBe(false);
+    }
+    f.data.userLoadError.next(new TimeoutError());
+    await f.data.removeAuthData('expired');
+    expect(f.page.canRetryProfile).toBe(false);
+    expect(f.page.loginStatus).toBe('ACCOUNT.SESSION_ENDED');
+    expect(f.http.post).not.toHaveBeenCalled();
+    expect(f.nav.navigateRoot).not.toHaveBeenCalled();
+  });
+
+  it.each(['resume', 'logout', 'replace', 'region', 'leave'])(
+    'retains only the original profile continuation after pause and %s', async action => {
+      setServiceRegion('China');
+      const f = setup();
+      await f.data.setAuthData(saved);
+      f.data.userLoadError.next(new TimeoutError());
+      const loaded = deferred();
+      const read = f.user.getAllInfo.bind(f.user);
+      const refresh = vi.spyOn(f.user, 'getAllInfo').mockImplementationOnce(async () => {
+        f.active.next(false);
+        const result = await read();
+        loaded.resolve();
+        return result;
+      });
+      const task = f.page.restoreSession();
+      await loaded.promise;
+      expect(f.nav.navigateRoot).not.toHaveBeenCalled();
+      if (action === 'logout') await f.data.removeAuthData();
+      if (action === 'replace') await f.data.setAuthData(saved);
+      if (action === 'region') setServiceRegion('Global');
+      if (action === 'leave') f.page.ionViewWillLeave();
+      f.active.next(true);
+      await task;
+      expect(refresh).toHaveBeenCalledOnce();
+      expect(f.http.post).not.toHaveBeenCalled();
+      expect(f.nav.navigateRoot).toHaveBeenCalledTimes(action === 'resume' ? 1 : 0);
+    });
+
   it('checks WeChat once per page submission without timing out the user authorization dialog', async () => {
     vi.useFakeTimers();
     const f = setup(), authorization = deferred<{ state: string; code: string }>();

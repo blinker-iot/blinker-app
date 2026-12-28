@@ -1,7 +1,7 @@
 export type FeedbackRoute = 'home' | 'profile' | 'device' | 'device-settings' | 'settings' | 'timer' | 'feedback' | 'login' | 'provisioning' | 'console' | 'ai' | 'other';
 export interface FeedbackDiagnosticEvent {
   readonly sequence: number; readonly at: string;
-  readonly kind: 'http' | 'runtime' | 'lifecycle' | 'feedback';
+  readonly kind: 'http' | 'runtime' | 'lifecycle' | 'feedback' | 'ai';
   readonly code: string; readonly route: FeedbackRoute;
   readonly endpoint: string | null; readonly method: string | null;
   readonly status: number | null; readonly durationMs: number | null;

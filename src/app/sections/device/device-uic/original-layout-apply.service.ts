@@ -11,6 +11,7 @@ import { isOriginalEditing } from './original-layout-editing';
 import { readDevicePanelMode } from '../../../device/device-panel-mode';
 import { originalSkin, readOriginalDocument, type OriginalSkin } from '../../../device/imported-layout/imported-document';
 import { originalField } from '../../../device/imported-layout/original-binding';
+import { originalAiDraft } from '../../../device/imported-layout/original-ai-layout';
 import {
   originalDraftKey, originalLinkedBlankDraftKey, originalPendingDraftKey,
   restoreOriginalDraft, restoreOriginalSkin, storeOriginalDraft,
@@ -22,6 +23,9 @@ export interface OriginalLayoutApplication {
   readonly skin: OriginalSkin;
   confirm(entries: DraftEntry[], fields: readonly DeviceUiEndpoint[]): boolean;
 }
+
+/** A saved local edit exists, but its contents or source no longer match. */
+export class OriginalLayoutDraftError extends Error {}
 
 @Injectable({ providedIn: 'root' })
 export class OriginalLayoutApplyService {
@@ -93,9 +97,17 @@ export class OriginalLayoutApplyService {
     // Preview the pending board in place. Cancel must not move or discard it.
     const pendingKey = blank && previous === null ? originalPendingDraftKey(base) : undefined;
     const pending = pendingKey ? localStorage.getItem(pendingKey) : null;
-    if (pending !== null && (!blank || !canStartLegacyCanvas(blank) || !restoreOriginalDraft(pending, baseline))) return;
+    if (pending !== null && (!blank || !canStartLegacyCanvas(blank))) return;
     const existing = previous ?? pending;
-    const skin = existing && restoreOriginalSkin(existing, baseline) || originalSkin(baseline);
+    // Reading the skin also checks the saved board and its source identity.
+    // Only pre-skin edits may omit it. Never replace an unreadable draft or
+    // silently fall back to a plain background when a saved one is invalid.
+    const savedSkin = existing !== null ? restoreOriginalSkin(existing, baseline) : undefined;
+    if (existing !== null && !savedSkin &&
+        (!restoreOriginalDraft(existing, baseline) || Object.prototype.hasOwnProperty.call(JSON.parse(existing), 'skin'))) {
+      throw new OriginalLayoutDraftError();
+    }
+    const skin = savedSkin ?? originalSkin(baseline);
     let consumed = false;
     return {
       replacing: existing !== null || !!baseline.dashboard.length,
@@ -112,7 +124,7 @@ export class OriginalLayoutApplyService {
           entries.some(entry => entry.index !== -1 || !originalField(entry.widget, fields))) return false;
         // The preview may outlive another editor's save. Compare the whole
         // serialized board, including the background and widget properties.
-        const written = storeOriginalDraft(key, baseline, entries, skin, previous);
+        const written = storeOriginalDraft(key, baseline, originalAiDraft(entries, fields), skin, previous);
         if (written === undefined) return false;
         let themeSaved = false;
         try {

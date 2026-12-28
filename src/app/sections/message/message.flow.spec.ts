@@ -4,7 +4,10 @@ import { HttpClient, HttpErrorResponse, HttpEvent, HttpRequest, HttpResponse } f
 import { convertToParamMap } from '@angular/router';
 import { BehaviorSubject, Observable, Subject, of, throwError } from 'rxjs';
 import { API } from 'src/app/configs/api.config';
-import { GatewayHttpError } from 'src/app/core/model/response.model';
+import { DeviceV2ReceivedDevice, GatewayHttpError } from 'src/app/core/model/response.model';
+import { DeviceV2ShareInvitationService } from 'src/app/core/services/device-v2-share-invitation.service';
+import { DeviceV2SharingService } from 'src/app/core/services/device-v2-sharing.service';
+import { parseMessageDeepLink } from 'src/app/core/services/message-deep-link';
 import { localCapabilities } from 'src/environments/deployment';
 import { environment } from 'src/environments/environment';
 import { MessageItem } from './message.model';
@@ -26,9 +29,11 @@ const tick = () => new Promise<void>(resolve => setTimeout(resolve, 0));
 // A real HttpClient with an in-process terminal handler: no platform, account,
 // HTTP transport or push subscriber is created by this fixture.
 function inbox() {
-  const session = { auth: {} as object | null, sessionEpoch: 1, authDataExpire: new Subject<boolean>(),
+  const session = { auth: { uuid: 'recipient' } as object | null, sessionEpoch: 1, authDataExpire: new Subject<boolean>(),
+    isAuthCommitted: true, authDataChanged: new Subject<void>(),
     authRestoreCompleted: new BehaviorSubject(true), userDataLoader: new BehaviorSubject(true) };
   const active = new BehaviorSubject(true), messageIds$ = new Subject<string>();
+  const inboxRecovered$ = new Subject<() => boolean>();
   const server = { items: [item('first')], online: true,
     override: (_: HttpRequest<unknown>): Observable<HttpEvent<unknown>> | undefined => undefined };
   const calls: Array<{method: string; url: string; epoch: number; body: unknown}> = [];
@@ -55,12 +60,15 @@ function inbox() {
     },
   });
   const service = new MessageService(client, session as never, {active} as never,
-    { messageIds$, inboxRecovered$: new Subject<() => boolean>() } as never);
+    { messageIds$, inboxRecovered$ } as never);
+  const sharing = new DeviceV2SharingService(client);
+  const invitationFlow = new DeviceV2ShareInvitationService(session as never, sharing);
   const queryParamMap = new BehaviorSubject(convertToParamMap({}));
   const routeTo = (messageId: string) => queryParamMap.next(convertToParamMap({messageId}));
-  const router = { navigate: vi.fn(async () => { queryParamMap.next(convertToParamMap({})); return true; }) };
+  const router = { navigate: vi.fn(async () => { queryParamMap.next(convertToParamMap({})); return true; }),
+    navigateByUrl: vi.fn(async () => true) };
   const enter = () => {
-    const page = new MessagePage(service, {queryParamMap} as never, router as never, {} as never);
+    const page = new MessagePage(service, {queryParamMap} as never, router as never, invitationFlow);
     page.ngOnInit();
     page.ionViewWillEnter();
     return page;
@@ -68,19 +76,214 @@ function inbox() {
   const changeAccount = () => {
     session.sessionEpoch++;
     session.authDataExpire.next(true);
+    session.auth = { uuid: 'other' };
+    session.authDataChanged.next();
     server.items = [item('other')];
   };
-  return { enter, calls, session, active, messageIds$, server, service, routeTo, changeAccount, router };
+  return { enter, calls, session, active, messageIds$, inboxRecovered$, server, service, routeTo, changeAccount, router,
+    queryParamMap, sharing, invitationFlow };
 }
 
 describe('MessagePage with MessageService', () => {
+  const alarms = convertToParamMap({ category: 'device_alarm' });
+
+  it('shows pending destinations over the last good list, including a return to all while only the counter is late', async () => {
+    const f = alarmInbox();
+    const page = f.enter();
+    try {
+      await tick();
+      const respond = f.server.override;
+      for (const [destination, label] of [
+        ['device_alarm', '正在加载设备报警'], ['device_sharing', '正在加载分享消息'], [undefined, '正在加载全部消息'],
+      ] as const) {
+        const old = f.service.categoryFilter;
+        const rows = page.messages;
+        expect(rows.length).toBeGreaterThan(0);
+        const counter = new Subject<HttpEvent<unknown>>();
+        f.server.override = req => req.url === api.UNREAD_SUMMARY ? counter : respond(req);
+        const work = page.selectCategory(destination);
+        await tick();
+        expect(page.categoryProgress).toBe(label);
+        expect(page.initialLoading).toBe(false);
+        expect(page.retryBusy).toBe(true);
+        expect(page.messages).toBe(rows);
+        expect(f.service.categoryFilter).toBe(old);
+        counter.next(response({ total: 3, categories: { device_alarm: 2, device_sharing: 1 }, beforeCursor: 'before' }));
+        await work;
+        expect(f.service.categoryFilter).toBe(destination);
+        expect(page.categoryProgress).toBe('');
+        expect(f.service.hasUnreadSummary).toBe(true);
+      }
+    } finally { page.ngOnDestroy(); f.service.reset(); }
+  });
+
+  it('retires the pending label and previous unread count when the session changes', async () => {
+    const f = alarmInbox();
+    const page = f.enter();
+    try {
+      await tick();
+      const responseGate = new Subject<HttpEvent<unknown>>();
+      f.server.override = req => req.url === api.COLLECTION ? responseGate : undefined;
+      const work = page.selectCategory('device_alarm');
+      expect(page.categoryProgress).toBe('正在加载设备报警');
+      expect(f.service.hasUnreadSummary).toBe(true);
+      f.changeAccount();
+      expect(page.categoryProgress).toBe('');
+      expect(f.service.hasUnreadSummary).toBe(false);
+      responseGate.next(response({ items: [], nextCursor: null }));
+      await work;
+      expect(page.categoryProgress).toBe('');
+      expect(f.service.categoryFilter).toBeUndefined();
+    } finally { page.ngOnDestroy(); f.service.reset(); }
+  });
+
+  function alarmInbox() {
+    const f = inbox();
+    const lists: Array<string | null> = [];
+    f.server.items = [
+      { ...item('one'), type: 'device.alarm', category: 'device_alarm' },
+      { ...item('two'), type: 'device.alarm', category: 'device_alarm' },
+      { ...item('share'), type: 'share.invitation', category: 'device_sharing' },
+    ];
+    f.server.override = req => {
+      if (req.url === api.UNREAD_SUMMARY) return of(response({
+        total: 3, categories: { device_alarm: 2, device_sharing: 1 }, beforeCursor: 'before',
+      }));
+      if (req.url !== api.COLLECTION) return;
+      const category = req.params.get('category');
+      lists.push(category);
+      expect(req.params.get('limit')).toBe('15');
+      expect(req.params.keys().sort()).toEqual(category ? ['category', 'limit'] : ['limit']);
+      return of(response({ items: f.server.items.filter(row => !category || row.category === category), nextCursor: null }));
+    };
+    return { ...f, lists };
+  }
+
+  it('enters all device alarms once after restore, without opening, authorizing or reading anything', async () => {
+    const f = alarmInbox();
+    f.session.auth = null;
+    f.session.authRestoreCompleted.next(false);
+    f.queryParamMap.next(convertToParamMap({ category: 'device_alarm', deviceId: 'one', unread: 'true', limit: 1, action: 'accept' }));
+    const page = f.enter();
+    await tick();
+    expect(f.calls).toEqual([]);
+    expect(page.initialLoading).toBe(true);
+    expect(f.service.hasUnreadSummary).toBe(false);
+    f.session.auth = {};
+    f.session.sessionEpoch++;
+    f.session.authRestoreCompleted.next(true);
+    await tick();
+    expect(f.lists).toEqual(['device_alarm']);
+    expect(page.messages.map(row => row.id)).toEqual(['one', 'two']);
+    expect(page.sharingUnreadCount).toBe(1);
+    expect(page.unreadTotal).toBe(3);
+    expect(page.detailItem).toBeNull();
+    expect(f.calls.map(c => [c.method, c.url])).toEqual([['GET', api.COLLECTION], ['GET', api.UNREAD_SUMMARY]]);
+    page.ngOnDestroy();
+  });
+
+  it('defers a retained alarm shortcut until visible, overriding the old share filter only once', async () => {
+    const f = alarmInbox(), page = f.enter();
+    await tick();
+    await page.selectCategory('device_sharing');
+    page.ionViewWillLeave();
+    f.queryParamMap.next(alarms);
+    await tick();
+    expect(f.lists).toEqual([null, 'device_sharing']);
+    page.ionViewWillEnter();
+    await tick();
+    expect(page.messages.map(row => row.id)).toEqual(['one', 'two']);
+    await page.selectCategory('device_sharing');
+    f.queryParamMap.next(convertToParamMap({ category: 'device_alarm', unrelated: 'ignored' }));
+    await tick();
+    expect(f.lists).toEqual([null, 'device_sharing', 'device_alarm', 'device_sharing']);
+    expect(page.messages[0]).toMatchObject({ id: 'share', unread: true });
+    expect(f.calls.every(c => c.method === 'GET')).toBe(true);
+    page.ngOnDestroy();
+  });
+
+  it('keeps a notification detail ahead of the shortcut and returns to the original list', async () => {
+    const f = alarmInbox();
+    f.queryParamMap.next(convertToParamMap({ category: 'device_alarm', messageId: 'share' }));
+    const page = f.enter();
+    await tick();
+    expect(page.detailItem?.id).toBe('share');
+    expect(f.calls.filter(c => c.method !== 'GET').map(c => c.url)).toEqual([api.READ('share')]);
+    // The router merges query params on close. Only messageId is removed.
+    f.router.navigate.mockImplementationOnce(async () => { f.queryParamMap.next(alarms); return true; });
+    page.closeDetail();
+    await tick();
+    expect(f.router.navigate).toHaveBeenCalledWith([], expect.objectContaining({
+      queryParams: { messageId: null }, queryParamsHandling: 'merge', replaceUrl: true,
+    }));
+    expect(page.detailItem).toBeNull();
+    expect(f.lists).toEqual([null]);
+    page.ngOnDestroy();
+  });
+
+  it('retires the pending detail read when an alarm shortcut replaces it on a retained page', async () => {
+    const f = alarmInbox(), page = f.enter();
+    await tick();
+    const detail = new Subject<HttpEvent<unknown>>();
+    const respond = f.server.override;
+    f.server.override = req => req.url === api.DETAIL('share') ? detail : respond(req);
+    f.routeTo('share');
+    await tick();
+    expect(page.detailLoading).toBe(true);
+    f.queryParamMap.next(alarms);
+    detail.next(response(f.server.items[2]));
+    await tick();
+    expect(page.detailItem).toBeNull();
+    expect(f.lists).toEqual([null, 'device_alarm']);
+    expect(f.calls.every(c => c.method === 'GET')).toBe(true);
+    page.ngOnDestroy();
+  });
+
+  it('keeps the share list after a failed alarm shortcut, then retries just the filter', async () => {
+    const f = alarmInbox(), page = f.enter();
+    await tick();
+    await page.selectCategory('device_sharing');
+    const respond = f.server.override;
+    f.server.override = req => req.params.get('category') === 'device_alarm'
+      ? throwError(() => new HttpErrorResponse({ status: 503 })) : respond(req);
+    f.queryParamMap.next(alarms);
+    await tick();
+    expect(f.service.categoryFilter).toBe('device_sharing');
+    expect(page.messages[0]).toMatchObject({ id: 'share', unread: true });
+    expect(f.service.retryTarget).toEqual({ filters: { category: 'device_alarm', limit: 15 } });
+    f.server.override = respond;
+    await page.loadFirst('list');
+    expect(f.service.categoryFilter).toBe('device_alarm');
+    expect(page.sharingUnreadCount).toBe(1);
+    expect(f.calls.every(c => c.method === 'GET')).toBe(true);
+    page.ngOnDestroy();
+  });
+
+  it('ignores other categories, duplicate values and a stale account shortcut', async () => {
+    const f = alarmInbox(), page = f.enter();
+    await tick();
+    for (const category of ['device_sharing', ' device_alarm', 'DEVICE_ALARM', ['device_alarm', 'other']]) {
+      f.queryParamMap.next(convertToParamMap({ category }));
+    }
+    await tick();
+    page.ionViewWillLeave();
+    f.queryParamMap.next(alarms);
+    f.changeAccount();
+    page.ionViewWillEnter();
+    await tick();
+    expect(f.lists).toEqual([null, null]);
+    expect(page.messages.map(row => row.id)).toEqual(['other']);
+    expect(f.calls.every(c => c.method === 'GET')).toBe(true);
+    page.ngOnDestroy();
+  });
+
   it('keeps a revoked share in the authenticated inbox with its actor and device, never as a device link', async () => {
     const f = inbox(), page = f.enter();
     try {
       await tick();
       const revoked = {
         ...item('revoked'), type: 'share.revoked', category: 'device_sharing',
-        title: '设备共享已撤销', body: '小林已撤销对“客厅温湿度计”的共享。',
+        title: '设备共享已撤销', body: '设备所有者「小林」已撤销「客厅温湿度计」的共享。',
         // Stale invitation metadata must not turn a revocation into an action.
         action: { type: 'share_invitation' as const, invitationId: 'A'.repeat(22) },
       };
@@ -94,6 +297,7 @@ describe('MessagePage with MessageService', () => {
       expect(page.detailItem).toMatchObject({
         id: revoked.id, type: 'share.revoked', body: revoked.body, action: null, unread: false,
       });
+      expect(page.detailBody).toBe(revoked.body);
       await page.openInvitation();
       expect(f.router.navigate).not.toHaveBeenCalled();
       expect(f.calls.filter(c => c.method !== 'GET').map(c => c.url)).toEqual([api.READ(revoked.id)]);
@@ -102,6 +306,99 @@ describe('MessagePage with MessageService', () => {
       f.service.reset();
     }
   });
+
+  it.each(['pending', 'regranted'] as const)(
+    'opens the original revocation after a new invitation for the same device (%s)', async state => {
+      const f = inbox();
+      const original: DeviceV2ReceivedDevice = {
+        logicalDeviceId: 'lamp', name: '阳台灯', deviceType: 'diy', tenantId: 'tenant', cloudEnabled: true,
+        cloudReachable: null, cloudLastSeenAt: null, manifestRevision: null, manifestFingerprint: null, manifestUpdatedAt: null,
+        share: { shareId: 'old', role: 'operator', commandEndpointKeys: ['power'], state: 'active',
+          version: 1, createdAt: 100, updatedAt: 100, revokedAt: null },
+      };
+      const replacement: DeviceV2ReceivedDevice = { ...original, name: '阅读灯',
+        share: { ...original.share, shareId: 'new', role: 'viewer', commandEndpointKeys: null, createdAt: 1700, updatedAt: 1700 } };
+      const action = { type: 'share_invitation', invitationId: 'A'.repeat(22) };
+      const invitation = { ...item('new-invitation'), type: 'share.invitation', category: 'device_sharing',
+        title: '设备分享邀请', body: '林工邀请你查看「阅读灯」。', createdAt: 1500, visibleAt: 1500 };
+      let devices = [original];
+      f.server.override = req => {
+        if (req.url === API.DEVICE_V2.RECEIVED_SHARES) return of(response({ devices }));
+        if (req.url === API.DEVICE_V2.INVITATION_INBOX && state === 'pending') {
+          return of(response({ items: [{
+            invitationId: action.invitationId, state: 'pending', targeted: true, expiresAt: Date.now() + 60000,
+            logicalDeviceId: replacement.logicalDeviceId, deviceName: replacement.name, deviceType: replacement.deviceType,
+            role: 'viewer', commandEndpointKeys: null,
+          }], nextCursor: null }));
+        }
+        if (req.url === api.UNREAD_SUMMARY) {
+          const total = f.server.items.filter(row => row.unread).length;
+          return of(response({ total, categories: { device_sharing: total }, beforeCursor: total ? 'before' : null }));
+        }
+        if (req.url === api.DETAIL(invitation.id) && state === 'pending') {
+          return of(response({ ...f.server.items.find(row => row.id === invitation.id), action }));
+        }
+      };
+      const [card] = await f.sharing.listReceived();
+      expect(card.share.role).toBe('operator');
+      devices = [];
+      await expect(f.sharing.listReceived()).resolves.toEqual([]);
+      const revoked = { ...item('old-revocation'), type: 'share.revoked', category: 'device_sharing',
+        title: '设备共享已撤销', body: '设备所有者「小林」已撤销「' + card.name + '」的共享。' };
+      const tap = parseMessageDeepLink('diandeng://message?messageId=' + revoked.id);
+      f.server.items = [revoked];
+      const page = f.enter();
+      try {
+        await tick();
+        expect(page.sharingUnreadCount).toBe(1);
+        if (state === 'regranted') devices = [replacement];
+        f.server.items.unshift(invitation);
+        f.messageIds$.next(invitation.id);
+        await tick();
+        expect(page.messages.map(row => row.id)).toEqual([invitation.id, revoked.id]);
+        expect(page.sharingUnreadCount).toBe(2);
+        if (state === 'pending') {
+          const pending = await f.sharing.listPendingInvitations();
+          expect(pending.items).toMatchObject([{
+            invitationId: action.invitationId, logicalDeviceId: card.logicalDeviceId, role: 'viewer',
+          }]);
+        }
+        expect(f.calls.every(c => c.method === 'GET')).toBe(true);
+
+        f.calls.length = 0;
+        f.routeTo(tap?.messageId ?? '');
+        await tick();
+        expect(page.detailItem).toMatchObject({ id: revoked.id, type: 'share.revoked', action: null, unread: false });
+        expect(page.detailBody).toBe('设备所有者「小林」已撤销「阳台灯」的共享。');
+        await page.openInvitation();
+        expect(f.router.navigate).not.toHaveBeenCalled();
+        expect(f.router.navigateByUrl).not.toHaveBeenCalled();
+        expect(f.invitationFlow.hasPending).toBe(false);
+        expect(f.calls.map(c => [c.method, c.url])).toEqual([
+          ['GET', api.DETAIL(revoked.id)], ['POST', api.READ(revoked.id)], ['GET', api.UNREAD_SUMMARY],
+        ]);
+        expect(page.messages.map(row => [row.id, row.unread])).toEqual([[invitation.id, true], [revoked.id, false]]);
+        expect(page.unreadTotal).toBe(1);
+        expect(page.sharingUnreadCount).toBe(1);
+        if (state === 'regranted') {
+          await expect(f.sharing.listReceived()).resolves.toMatchObject([{
+            logicalDeviceId: card.logicalDeviceId, share: { shareId: 'new', role: 'viewer', commandEndpointKeys: null },
+          }]);
+        } else {
+          await expect(f.sharing.listReceived()).resolves.toEqual([]);
+          // Only deliberately opening the newer invitation can stage its preview.
+          await page.openMessage(page.messages[0]);
+          await page.openInvitation();
+          expect(f.router.navigateByUrl).toHaveBeenCalledExactlyOnceWith('/share-invitation');
+          expect(f.invitationFlow.hasPending).toBe(true);
+          expect(f.calls.filter(c => c.method !== 'GET').map(c => c.url)).toEqual([api.READ(revoked.id), api.READ(invitation.id)]);
+        }
+        f.changeAccount();
+        expect(page.detailItem).toBeNull();
+        expect(page.sharingUnreadCount).toBe(0);
+        expect(f.invitationFlow.hasPending).toBe(false);
+      } finally { page.ngOnDestroy(); f.service.reset(); }
+    });
 
   it('retires an expired detail, keeps the other message and sends no read receipt during the check', async () => {
     vi.useFakeTimers();
@@ -130,6 +427,99 @@ describe('MessagePage with MessageService', () => {
       f.service.reset();
       vi.useRealTimers();
     }
+  });
+
+  describe('revocation detail expired while offline', () => {
+    beforeEach(() => { vi.useFakeTimers(); });
+    afterEach(() => { vi.useRealTimers(); });
+
+    async function expiredLink() {
+      const f = inbox();
+      const revoked = { ...item('revoked'), type: 'share.revoked', category: 'device_sharing',
+        body: '设备所有者「小林」已撤销「阳台灯」的共享。', unread: false, readAt: Date.now(), expiresAt: Date.now() + 100 };
+      f.server.items.push(revoked);
+      f.routeTo(revoked.id);
+      const page = f.enter();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(page.detailBody).toBe(revoked.body);
+      f.server.online = false;
+      f.server.items.pop();
+      f.calls.length = 0;
+      await vi.advanceTimersByTimeAsync(1100);
+      expect(page.expiryUnconfirmed()).toBe(true);
+      expect(page.detailBody).toBe(revoked.body);
+      expect(f.calls.map(c => c.url)).toEqual([api.DETAIL(revoked.id)]);
+      f.calls.length = 0;
+      f.server.online = true;
+      return { ...f, page, revoked, close: () => { page.ngOnDestroy(); f.service.reset(); } };
+    }
+
+    const missing = () => new HttpErrorResponse({ status: 404, error: { errorCode: 'MESSAGE_NOT_FOUND' } });
+
+    it.each(['resume', 'reconnect'])('confirms absence once after %s, even inside the duplicate window', async source => {
+      const f = await expiredLink();
+      try {
+        const detail = api.DETAIL(f.revoked.id);
+        f.server.override = req => req.url === detail ? throwError(missing) : undefined;
+        if (source === 'resume') { f.active.next(false); f.active.next(true); }
+        else f.inboxRecovered$.next(() => true);
+        await vi.advanceTimersByTimeAsync(0);
+        expect(f.page.detailItem).toBeNull();
+        expect(f.page.actionError).toContain('已不可用');
+        expect(f.page.messages.map(row => row.id)).toEqual(['first']);
+        expect(f.page.messages[0].unread).toBe(true);
+        expect(f.calls.filter(c => c.url === detail)).toHaveLength(1);
+        expect(f.calls.every(c => c.method === 'GET')).toBe(true);
+      } finally { f.close(); }
+    });
+
+    it('keeps an inconclusive retry manual across more reconnects and never marks read', async () => {
+      const f = await expiredLink();
+      try {
+        const detail = api.DETAIL(f.revoked.id);
+        f.server.override = req => req.url === detail ? throwError(() => new HttpErrorResponse({ status: 404 })) : undefined;
+        for (let n = 0; n < 3; n++) {
+          f.inboxRecovered$.next(() => true);
+          await vi.advanceTimersByTimeAsync(30000);
+        }
+        expect(f.calls.filter(c => c.url === detail)).toHaveLength(1);
+        expect(f.page.expiryUnconfirmed()).toBe(true);
+        expect(f.page.detailBody).toBe(f.revoked.body);
+        f.server.override = req => req.url === detail ? of(response(f.revoked)) : undefined;
+        f.page.retryExpiry();
+        f.page.retryExpiry();
+        await vi.advanceTimersByTimeAsync(30000);
+        expect(f.calls.filter(c => c.url === detail)).toHaveLength(2);
+        expect(f.page.expiryUnconfirmed()).toBe(false);
+        expect(f.page.detailBody).toBe(f.revoked.body);
+        expect(f.calls.every(c => c.method === 'GET')).toBe(true);
+      } finally { f.close(); }
+    });
+
+    it.each(['leave', 'switch', 'replace'])('discards the late retry after %s', async reason => {
+      const f = await expiredLink(), late = new Subject<HttpEvent<unknown>>();
+      try {
+        f.server.override = req => req.url === api.DETAIL(f.revoked.id) ? late : undefined;
+        f.inboxRecovered$.next(() => true);
+        await vi.advanceTimersByTimeAsync(0);
+        expect(f.calls.at(-1)?.url).toBe(api.DETAIL(f.revoked.id));
+        if (reason === 'leave') f.page.ionViewWillLeave();
+        if (reason === 'switch') f.changeAccount();
+        if (reason === 'replace') {
+          f.server.items.push({ ...item('new'), unread: false, readAt: Date.now() });
+          f.routeTo('new');
+          await vi.advanceTimersByTimeAsync(0);
+        }
+        const before = f.calls.length;
+        late.error(missing());
+        await vi.advanceTimersByTimeAsync(0);
+        expect(f.calls).toHaveLength(before);
+        expect(f.page.actionError).toBe('');
+        expect(f.router.navigate).not.toHaveBeenCalled();
+        if (reason === 'replace') expect(f.page.detailItem?.id).toBe('new');
+        if (reason === 'switch') expect(f.page.detailItem).toBeNull();
+      } finally { f.close(); }
+    });
   });
 
   it('receives new messages on foreground, opens the requested detail, reads once and reopens it', async () => {
@@ -464,6 +854,89 @@ describe('MessagePage with MessageService', () => {
     expect(f.calls.filter(c => c.url === api.MARK_ALL_READ)).toEqual([]);
     expect(page.actionError).toBe('');
     expect(page.unreadTotal).toBe(0);
+  });
+
+  it.each([
+    { order: 'mark-first', to: 'device_alarm', emptySnapshot: false, failReload: false },
+    { order: 'switch-first', to: undefined, emptySnapshot: false, failReload: false },
+    { order: 'switch-first', to: 'device_alarm', emptySnapshot: true, failReload: false },
+    { order: 'mark-first', to: 'device_alarm', emptySnapshot: false, failReload: true },
+  ] as const)('keeps the pending filter when mark-all wins ($order, empty=$emptySnapshot, offline=$failReload)',
+    async ({ order, to, emptySnapshot, failReload }) => {
+      const f = inbox(), page = f.enter(), categories: (string | null)[] = [];
+      const late = new Subject<HttpEvent<unknown>>(), post = new Subject<HttpEvent<unknown>>();
+      try {
+        await tick();
+        await page.selectCategory('device_sharing');
+        f.server.override = req => {
+          if (req.url === api.MARK_ALL_READ) return post;
+          if (req.url !== api.COLLECTION) return;
+          categories.push(req.params.get('category'));
+          if (categories.length === 1) return late;
+          if (categories.length === 2 && failReload) return throwError(() => new HttpErrorResponse({ status: 0 }));
+          const fresh = { ...item('fresh'), category: req.params.get('category') ?? 'system', readAt: 1001, unread: false };
+          return of(response({ items: [fresh], nextCursor: null }));
+        };
+        const first = order === 'mark-first' ? page.markAllRead() : page.selectCategory(to);
+        await tick();
+        if (emptySnapshot) f.server.items = [];
+        const second = order === 'mark-first' ? page.selectCategory(to) : page.markAllRead();
+        await tick();
+        f.server.items = [];
+        if (!emptySnapshot) post.next(response({ marked: 1, readAt: 1001 }));
+        await tick();
+        late.next(response({ items: [item('stale')], nextCursor: 'old-page' }));
+        await Promise.all([first, second]);
+        expect(categories).toEqual([to ?? null, to ?? null]);
+        if (failReload) {
+          expect(f.service.categoryFilter).toBe('device_sharing');
+          expect(page.listError).toContain('设备报警');
+          expect(page.messages[0].id).toBe('first');
+          // A delivery may reconcile the visible rows, not discard the user's retry.
+          f.messageIds$.next('fresh');
+          await tick();
+          expect(categories[2]).toBe('device_sharing');
+          expect(page.listError).toContain('设备报警');
+          await page.loadFirst('list');
+          expect(categories[3]).toBe(to);
+        }
+        expect(f.service.categoryFilter).toBe(to);
+        expect(page.messages.map(row => row.id)).toEqual(['fresh']);
+        expect(page.unreadTotal).toBe(0);
+        expect(f.service.nextCursor).toBeNull();
+        expect(f.calls.filter(call => call.method === 'POST')).toHaveLength(emptySnapshot ? 0 : 1);
+      } finally { page.ngOnDestroy(); f.service.reset(); }
+    });
+
+  it.each(['success', 'failure'] as const)('retains a failed filter retry through a later mark-all %s', async outcome => {
+    const f = inbox(), page = f.enter(), categories: (string | null)[] = [];
+    const post = new Subject<HttpEvent<unknown>>();
+    try {
+      await tick();
+      f.server.override = req => {
+        if (req.url === api.MARK_ALL_READ) return post;
+        if (req.url === api.COLLECTION) categories.push(req.params.get('category'));
+      };
+      const marking = page.markAllRead();
+      await tick();
+      f.server.online = false;
+      await page.selectCategory('device_alarm');
+      expect(page.listError).toContain('设备报警');
+      f.server.online = true;
+      if (outcome === 'success') {
+        f.server.items = [{ ...item('first'), unread: false, readAt: 1001 }];
+        post.next(response({ marked: 1, readAt: 1001 }));
+      } else post.error(new HttpErrorResponse({ status: 503 }));
+      await marking;
+      expect(f.service.categoryFilter).toBeUndefined();
+      expect(page.messages[0].unread).toBe(outcome === 'failure');
+      expect(page.listError).toContain('设备报警');
+      expect(categories).toEqual(outcome === 'success' ? ['device_alarm', null] : ['device_alarm']);
+      await page.loadFirst('list');
+      expect(f.service.categoryFilter).toBe('device_alarm');
+      expect(page.listError).toBe('');
+      expect(f.calls.filter(call => call.method === 'POST')).toHaveLength(1);
+    } finally { page.ngOnDestroy(); f.service.reset(); }
   });
 
   it.each([

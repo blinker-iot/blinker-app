@@ -31,6 +31,7 @@ export class WiFiProvAllocation {
     private readonly store: WiFiProvAllocationStore,
     private readonly management: Pick<DeviceV2ManagementService, 'createDeviceKeyV2' | 'revealDeviceKeyV2'>,
     private readonly assertCurrent: () => void,
+    private readonly onCreated?: (logicalDeviceId: string) => void,
   ) {}
 
   async create(instance: Uint8Array, name: string, mode?: WiFiProvCreateMode): Promise<DeviceKeyRevealData> {
@@ -48,6 +49,7 @@ export class WiFiProvAllocation {
     const record = await this.step(() => freshOnly
       ? this.store.prepareNew!(instance.slice(), name, mode) : this.store.prepare(instance.slice(), name, mode));
     let context = record.context;
+    let created = false;
     if (!context) {
       // Only the persisted record selects the request body. A gateway upgrade
       // or rollback since a lost CREATE must not change an in-flight request.
@@ -59,6 +61,7 @@ export class WiFiProvAllocation {
         throw Error('WIFIPROV_ALLOCATION_RESPONSE_INVALID');
       }
       context = allocationContext(device);
+      created = response.status === 201 && response.data.replayed === false;
       // Loss of this write replays CREATE with the same durable identity.
       await this.step(() => this.store.bind(instance, record.requestId, context!));
     }
@@ -69,6 +72,7 @@ export class WiFiProvAllocation {
     }
     const encoded = encodeBlinkerConfigInstall(revealed.data.deviceKey);
     encoded.fill(0);
+    if (created) this.onCreated?.(expected.logicalDeviceId);
     return revealed.data;
   }
 

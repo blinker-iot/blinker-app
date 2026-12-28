@@ -14,6 +14,8 @@ import { Router } from "@angular/router";
 import { App } from "@capacitor/app";
 
 import {
+  Capacitor,
+  registerPlugin,
   SystemBars,
   SystemBarsStyle,
   SystemBarType,
@@ -28,12 +30,17 @@ import {
 } from "./device-deep-link";
 
 import { parseMessageDeepLink } from "./message-deep-link";
+// The screen guard is loaded only by the QA entry. Release still type-checks
+// the optional notification wake hook, without importing its implementation.
+import type {} from "../../../compat/lab-screen-guard";
 import { parseShareInvitation } from "../device-v2/sharing/invitation-link";
 import { DeviceV2ShareInvitationService } from "./device-v2-share-invitation.service";
 import { NtfyService } from "./ntfy.service";
 import { AuthService, GITHUB_CALLBACK_URL } from "./auth.service";
+import { captureAuthSessionScope, isAuthSessionScopeCurrent } from "./auth-session-scope";
 import { returnAfterLogin } from "./login-return";
 import { UserService } from "./user.service";
+import { DataService } from "./data.service";
 import { NoticeService } from "./notice.service";
 
 import {
@@ -43,6 +50,10 @@ import {
   saveTheme,
 } from "../theme/theme";
 
+interface AndroidStatusBar {
+  setTheme(options: { dark: boolean }): Promise<void>;
+}
+
 @Injectable({
   providedIn: "root",
 })
@@ -50,6 +61,9 @@ import {
 export class ViewService {
   private notificationAttempt = 0;
   private activeTheme: AppTheme = "light";
+  private systemBarsTail: Promise<void> = Promise.resolve();
+  private observingSystemBars = false;
+  private androidStatusBar?: AndroidStatusBar;
   viewMode = "home";
   swipeEnable = true;
   menuSwipeEnable = false;
@@ -81,13 +95,15 @@ export class ViewService {
     private noticeService: NoticeService,
     private shareInvitation: DeviceV2ShareInvitationService,
     private ntfyService: NtfyService,
+    private dataService: DataService,
   ) {
     this.initializeTheme();
   }
 
-  async init() {
+  async init(launch?: { url?: string }) {
+    this.observeSystemBars();
     this.listenBackButton();
-    this.checkShortcut();
+    this.checkShortcut(launch);
     // ScreenOrientation.lock({ type: OrientationType.Portrait });
     this.getStatusBarHeight();
   }
@@ -120,16 +136,41 @@ export class ViewService {
   private applyTheme(theme: AppTheme): void {
     this.activeTheme = theme;
 
-    const isDark = theme === "dark";
-
     applyThemeToDocument(theme);
 
-    if (this.platform.is("hybrid")) {
-      void SystemBars.setStyle({
-        bar: SystemBarType.StatusBar,
-        style: isDark ? SystemBarsStyle.Dark : SystemBarsStyle.Light,
-      });
-    }
+    this.refreshSystemBars();
+  }
+
+  private refreshSystemBars(): void {
+    if (!this.platform.is('hybrid')) return;
+    // Native calls can settle out of order. Always apply the latest App theme
+    // through one queue, independently of an individual device panel skin.
+    this.systemBarsTail = this.systemBarsTail.catch(() => undefined).then(async () => {
+      const dark = this.activeTheme === 'dark';
+      if (Capacitor.getPlatform() === 'android' && Capacitor.isPluginAvailable('BlinkerStatusBar')) {
+        try {
+          // First change both together. Setting just the icons over the previous
+          // backdrop, even for one bridge round trip, can hide the clock.
+          this.androidStatusBar ??= registerPlugin<AndroidStatusBar>('BlinkerStatusBar');
+          await this.androidStatusBar.setTheme({ dark });
+        } catch {
+          // The built-in style is still available if the native window detached.
+        }
+        if (dark !== (this.activeTheme === 'dark')) return;
+      }
+      // Keep Capacitor's remembered style in sync for configuration changes.
+      await SystemBars.setStyle({ bar: SystemBarType.StatusBar,
+        style: dark ? SystemBarsStyle.Dark : SystemBarsStyle.Light });
+    }).catch(() => undefined);
+  }
+
+  private observeSystemBars(): void {
+    if (!this.platform.is('hybrid') || this.observingSystemBars) return;
+    this.observingSystemBars = true;
+    void App.addListener('appStateChange', ({ isActive }) => {
+      if (isActive) this.refreshSystemBars();
+    }).catch(() => { this.observingSystemBars = false; });
+    this.refreshSystemBars();
   }
 
   listenBackButton() {
@@ -188,34 +229,7 @@ export class ViewService {
 
           this.navCtrl.navigateRoot("/view/home");
         },
-      }, {
-        text: "地理视图",
-        handler: () => {
-          this.viewMode = "gis";
-
-          this.navCtrl.navigateRoot("/view/gis");
-        },
-      }// {
-        //   text: '卡片视图',
-        //   handler: () => {
-        //     this.viewMode = 'card'
-        //     this.navCtrl.navigateRoot('/view/card');
-        //   }
-        // },
-        // {
-        //   text: '列表视图',
-        //   handler: () => {
-        //     this.viewMode = 'list'
-        //     this.navCtrl.navigateRoot('/view/list');
-        //   }
-        // },
-        // {
-        //   text: '聚合视图',
-        //   handler: () => {
-        //     this.viewMode = 'dashboard'
-        //     this.navCtrl.navigateRoot('/view/dashboard');
-        //   }
-        // }
+      }
       ],
     });
 
@@ -223,7 +237,7 @@ export class ViewService {
   }
 
   // Route shortcuts, app links and native notification taps through validated inputs.
-  checkShortcut() {
+  checkShortcut(launch?: { url?: string }) {
     this.ntfyService.notificationActions$.subscribe(messageId => {
       // The native tap is explicit user input outside the WebView. Background
       // deliveries and inbox refreshes must leave the idle screen alone.
@@ -274,9 +288,10 @@ export class ViewService {
       console.warn("Unable to listen for app links", error);
     });
 
-    void App.getLaunchUrl()
-      .then((launch) => {
-        this.openAppLink(launch?.url);
+    const initialLink = launch ? Promise.resolve(launch) : App.getLaunchUrl();
+    void initialLink
+      .then((initial) => {
+        this.openAppLink(initial?.url);
       })
       .catch((error) => {
         console.warn("Unable to read the app launch URL", error);
@@ -288,14 +303,24 @@ export class ViewService {
       const login = this.authService.completeGithubLogin(url);
       if (login) void this.ngzone.run(async () => {
         try {
-          await this.noticeService.showLoading("login");
-          const result = await login;
+          const scope = captureAuthSessionScope();
+          // The exchange can finish while the loading overlay is still opening.
+          // Capture its session then, before a later login can take its place.
+          const [{ result, epoch, account }] = await Promise.all([
+            login.then(result => ({ result, epoch: this.dataService.sessionEpoch, account: this.dataService.auth?.uuid })),
+            this.noticeService.showLoading("login"),
+          ]);
           // Return targets come from the existing login page, never from the OAuth callback.
           const path = this.router.url;
           const params = /^\/login(?:[?#]|$)/.test(path) ? this.router.parseUrl(path).queryParamMap : undefined;
           if (result === "success") {
+            // New GitHub grants have no UUID until /me resolves it. A renewed
+            // session keeps its epoch and any previously resolved identity.
+            const current = () => this.dataService.sessionEpoch === epoch && this.authService.isLogin()
+              && isAuthSessionScopeCurrent(scope) && (!account || this.dataService.auth?.uuid === account);
+            if (!current()) return;
             await this.userService.getAllInfo();
-            if (this.authService.isLogin()) {
+            if (current() && this.dataService.auth?.uuid?.trim()) {
               await returnAfterLogin(this.navCtrl, params, this.shareInvitation.hasPending);
             }
           } else if (result === "needs_wechat_bind") {
@@ -322,9 +347,20 @@ export class ViewService {
     }
 
     if (url?.startsWith('diandeng://share/') && parseShareInvitation(url)) {
-      this.ngzone.run(() => {
-        this.shareInvitation.stage(url);
-        void this.router.navigate(['/share-invitation'], { replaceUrl: true });
+      void this.ngzone.run(async () => {
+        // A dirty editor can veto navigation. Only the receiving page starts
+        // the preview, and a cancelled transition retires only its own proof.
+        const abandon = this.shareInvitation.preparePastedInvitation(url, 'native');
+        if (!abandon) return;
+        if (/^\/share-invitation\/?(?:[?#]|$)/.test(this.router.url)) {
+          await this.shareInvitation.refresh();
+          return;
+        }
+        let opened = false;
+        try {
+          opened = await this.router.navigate(['/share-invitation'], { replaceUrl: true });
+        } catch { /* Leave the current route in place. */ }
+        finally { if (!opened) abandon(); }
       });
 
       return;

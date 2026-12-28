@@ -1,13 +1,13 @@
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
-import { ChangeDetectorRef, Component, Input, TemplateRef, signal } from '@angular/core';
+import { ChangeDetectorRef, TemplateRef, signal } from '@angular/core';
 import { TestBed } from '@angular/core/testing';
 import { By } from '@angular/platform-browser';
 import { ActivatedRoute, provideRouter } from '@angular/router';
 import { AlertController, IonModal, NavController, provideIonicAngular } from '@ionic/angular/standalone';
 import { provideTranslateService, TranslateService } from '@ngx-translate/core';
-import { Subject } from 'rxjs';
-import { BDeviceImgComponent } from '../../core/components/b-device-img/b-device-img.component';
+import { Subject, of } from 'rxjs';
+import { ImageService } from '../../core/services/image.service';
 import { DEVICE_CONSOLE_HOST } from '../../core/device-v2/console-host';
 import { DataService } from '../../core/services/data.service';
 import { DeviceConsoleService } from '../../core/services/device-console.service';
@@ -23,9 +23,6 @@ import { DeviceSharePage } from './device-share/device-share';
 import { ShareInvitationPage } from './share-invitation/share-invitation.page';
 import { ShareManagerPage } from './share-manager/share-manager.page';
 
-@Component({ selector: 'b-device-img', template: '' })
-class DeviceImageStub { @Input() deviceId?: string; }
-
 const ID = 'ui6-owned-device', TOKEN = 'A'.repeat(43);
 const dictionary = JSON.parse(readFileSync(resolve('public/i18n/zh_cn/zh_cn.json'), 'utf8'));
 const originalDeployment = environment.deployment;
@@ -33,16 +30,20 @@ const modalViews: { destroy(): void }[] = [];
 
 async function render(kind: 'manager' | 'device' | 'invitation', authenticated = true) {
   const device: any = { cloudEnabled: true, config: { mode: 'bbp2', customName: '客厅设备与长名称', isShared: false } };
-  const data: any = { auth: authenticated ? { uuid: 'ui6-account', accessToken: 'fixture' } : null, sessionEpoch: 1,
-    hasLeftShare: () => false,
-    authDataChanged: new Subject<void>(), deviceDataLoader: new Subject<boolean>(),
-    device: { list: [ID], dict: { [ID]: device } }, share: { byDevice: {}, received: [] }, getDevice: vi.fn(() => device) };
+  const data: any = Object.defineProperties(new DataService(), {
+    auth: { value: authenticated ? { uuid: 'ui6-account', accessToken: 'fixture' } : null, writable: true },
+    sessionEpoch: { value: 1, writable: true },
+  });
+  data.device = { list: [ID], dict: { [ID]: device } };
+  data.getDevice = vi.fn(() => device);
+  data.authRestoreCompleted.next(true);
+  data.initCompleted.next(true);
   const sharing = { watchOwnerChanges: vi.fn(() => ({ unsubscribe: vi.fn() })),
     listReceived: vi.fn(async () => []), listPendingInvitations: vi.fn(async () => ({ items: [], nextCursor: null })),
     listDevice: vi.fn(async () => ({ logicalDeviceId: ID, shares: [], invitations: [] })), createInvitation: vi.fn(),
     revokeShare: vi.fn(), leaveShare: vi.fn(), updateShare: vi.fn(), revokeInvitation: vi.fn(), getInvitation: vi.fn() };
   const invitation = { state: signal<any>({ phase: 'empty' }), refresh: vi.fn(), accept: vi.fn(), decline: vi.fn(),
-    clear: vi.fn(), stage: vi.fn(() => true), stageDirected: vi.fn(() => true), code: TOKEN };
+    clear: vi.fn(), stage: vi.fn(() => true), prepareDirectedInvitation: vi.fn(() => vi.fn()), code: TOKEN };
   const users = { getAllInfo: vi.fn(async () => true) }, notices = { showToast: vi.fn() };
   const nav = { navigateForward: vi.fn(), navigateBack: vi.fn() };
   const bookmarks = { items: signal<any[]>([]), loading: signal(false), error: signal(''), load: vi.fn(), remove: vi.fn() };
@@ -52,12 +53,14 @@ async function render(kind: 'manager' | 'device' | 'invitation', authenticated =
   const module = TestBed.configureTestingModule({ imports: [type], providers: [provideRouter([]), provideIonicAngular({ animated: false }),
     provideTranslateService(), { provide: ActivatedRoute, useValue: { snapshot: { params: { id: ID }, paramMap: { get: () => null }, queryParamMap: { get: () => null } } } },
     { provide: DataService, useValue: data }, { provide: DeviceV2SharingService, useValue: sharing },
+    { provide: ImageService, useValue: { loader: of(true), resolveDeviceImage: () => ({
+      light: 'devices/home-living/unknown-device-light.webp', dark: 'devices/home-living/unknown-device-dark.webp',
+    }) } },
     { provide: DeviceV2ShareInvitationService, useValue: invitation }, { provide: UserService, useValue: users },
     { provide: NoticeService, useValue: notices }, { provide: NavController, useValue: nav },
     { provide: PublicConsoleBookmarksService, useValue: bookmarks }, { provide: DeviceConsoleService, useValue: consoles },
     { provide: DeviceV2BleService, useValue: { canManagePresenceCredential: vi.fn(async () => false) } },
     { provide: DEVICE_CONSOLE_HOST, useValue: host }, { provide: AlertController, useValue: { create: vi.fn() } }] });
-  if (kind === 'manager') module.overrideComponent(ShareManagerPage, { remove: { imports: [BDeviceImgComponent] }, add: { imports: [DeviceImageStub] } });
   await module.compileComponents();
   const translate = TestBed.inject(TranslateService);
   translate.setTranslation('zh_cn', dictionary);
@@ -162,6 +165,36 @@ describe('UI6 production sharing grouping and permission boundaries', () => {
     expect(f.sharing.leaveShare).not.toHaveBeenCalled();
   });
 
+  it('does not present an offline owner check as an empty member list and coalesces manual retries', async () => {
+    const f = await render('manager');
+    let check!: (hint: boolean, current: () => boolean) => Promise<void>;
+    Object.assign(f.sharing, { watchOwnerChanges: (read: typeof check) => { check = read; } });
+    f.page.ionViewDidEnter();
+    f.sharing.listDevice.mockRejectedValueOnce(Error('offline'));
+    await expect(check(true, () => true)).rejects.toThrow('offline');
+    await f.fixture.whenStable();
+    expect(f.element.querySelector('.device-copy')?.textContent).not.toContain('未添加成员');
+    expect(f.element.querySelector('[role=alert]')?.textContent).toContain('部分分享信息暂未刷新');
+    const retry = f.element.querySelector<HTMLButtonElement>('[role=alert] button')!;
+    expect(retry.textContent).toContain('重试');
+    let finish!: () => void;
+    f.sharing.listDevice.mockImplementationOnce(() => new Promise(resolve => {
+      finish = () => resolve({ logicalDeviceId: ID, invitations: [], shares: [{ shareId: 's', state: 'active' }] } as any);
+    }));
+    retry.click();
+    retry.click();
+    await f.fixture.whenStable();
+    expect(retry.disabled).toBe(true);
+    expect(f.sharing.listDevice).toHaveBeenCalledTimes(2);
+    finish();
+    await vi.waitFor(() => expect(f.page.loadError).toBe(''));
+    await f.fixture.whenStable();
+    expect(f.element.querySelector('[role=alert]')).toBeNull();
+    expect(f.element.querySelector('.device-copy small')?.textContent).toContain('1 位成员');
+    await check(false, () => true);
+    expect(f.sharing.listDevice).toHaveBeenCalledTimes(2);
+  });
+
   it('keeps a pending link sheet open but removes spent links and permission toggles', async () => {
     const f = await render('device');
     const invitation = { invitationId: 'open', invitationCode: TOKEN, state: 'pending', role: 'viewer' };
@@ -234,7 +267,7 @@ describe('UI6 production sharing grouping and permission boundaries', () => {
     expect(f.sharing.listDevice).not.toHaveBeenCalled();
     expect(f.users.getAllInfo).not.toHaveBeenCalled();
     expect(f.invitation.accept).not.toHaveBeenCalled();
-    for (const action of [f.invitation.stage, f.invitation.stageDirected, f.invitation.decline, f.invitation.refresh,
+    for (const action of [f.invitation.stage, f.invitation.prepareDirectedInvitation, f.invitation.decline, f.invitation.refresh,
       f.sharing.createInvitation, f.sharing.getInvitation, f.sharing.revokeInvitation, f.sharing.revokeShare,
       f.sharing.leaveShare, f.sharing.updateShare, f.nav.navigateForward, ...Object.values(extra)]) {
       expect(action).not.toHaveBeenCalled();
@@ -243,6 +276,7 @@ describe('UI6 production sharing grouping and permission boundaries', () => {
 
   it('separates pending invitations, account shares and local public bookmarks, retaining exact actions', async () => {
     const f = await render('manager'); f.page.tab = 'received';
+    f.nav.navigateForward.mockResolvedValueOnce(true);
     f.page.pendingInvitations = [{ invitationId: 'invite', deviceName: '待接受设备', role: 'viewer', canEditConsole: true }];
     f.data.share.received = [{ logicalDeviceId: 'received', name: '已共享设备', share: { role: 'operator', canEditConsole: false } }];
     f.bookmarks.items.set([{ region: 'china', logicalDeviceId: 'public', name: '公开收藏', token: TOKEN }]); await update(f);
@@ -251,12 +285,14 @@ describe('UI6 production sharing grouping and permission boundaries', () => {
     expect(f.element.querySelector('.local-bookmarks .section-note')?.textContent).toContain('不代表已加入账号共享');
     expect(f.element.querySelector('.local-bookmarks small')?.textContent).toContain('公开设备 · 仅查看');
     f.element.querySelector<HTMLButtonElement>('.pending-invitations .device-row')!.click(); await f.fixture.whenStable();
-    expect(f.invitation.stageDirected).toHaveBeenCalledWith('invite'); expect(f.nav.navigateForward).toHaveBeenCalledWith('/share-invitation');
+    expect(f.invitation.prepareDirectedInvitation).toHaveBeenCalledWith('invite'); expect(f.nav.navigateForward).toHaveBeenCalledWith('/share-invitation');
     expect(f.invitation.accept).not.toHaveBeenCalled();
   });
 
   it('retains loaded shares beside partial refresh errors rather than replacing them with an empty success', async () => {
-    const f = await render('manager'); f.page.tab = 'received'; f.page.loadError = '部分分享信息暂未刷新，请重试';
+    const f = await render('manager'); f.page.tab = 'received';
+    f.sharing.listReceived.mockRejectedValueOnce(Error('offline'));
+    await f.page.loadShares();
     f.page.invitationError = '待处理邀请暂未刷新，请重试';
     f.data.share.received = [{ logicalDeviceId: 'received', name: '保留的设备', share: { role: 'viewer' } }]; await update(f);
     expect(f.element.querySelectorAll('[role="alert"]')).toHaveLength(2);

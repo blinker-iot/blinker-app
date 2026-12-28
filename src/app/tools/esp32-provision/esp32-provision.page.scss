@@ -67,6 +67,7 @@ main.tool-page-shell { max-width: 720px; min-height: auto; }
 .device-copy strong, .network-row strong { font-size: 0.9375rem; line-height: 1.5; overflow-wrap: anywhere; }
 .device-copy > span, .network-row small { color: var(--blinker-text-secondary); font-size: 0.8125rem; font-weight: 400; line-height: 1.5; overflow-wrap: anywhere; }
 .rssi, .network-row b { flex-shrink: 0; color: var(--blinker-text-secondary); font-size: 0.8125rem; line-height: 1.5; font-weight: 400; }
+.network-row strong { white-space: pre-wrap; white-space: break-spaces; }
 .network-row.selected { outline: 2px solid var(--ion-color-primary); outline-offset: -2px; }
 .device-empty { padding: 20px 8px; display: grid; justify-items: center; gap: 8px; text-align: center; color: var(--blinker-text-secondary); }
 .device-empty > i { font-size: 28px; }

@@ -5,7 +5,7 @@ import { generateAutomaticPageLayout } from '../../../core/device-v2/automatic-p
 import { capabilityDisplayName } from '../../../core/device-v2/display-metadata';
 
 import {
-  generateDefaultPageLayout, PageLayout, PageWidgetOptions, PageWidgetType, PageWidgetVariant, parsePageLayout, reflowPageWidgets,
+  generateDefaultPageLayout, isExtraReading, PageLayout, PageWidgetOptions, PageWidgetType, PageWidgetVariant, parsePageLayout, reflowPageWidgets,
   variantsFor,
 } from '../../../core/device-v2/page-layout';
 
@@ -29,7 +29,7 @@ export interface InterfaceTile {
   // Presentation chosen by AI; absent means the field's default variant.
   variant?: PageWidgetVariant;
 
-  // 附属读数 chosen by AI: the components (and their fields) shown in the note line.
+  // Secondary readings from a saved panel or a validated V2 proposal.
   extras?: { id: string; key: string }[];
 
   icon?: string;
@@ -90,13 +90,21 @@ export function capabilityTiles(device: BlinkerDevice, snapshot?: DeviceUiSnapsh
 
   try { panel = readLegacyPanel(device); } catch { return []; }
 
+  // An extra may have a binding but no card of its own. Match the device
+  // panel's first binding for each key and preserve the widget's key order.
+  const bindings = Object.entries(panel.bindings);
   return panel.document.widgets.map(widget => {
     const binding = panel.bindings[widget.widgetId];
     const field = legacyField(binding, device);
+    const extras = widget.extraKeys?.flatMap(key => {
+      const extra = bindings.find(([, item]) => item?.field?.key === key);
+      return extra && isExtraReading(extra[1].field, widget.variant) ? [{ id: extra[0], key }] : [];
+    });
 
     return { id: widget.widgetId, key: field.key, title: widget.title || field.key,
       type: widget.type, value: displayValue(field.value),
       level: sliderLevel(field.value, field.minimum, field.maximum), unit: field.unit || '',
+      ...(extras?.length ? { extras } : {}),
       width: widget.grid.width as InterfaceTile['width'], height: widget.grid.height,
       variant: widget.variant, emphasized: widget.appearance === 'emphasized', legacy: { ...binding.source } };
   });

@@ -44,10 +44,10 @@ test('Chromium 80 startup, routing and idle protection', {
     const version = await browser.version();
     assert.match(version, /^HeadlessChrome\/80\./);
     console.log(version);
-    for (const scenario of ['delay', 'guard', 'modal', 'missing', 'failed']) {
+    for (const scenario of ['delay', 'guard', 'modal', 'missing', 'failed', 'android-default', 'android-dark']) {
       const page = await browser.newPage();
       const errors = [];
-      const light = scenario === 'guard';
+      const light = scenario === 'guard' || scenario === 'android-default';
       let release;
       const held = new Promise(resolve => { release = resolve; });
       await page.setViewport({ width: 320, height: 568, isMobile: true, hasTouch: true });
@@ -79,8 +79,9 @@ test('Chromium 80 startup, routing and idle protection', {
         return request.abort();
       });
       await page.evaluateOnNewDocument((mode) => {
+        if (mode.startsWith('android-')) window.Capacitor = { getPlatform: () => 'android' };
         if (mode === 'guard') localStorage.setItem('blinker-theme', 'light');
-        else if (mode === 'failed') localStorage.setItem('blinker-theme', 'dark');
+        else if (mode === 'failed' || mode === 'android-dark') localStorage.setItem('blinker-theme', 'dark');
         else localStorage.removeItem('blinker-theme');
         if (mode === 'delay') {
           window.clock = 0;

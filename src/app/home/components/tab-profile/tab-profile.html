@@ -45,6 +45,9 @@
         </div>
         <div class="info">
           <div class="name">{{ userName }}</div>
+          @if (contactHint; as contact) {
+            <bdi class="account-contact" dir="ltr">{{ contact }}</bdi>
+          }
         </div>
         <i class="fa-light fa-chevron-right profile-arrow" aria-hidden="true"></i>
       </button>

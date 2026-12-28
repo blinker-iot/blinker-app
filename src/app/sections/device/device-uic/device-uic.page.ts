@@ -4,7 +4,7 @@ import { GenerationDurationComponent } from './generation-duration.component';
 import { GenerationCreditsComponent, generationCreditScope } from './generation-credits.component';
 import { OriginalAiStudioComponent } from '../../../device/imported-layout/original-ai-studio.component';
 import { originalSkin, type OriginalSkin } from '../../../device/imported-layout/imported-document';
-import { OriginalLayoutApplyService, type OriginalLayoutApplication } from './original-layout-apply.service';
+import { OriginalLayoutApplyService, OriginalLayoutDraftError, type OriginalLayoutApplication } from './original-layout-apply.service';
 import { isOriginalEditing } from './original-layout-editing';
 import { originalReadings } from '../../../device/imported-layout/original-binding';
 import { panelWriteUnconfirmed } from '../../../core/device-v2/panel-write';
@@ -47,6 +47,7 @@ import { legacyPreviewCards } from './legacy-preview-cards';
 
 type Method = 'automatic' | 'ai' | 'classic' | 'custom';
 type OriginalApproval = { entries: OriginalAiStudioComponent['entries']; scope: string; application?: OriginalLayoutApplication };
+const originalDraftWarning = '本机旧版布局已损坏或与同步的布局不匹配。原稿和预览均已保留，请先在设备页核对旧版布局。';
 const PREVIEW_HISTORY_LIMIT = 240;
 
 @Component({
@@ -115,7 +116,7 @@ export class DeviceUicPage implements OnInit, OnDestroy {
   private appearanceRead = 0;
   private originalAppearance?: { scope: string; skin: OriginalSkin };
   get originalPreviewSkin(): OriginalSkin {
-    if (!this.canApplyOriginal) return this.plainOriginalSkin;
+    if (!this.canPreviewOriginal) return this.plainOriginalSkin;
     return this.originalCheck?.application?.skin
       ?? (this.originalAppearance?.scope === this.originalScope ? this.originalAppearance.skin : this.plainOriginalSkin);
   }
@@ -196,6 +197,10 @@ export class DeviceUicPage implements OnInit, OnDestroy {
   get customReady() { return this.layoutReady; }
   get customRecord() { return this.legacyRecord; }
   get generationActive(): boolean { return !this.destroyed && this.pageVisible && this.appActive; }
+  // Token renewal publishes the replacement before persistence. Only block
+  // new paid requests, independently of the balance and in-flight generation.
+  readonly generationAuthSettled = () => this.deviceSession === this.data.sessionEpoch
+    && (!this.data.auth?.accessToken || this.data.isAuthCommitted !== false);
   // Legacy panel reads install the actual widget bindings. Only V2 has a
   // separate accepted manifest from which it can safely generate while loading.
   get waitingForLegacyPanel(): boolean { return !this.isV2 && !this.layoutReady; }
@@ -243,20 +248,27 @@ export class DeviceUicPage implements OnInit, OnDestroy {
   private async readOriginalAppearance(): Promise<void> {
     const version = ++this.appearanceRead;
     this.originalAppearance = undefined;
-    if (!this.canApplyOriginal || !this.originalLayouts || isOriginalEditing(this.id)) return;
+    if (!this.canPreviewOriginal || !this.originalLayouts || isOriginalEditing(this.id)) return;
     const device = this.device!, scope = this.originalScope;
+    const current = () => version === this.appearanceRead && device === this.device
+      && this.canPreviewOriginal && this.originalScope === scope && !this.originalCheck;
     try {
       // Only retain the display values. Confirmation always checks the latest
       // source, local edits and permissions again, even for a cached preview.
       const preview = await this.originalLayouts.prepare(device);
-      if (version !== this.appearanceRead || !preview?.skin || device !== this.device
-        || !this.canApplyOriginal || this.originalScope !== scope || this.originalCheck) return;
+      if (!current() || !preview?.skin) return;
+      if (this.originalApplyMessage === originalDraftWarning) this.originalApplyMessage = '';
       this.originalAppearance = { scope, skin: preview.skin };
       this.render();
-    } catch { /* A missing appearance cannot block the basic layout. */ }
+    } catch (error) {
+      if (current() && error instanceof OriginalLayoutDraftError) {
+        this.originalApplyMessage = originalDraftWarning;
+        this.render();
+      }
+    }
   }
 
-  get canApplyOriginal(): boolean {
+  private get canPreviewOriginal(): boolean {
     const device = this.device;
     return this.showingOriginal && this.generationActive && !this.saving && !this.generating
       && !!this.data.auth?.uuid && !!this.data.auth?.accessToken && this.data.isAuthCommitted
@@ -264,6 +276,27 @@ export class DeviceUicPage implements OnInit, OnDestroy {
       && !device.config.isShared && !device.config.isPreview && !device.config.disabled
       && device.config.canEditConsole !== false && device.config.panelMode !== 'custom'
       && !!this.snapshot?.manifestAccepted && !!this.snapshot.manifestFingerprint && !this.snapshot.accessInvalidated;
+  }
+
+  // The local board can be previewed while the Console read is pending. Its
+  // result may still switch panel mode, hide a field or revoke editing.
+  get originalConsoleNeedsRead(): boolean {
+    return this.showingOriginal && cloudConsole(this.device) && (!this.layoutReady || this.consoleRefreshRequired
+      || this.consoleSession !== this.data.sessionEpoch || this.consoleRevision === undefined || this.aiConsoleChanged);
+  }
+
+  get canApplyOriginal(): boolean {
+    return this.canPreviewOriginal && !this.originalConsoleNeedsRead;
+  }
+
+  dismissOriginalApply(): void {
+    // Starting a check retires any in-flight background read. If the user
+    // cancels before either one provided a skin, restore only the appearance.
+    // Leaving the page or losing access must never start a read.
+    const check = this.originalCheck;
+    this.cancelOriginalApply();
+    if (check && !check.application && this.originalAppearance?.scope !== check.scope
+      && this.originalScope === check.scope && this.canPreviewOriginal) void this.readOriginalAppearance();
   }
 
   cancelOriginalApply(): void {
@@ -290,16 +323,17 @@ export class DeviceUicPage implements OnInit, OnDestroy {
     this.appearanceRead++;
     this.originalApplyMessage = '';
     let application: OriginalLayoutApplication | undefined;
+    let invalidDraft = false;
     try {
       application = await this.originalLayouts.prepare(this.device!);
-    } catch { /* The preview stays intact on a failed read. */ }
+    } catch (error) { invalidDraft = error instanceof OriginalLayoutDraftError; }
     if (this.originalCheck !== check) return;
     if (application && this.currentOriginalApproval(check)) {
       this.originalCheck = { ...check, application };
       if (application.skin) this.originalAppearance = { scope: check.scope, skin: application.skin };
     } else {
       this.originalCheck = undefined;
-      this.originalApplyMessage = '暂时无法核对这台设备的旧版布局。预览已保留，请稍后重试。';
+      this.originalApplyMessage = invalidDraft ? originalDraftWarning : '暂时无法核对这台设备的旧版布局。预览已保留，请稍后重试。';
     }
     this.render();
   }
@@ -386,8 +420,10 @@ export class DeviceUicPage implements OnInit, OnDestroy {
 
       const value = this.previewValue(field);
 
+      // Match DeviceV2Page.fieldTitle: a raw endpoint key leaves the title dynamic.
       return { widget: { ...widget, title: capabilityDisplayName(this.device,
-        { key: field.key, kind: field.manifestKind, type: field.manifestType, valueType: field.valueType }, widget.title) },
+        { key: field.key, kind: field.manifestKind, type: field.manifestType, valueType: field.valueType },
+        widget.title === field.key ? undefined : widget.title) },
         field, value, extras, history: this.previewHistory.get(field.key), display: displayValue(value),
         draft: value == null ? '' : String(value), error: '', disabled: false };
     });
@@ -543,6 +579,7 @@ export class DeviceUicPage implements OnInit, OnDestroy {
 
     const version = ++this.refreshVersion;
 
+    if (this.showingOriginal && cloudConsole(this.device)) this.cancelOriginalApply();
     this.loading = true;
     this.layoutReady = false;
     this.error = '';
@@ -590,6 +627,7 @@ export class DeviceUicPage implements OnInit, OnDestroy {
     if (this.generating || this.saving || this.waitingForLegacyPanel) return;
     if (this.device.config.isPreview) { this.error = '体验设备可预览布局，请登录并选择自己的设备后使用 AI 生成。'; return; }
     if (!this.data.auth?.accessToken) { this.error = '请先登录后使用 AI 生成。'; return; }
+    if (!this.generationAuthSettled()) return;
 
     if (!this.sourceTiles.length) {
       this.error = this.missingCapabilityMessage;
@@ -749,6 +787,7 @@ export class DeviceUicPage implements OnInit, OnDestroy {
     };
     this.saving = true;
     this.error = '';
+    this.generationNotice = '';
 
     this.render();
 
@@ -819,9 +858,14 @@ export class DeviceUicPage implements OnInit, OnDestroy {
         if (!sameOwner()) return;
       }
       device.subject.next({ key: 'component', value: component, source: 'device-uic' });
-      await this.notice.showToast(switched ? '新界面已应用' : '新版布局已保存，请在设备主题中切换到新版。');
+      // The write is committed. A toast or route failure must not suggest repeating it.
+      const savedMessage = switched ? '新界面已应用' : '新版布局已保存，请在设备主题中切换到新版。';
+      try { await this.notice.showToast(savedMessage); } catch { /* Still open the device page. */ }
       if (!current()) return;
-      await this.nav.navigateRoot(`/device/${encodeURIComponent(this.id)}`);
+      try {
+        if (await this.nav.navigateRoot(`/device/${encodeURIComponent(this.id)}`) !== false) return;
+      } catch { /* The editor is still open. Keep the confirmed save visible here. */ }
+      if (current()) this.generationNotice = switched ? '新界面已应用，请返回设备页查看，无需再次保存。' : savedMessage;
     } catch (error) {
       if (!current()) return;
       const code = (error as { code?: string })?.code;
@@ -999,20 +1043,20 @@ export class DeviceUicPage implements OnInit, OnDestroy {
     this.render();
   }
 
-  // Console visibility and edit rights can change without a new device manifest.
-  // Live values never change the identity of a draft.
+  // Keep the endpoint binding and the fields sent by workflowManifest, even
+  // when the manifest fingerprint is unchanged. Exclude live samples.
   private visibleBindings(): string {
     const snapshot = this.snapshot;
     if (!snapshot?.manifestAccepted || snapshot.accessInvalidated || !this.canEdit || this.device?.config.disabled) return '';
     const hidden = new Set(this.device?.config.hiddenEndpointKeys);
     return JSON.stringify(snapshot.endpoints.filter(field => !hidden.has(field.key))
-      .map(field => [field.id, field.key, field.role, field.valueType, field.readable, field.writable]));
+      .map(field => [field.id, field.key, field.role, field.valueType, field.readable, field.writable,
+        field.notifies, field.minimum, field.maximum, field.step, field.maxLength, field.unit, field.choices]));
   }
 
   private syncAiInputs(updateReadings = false): void {
     if (this.selected !== 'ai' || !this.device || !this.isV2 || !this.snapshot) return;
-    // A range, unit, permission or session transition can retire the original
-    // confirmation without changing the modern editor's visible field list.
+    // The original editor also checks its own field types and session.
     if (this.originalCheck && !this.currentOriginalApproval(this.originalCheck)) {
       this.cancelOriginalApply();
       this.render();
@@ -1186,7 +1230,9 @@ export class DeviceUicPage implements OnInit, OnDestroy {
   private sameLegacyBindings(source: InterfaceTile[]): boolean {
     if (source.length !== this.sourceTiles.length) return false;
     // Preserve array order but ignore object key order after a JSONB round trip.
-    const sourceKey = (tile: InterfaceTile) => JSON.stringify(tile.legacy, (_, value) =>
+    // A secondary reading may have no separate card. Reordering or removing it
+    // in another session also changes the meaning of this draft.
+    const sourceKey = (tile: InterfaceTile) => JSON.stringify([tile.legacy, tile.extras ?? []], (_, value) =>
       value && typeof value === 'object' && !Array.isArray(value)
         ? Object.fromEntries(Object.keys(value).sort().map(key => [key, value[key]])) : value);
     const byId = new Map(source.map(tile => [tile.id, tile]));

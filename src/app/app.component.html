@@ -1,5 +1,6 @@
 <div class="app-container" [ngClass]="{ 'pc-mobile-view': isPcBrowser }">
   <ion-app [ngClass]="{ pwa: isPWA }">
+    <bl-original-switch-optics />
     <ion-router-outlet
       [swipeGesture]="swipeEnable"
       [animation]="routerAnimation"

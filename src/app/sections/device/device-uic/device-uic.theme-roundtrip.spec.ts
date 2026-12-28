@@ -19,6 +19,7 @@ import { DeviceV2PageLayoutService } from '../../../core/services/device-v2-page
 import { LegacyImportService } from '../../../core/services/legacy-import.service';
 import { NativeService } from '../../../core/services/native.service';
 import { NoticeService } from '../../../core/services/notice.service';
+import { saveTheme, type AppTheme } from '../../../core/theme/theme';
 import { ViewService } from '../../../core/services/view.service';
 import { DebugService } from '../../../debug/debug.service';
 import { DevicePage } from '../../../device/device.page';
@@ -58,6 +59,10 @@ describe('AI layouts on a retained DevicePage', () => {
       capabilities: { canRead: true, canCommand: true, commandEndpointKeys: null, canEditConsole: true, canManageSharing: true } };
     const save = vi.fn(async (_id, change) => consoleRecord = { ...consoleRecord, revision: consoleRecord.revision + 1,
       layout: { ...change.layout, revision: 1 }, uiConfig: change.uiConfig });
+    const view = { theme: 'light' as AppTheme, setTheme: vi.fn((theme: AppTheme) => {
+      view.theme = theme;
+      saveTheme(theme);
+    }) };
     const send = vi.fn(), nav = { navigateRoot: vi.fn() };
     let title = '';
     const generate = vi.fn(async (_prompt, source: InterfaceTile[]) => ({ summary: 'fixture',
@@ -75,7 +80,9 @@ describe('AI layouts on a retained DevicePage', () => {
         { provide: DataService, useValue: data }, { provide: NavController, useValue: nav },
         { provide: DeviceService, useValue: {} }, { provide: DevicePanelService, useValue: {} },
         { provide: NoticeService, useValue: { showToast: vi.fn() } },
-        { provide: ViewService, useValue: { theme: 'light' } }, { provide: DebugService, useValue: { init: vi.fn(), end: vi.fn() } },
+        // Mirror ViewService.setTheme: update the current theme and persist it,
+        // since theme-link verifies the stored theme after a linked change.
+        { provide: ViewService, useValue: view }, { provide: DebugService, useValue: { init: vi.fn(), end: vi.fn() } },
         { provide: NativeService, useValue: { vibrate: vi.fn() } }, { provide: LayouterService, useValue: { send } },
         { provide: SessionLayoutPreviews, useValue: { remember: vi.fn(), read: vi.fn(), forget: vi.fn() } },
         { provide: DeviceV2PageLayoutService, useValue: {} },

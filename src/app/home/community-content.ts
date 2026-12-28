@@ -1,6 +1,9 @@
 export const COMMUNITY_CATEGORIES = [
   { id: 'recommended', labelKey: 'COMMUNITY.CATEGORY_RECOMMENDED' },
+  { id: 'projects', labelKey: 'COMMUNITY.CATEGORY_PROJECTS' },
   { id: 'inspiration', labelKey: 'COMMUNITY.CATEGORY_INSPIRATION' },
+  { id: 'templates', labelKey: 'COMMUNITY.CATEGORY_TEMPLATES' },
+  { id: 'hardware', labelKey: 'COMMUNITY.CATEGORY_HARDWARE' },
   { id: 'products', labelKey: 'COMMUNITY.CATEGORY_PRODUCTS' },
   { id: 'tips', labelKey: 'COMMUNITY.CATEGORY_TIPS' },
   { id: 'events', labelKey: 'COMMUNITY.CATEGORY_EVENTS' },

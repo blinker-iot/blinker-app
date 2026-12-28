@@ -15,6 +15,7 @@ import {
 } from 'rxjs';
 import { AppVisibilityService } from '../../../core/services/app-visibility.service';
 import { DataService } from '../../../core/services/data.service';
+import { accountHint } from '../../../core/model/account-hint';
 import { DeviceV2SharingService } from '../../../core/services/device-v2-sharing.service';
 import { UpdateService } from '../../../core/services/update.service';
 import { createVersionLabel } from '../../../core/services/app-version-label';
@@ -74,6 +75,10 @@ export class TabProfileComponent implements OnInit, OnDestroy {
 
   get avatar() {
     return this.user?.avatar || '';
+  }
+
+  get contactHint(): string {
+    return accountHint(this.user, this.dataService.auth?.uuid)?.contact ?? '';
   }
 
   get accountEntitlements() {

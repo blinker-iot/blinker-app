@@ -60,7 +60,7 @@ test('view all selects the existing same-page category and the retired independe
 
 test('one category dictionary and same-page B directories preserve native filters without fictional stats', () => {
   const html = read(`${sourcePaths.home}.html`), source = read(`${sourcePaths.home}.ts`), content = contentModule();
-  assert.deepEqual(Array.from(content.COMMUNITY_CATEGORIES, category => category.id), ['recommended', 'inspiration', 'products', 'tips', 'events']);
+  assert.deepEqual(Array.from(content.COMMUNITY_CATEGORIES, category => category.id), ['recommended', 'projects', 'inspiration', 'templates', 'hardware', 'products', 'tips', 'events']);
   assert.match(source, /COMMUNITY_CATEGORIES/);
   for (const marker of ['category-tabs', 'category-label', 'collection-directory',
     'collection-project', 'collection-title', 'collection-cover', 'collection-summary']) assert.ok(html.includes(marker), marker);

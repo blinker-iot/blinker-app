@@ -23,7 +23,7 @@ import { shareInvitationLink } from 'src/app/core/device-v2/sharing/invitation-l
 import { invitationPastDeadline, nextInvitationExpiryDelay } from 'src/app/core/device-v2/sharing/invitation-expiry';
 import { DataService } from 'src/app/core/services/data.service';
 import { AppVisibilityService } from 'src/app/core/services/app-visibility.service';
-import { DeviceV2SharingService, hasNewShareMember, reconcileOwnerShares } from 'src/app/core/services/device-v2-sharing.service';
+import { DeviceV2SharingService, hasNewShareMember, OwnerPollRetries, ownerGrantRemovals, recentlyChangedGrant, reconcileOwnerShares } from 'src/app/core/services/device-v2-sharing.service';
 import { DeviceV2BleService } from 'src/app/core/services/device-v2-ble.service';
 import { NoticeService } from 'src/app/core/services/notice.service';
 import { environment } from 'src/environments/environment';
@@ -128,7 +128,9 @@ export class DeviceSharePage implements OnInit, OnDestroy {
   private entered = false;
   private memberWatch?: Subscription;
   private pendingMemberHint?: () => boolean;
-  private readonly removedGrantVersions = new Map<string, number>();
+  private activeMemberTicks = 0;
+  private readonly pollRetries = new OwnerPollRetries();
+  private foregroundEpoch = 0;
   private loadSubscription?: Subscription;
   private sessionSubscription?: Subscription;
   private linkDeviceKey = '';
@@ -186,6 +188,11 @@ export class DeviceSharePage implements OnInit, OnDestroy {
   ngOnInit(): void {
     this.bindDevice();
     this.visibilitySubscription = this.visibility?.active.subscribe(active => {
+      if (!active) {
+        this.foregroundEpoch++;
+        this.activeMemberTicks = 0;
+        this.pollRetries.clear();
+      }
       this.scheduleInvitationExpiry();
       if (active && this.ownerView) this.cd.markForCheck();
     });
@@ -259,11 +266,7 @@ export class DeviceSharePage implements OnInit, OnDestroy {
   private scheduleInvitationExpiry(): void {
     clearTimeout(this.expiryTimer);
     this.expiryTimer = undefined;
-    if (this.invitationCopyAlert && !this.invitationLink) {
-      const alert = this.invitationCopyAlert;
-      this.invitationCopyAlert = undefined;
-      if (this.alert === alert) void alert.dismiss().catch(() => undefined);
-    }
+    if (this.invitationCopyAlert && !this.invitationLink) this.dismissInvitationCopy();
     if (!this.entered || !this.ownerView || this.visibility?.active.value === false) return;
     const rows = this.access?.invitations ?? [];
     const delay = nextInvitationExpiryDelay(this.invitationDetails && !this.invitationUnavailable
@@ -276,20 +279,28 @@ export class DeviceSharePage implements OnInit, OnDestroy {
     this.expiryTimer = this.zone ? this.zone.runOutsideAngular(arm) : arm();
   }
 
+  private dismissInvitationCopy(): void {
+    const alert = this.invitationCopyAlert;
+    this.invitationCopyAlert = undefined;
+    if (alert && this.alert === alert) void alert.dismiss().catch(() => undefined);
+  }
+
   private watchMembers(): void {
     // An Ionic transition can finish before the account and inventory restore.
     if (this.entered && this.ownerView && !this.memberWatch
       && this.dataService.authRestoreCompleted?.value !== false && this.dataService.initCompleted?.value !== false) {
-      this.memberWatch = this.sharing.watchOwnerChanges((hint, active) => this.refreshMembers(hint, active));
+      this.memberWatch = this.sharing.watchOwnerChanges((hint, active, reconnected) =>
+        this.refreshMembers(hint, active, reconnected));
     }
   }
 
-  private async refreshMembers(hint: boolean, active: () => boolean): Promise<void> {
+  private async refreshMembers(hint: boolean, active: () => boolean, reconnected = false): Promise<void> {
     const current = this.scope();
     // The watcher consumes each hint once. Keep it through an in-flight entry
     // read, an open editor or a failed GET until a valid owner read settles.
     if (hint && current() && active()) this.pendingMemberHint = () => current() && active();
     const pending = this.pendingMemberHint;
+    if (reconnected && !hint && !pending?.() && this.pollRetries.resumeOnReconnect() !== this.id) return;
     const generation = this.readGeneration;
     const before = this.access;
     // A clipboard fallback only displays the link. Keep checking it so a
@@ -297,12 +308,27 @@ export class DeviceSharePage implements OnInit, OnDestroy {
     const ready = () => current() && active() && generation === this.readGeneration && this.access === before
       && !this.membersLoading && !this.busyId && !this.permissionsOpen && !this.linkSettingsOpen
       && (!this.alert || this.alert === this.invitationCopyAlert);
-    if (!ready() || (!pending?.() && !this.pendingShares.length && !this.invitationLink)) return;
+    if (!ready()) return;
+    const waiting = !!this.pendingShares.length || !!this.invitationLink;
+    if (!pending?.() && !waiting && !this.pollRetries.due(this.id)) {
+      // A member may leave or be removed on another phone without a push.
+      // Use the next foreground tick for recent changes. Older memberships
+      // need only every fourth tick. Stop after the last member leaves.
+      const members = this.activeShares;
+      if (!members.length) {
+        this.activeMemberTicks = 0;
+        return;
+      }
+      const now = Date.now();
+      if (++this.activeMemberTicks < 4 && !members.some(grant => recentlyChangedGrant(grant, now))) return;
+    }
+    this.activeMemberTicks = 0;
     let access: DeviceV2OwnerShares;
     try {
       access = await this.sharing.listDevice(this.id);
     } catch (error) {
       if (ready()) {
+        if (!pending?.()) this.pollRetries.failed(this.id, waiting, () => current() && active() && this.access === before);
         this.membersError = '共享成员暂未刷新，请重试。';
         this.cd.markForCheck();
       }
@@ -311,10 +337,9 @@ export class DeviceSharePage implements OnInit, OnDestroy {
     }
     if (!ready()) return;
     if (this.pendingMemberHint === pending) this.pendingMemberHint = undefined;
-    const stored = this.storeAccess(access);
+    this.storeAccess(access, true);
     this.membersError = '';
     this.cd.markForCheck();
-    if (hasNewShareMember(before, stored)) void this.notices.showToast('有人已接受分享邀请，成员列表已更新');
   }
 
   ionViewWillLeave(): void {
@@ -328,7 +353,8 @@ export class DeviceSharePage implements OnInit, OnDestroy {
     this.memberWatch?.unsubscribe();
     this.memberWatch = undefined;
     this.pendingMemberHint = undefined;
-    this.removedGrantVersions.clear();
+    this.activeMemberTicks = 0;
+    this.pollRetries.clear();
     this.pageEpoch++;
     this.readGeneration++;
     this.busyId = '';
@@ -486,7 +512,7 @@ export class DeviceSharePage implements OnInit, OnDestroy {
   }
 
   async retryMembers(): Promise<void> {
-    if (!this.busyId && !this.membersLoading) await this.refresh();
+    if (!this.busyId && !this.membersLoading) await this.refresh(true);
   }
 
   async refreshLink(): Promise<void> {
@@ -628,8 +654,18 @@ export class DeviceSharePage implements OnInit, OnDestroy {
 
   async removeShare(shareId: string): Promise<void> {
     await this.run(shareId, async current => {
-      const result = await this.sharing.revokeShare(this.id, shareId);
-      if (!current()) return;
+      const id = this.id;
+      const session = ownerGrantRemovals(this.dataService);
+      const result = await this.sharing.revokeShare(id, shareId);
+      if (!current()) {
+        // The user may now be looking at the overview. Apply only the
+        // confirmed mutation in its original session, with no page effects.
+        if (result.logicalDeviceId === id && result.share.shareId === shareId &&
+          result.share.state === 'revoked' && ownerGrantRemovals(this.dataService) === session) {
+          this.recordDetachedRevocation(id, result.share);
+        }
+        return;
+      }
       this.applyGrant(shareId, result.share, 'revoked');
       const manage = await this.ble.canManagePresenceCredential(this.id).catch(() => false);
       if (!current()) return;
@@ -679,6 +715,7 @@ export class DeviceSharePage implements OnInit, OnDestroy {
 
     const epoch = this.dataService.sessionEpoch, deviceId = this.id, pageEpoch = this.pageEpoch;
 
+    const current = this.scope();
     this.busyId = 'create-invitation';
 
     if (this.pendingInvitation?.canEditConsole !== canEditConsole || this.pendingInvitation?.role !== role
@@ -721,6 +758,14 @@ export class DeviceSharePage implements OnInit, OnDestroy {
       const latest = directory
         ? directory.invitations.find(item => item.invitationId === invitation.invitationId)
         : invitation;
+      // A directed invite has no copied link to drive polling. If its first
+      // owner read failed or lagged behind the POST, allow two read-only
+      // checks on the existing foreground watcher. Never synthesize a member.
+      if (recipientAccount && invitation.targeted && invitation.replayed === false && (!directory || !latest)
+        && !this.retiredInvitationIds.has(invitation.invitationId) && !invitationPastDeadline(invitation)) {
+        const before = this.access;
+        this.pollRetries.failed(deviceId, true, () => current() && this.access === before);
+      }
       if (!latest || latest.state !== 'pending') {
         await this.notices.showToast('该邀请已不在待接受列表，请核对共享成员');
         return;
@@ -766,12 +811,13 @@ export class DeviceSharePage implements OnInit, OnDestroy {
 
     const epoch = this.dataService.sessionEpoch, deviceId = this.id, pageEpoch = this.pageEpoch;
 
+    const access = this.access;
     this.busyId = item.invitationId;
 
     try {
       const invitation = await this.sharing.getInvitation(deviceId, item.invitationId);
 
-      if (this.current(epoch, deviceId, pageEpoch)) this.invitationDetails = invitation;
+      if (this.current(epoch, deviceId, pageEpoch) && this.access === access) this.invitationDetails = invitation;
     } catch {
       if (this.current(epoch, deviceId, pageEpoch)) {
         await this.notices.showToast('邀请链接暂不可用，请刷新后重试');
@@ -803,7 +849,7 @@ export class DeviceSharePage implements OnInit, OnDestroy {
       if (!this.current(epoch, deviceId, pageEpoch)) return;
       if (this.invitationDetails === pending) this.invitationDetails = updated;
 
-      await this.refresh();
+      await this.refresh(false, updated);
     } catch {
       if (!this.current(epoch, deviceId, pageEpoch)) return;
 
@@ -813,7 +859,7 @@ export class DeviceSharePage implements OnInit, OnDestroy {
       if (this.invitationDetails === pending) this.invitationDetails = latest;
 
       await this.notices.showToast(latest ? '未能确认修改，已重新读取权限' : '邀请暂不可修改，请重新打开');
-      if (this.current(epoch, deviceId, pageEpoch)) await this.refresh();
+      if (this.current(epoch, deviceId, pageEpoch)) await this.refresh(false, latest ?? undefined);
     } finally {
       if (this.current(epoch, deviceId, pageEpoch)) this.finish();
     }
@@ -843,8 +889,11 @@ export class DeviceSharePage implements OnInit, OnDestroy {
     }
   }
 
-  private storeAccess(access: DeviceV2OwnerShares): DeviceV2OwnerShares {
-    access = reconcileOwnerShares(access, this.access, this.removedGrantVersions);
+  private storeAccess(access: DeviceV2OwnerShares, notify = false): DeviceV2OwnerShares {
+    const before = this.access;
+    access = reconcileOwnerShares(access, before, this.removalsFor(this.id));
+    this.activeMemberTicks = 0;
+    this.pollRetries.clear(this.id);
     // A consumed or cancelled invitation cannot become pending again. Some
     // directories retain terminal rows, and a later read may lag a DELETE.
     for (const item of access.invitations) {
@@ -854,20 +903,67 @@ export class DeviceSharePage implements OnInit, OnDestroy {
       const invitations = access.invitations.filter(item => !this.retiredInvitationIds.has(item.invitationId));
       if (invitations.length !== access.invitations.length) access = { ...access, invitations };
     }
-    if (this.invitationDetails && !access.invitations.some(item => item.invitationId === this.invitationDetails?.invitationId)) {
-      this.retiredInvitationIds.add(this.invitationDetails.invitationId);
-    }
+    this.syncOpenInvitation(access);
     this.dataService.share = {
       ...this.dataService.share,
       byDevice: { ...this.dataService.share.byDevice, [this.id]: access },
     };
     this.scheduleInvitationExpiry();
+    if (notify && this.entered && hasNewShareMember(before, access)) {
+      void this.notices.showToast('有人已接受分享邀请，成员列表已更新');
+    }
     return access;
   }
 
-  private rememberRemoval(grant: DeviceV2ShareGrant): void {
-    const last = this.removedGrantVersions.get(grant.shareId) ?? 0;
-    if (grant.version > last) this.removedGrantVersions.set(grant.shareId, grant.version);
+  private syncOpenInvitation(access: DeviceV2OwnerShares): void {
+    const shown = this.displayedInvitation;
+    if (!shown) return;
+    const row = access.invitations.find(item => item.invitationId === shown.invitationId);
+    if (!row) {
+      this.retiredInvitationIds.add(shown.invitationId);
+      return;
+    }
+    if (row.targeted || (row.invitationCode && row.invitationCode !== shown.invitationCode)) {
+      this.displayedInvitation = null;
+      return;
+    }
+    // A read started before a local edit must not replace its optimistic object.
+    if (this.busyId === 'invitation-permissions') return;
+    const expiresAt = Math.min(shown.expiresAt, row.expiresAt);
+    if (shown.role === row.role && !!shown.canEditConsole === !!row.canEditConsole
+      && JSON.stringify(shown.commandEndpointKeys) === JSON.stringify(row.commandEndpointKeys)
+      && shown.expiresAt === expiresAt) return;
+    // A directory does not normally include the code. Retain it only in the
+    // sheet, and make a manual copier review the new permissions first.
+    this.displayedInvitation = { ...shown, role: row.role, canEditConsole: row.canEditConsole,
+      commandEndpointKeys: row.commandEndpointKeys, expiresAt };
+    this.dismissInvitationCopy();
+  }
+
+  private removalsFor(deviceId: string): Map<string, number> {
+    const history = ownerGrantRemovals(this.dataService);
+    let removed = history.get(deviceId);
+    if (!removed) {
+      removed = new Map();
+      history.set(deviceId, removed);
+    }
+    return removed;
+  }
+
+  private rememberRemoval(grant: DeviceV2ShareGrant, id = this.id): void {
+    const removed = this.removalsFor(id);
+    removed.set(grant.shareId, Math.max(grant.version, removed.get(grant.shareId) ?? 0));
+  }
+
+  private recordDetachedRevocation(id: string, grant: DeviceV2ShareGrant): void {
+    const share = this.dataService.share;
+    const access = share.byDevice[id];
+    const member = access?.shares.find(row => row.shareId === grant.shareId);
+    if (member && member.version > grant.version) return;
+    this.rememberRemoval(grant, id);
+    if (!member) return;
+    const updated = { ...access, shares: access.shares.filter(row => row.shareId !== grant.shareId) };
+    this.dataService.share = { ...share, byDevice: { ...share.byDevice, [id]: updated } };
   }
 
   // A later failure to reload members must not restore an older grant.
@@ -882,22 +978,42 @@ export class DeviceSharePage implements OnInit, OnDestroy {
       previous.shareId === id && previous.version <= grant.version ? { ...previous, ...grant } : previous) });
   }
 
-  private async refresh(): Promise<DeviceV2OwnerShares | undefined> {
+  // Match only a still-pending open link. Never put its private code into
+  // the directory or recreate an invitation omitted by the owner response.
+  private withConfirmedPermissions(access: DeviceV2OwnerShares, confirmed: DeviceV2ShareInvitation): DeviceV2OwnerShares {
+    const row = access.invitations.find(item => item.invitationId === confirmed.invitationId);
+    if (!row || row.state !== 'pending' || row.targeted || (row.invitationCode && row.invitationCode !== confirmed.invitationCode)) {
+      return access;
+    }
+    const permissions = { role: confirmed.role, canEditConsole: confirmed.canEditConsole,
+      commandEndpointKeys: confirmed.commandEndpointKeys };
+    return { ...access, invitations: access.invitations.map(item => item === row ? { ...item, ...permissions } : item) };
+  }
+
+  private async refresh(manual = false, confirmed?: DeviceV2ShareInvitation): Promise<DeviceV2OwnerShares | undefined> {
     if (!this.ownerView) return;
 
+    // The follow-up GET can fail or briefly lag the invitation PATCH. Honor
+    // the confirmed permissions for this read, then resume normal polling.
+    if (confirmed && this.access) {
+      const updated = this.withConfirmedPermissions(this.access, confirmed);
+      if (updated !== this.access) this.storeAccess(updated);
+    }
     const current = this.scope(), before = this.access;
-    const generation = ++this.readGeneration;
+    const generation = ++this.readGeneration, foreground = this.foregroundEpoch;
+    const applicable = () => current() && generation === this.readGeneration && this.access === before
+      && (!manual || (foreground === this.foregroundEpoch && this.visibility?.active.value !== false));
     this.membersLoading = true;
     this.membersError = '';
 
     try {
       const access = await this.sharing.listDevice(this.id);
 
-      if (!current() || generation !== this.readGeneration || this.access !== before) return;
+      if (!applicable()) return;
 
-      return this.storeAccess(access);
+      return this.storeAccess(confirmed ? this.withConfirmedPermissions(access, confirmed) : access, manual);
     } catch {
-      if (current() && generation === this.readGeneration && this.access === before) {
+      if (applicable()) {
         this.membersError = '共享成员暂不可用，请重试。';
       }
     } finally {

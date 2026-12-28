@@ -32,11 +32,12 @@
       }
     </div>
 
-    <button class="generate-button" type="button" [disabled]="!generationReady || generating || saving || device.config.isShared" (click)="generate()">
+    <button class="generate-button" type="button" [disabled]="!generationReady || generating || saving || device.config.isShared || !generationAuthSettled" (click)="generate()">
       <i [class]="generating ? 'fa-light fa-spinner-third spinning' : 'fa-light fa-wand-magic-sparkles'" aria-hidden="true"></i>
       {{ generating ? '正在生成…' : preview ? '调整界面' : '生成界面' }}
     </button>
 
+    @if (!generating && !generationAuthSettled) { <p class="generation-summary" role="status">正在更新登录状态，请稍后再生成。</p> }
     <ng-content />
     @if (error) { <p class="generate-feedback" role="alert">{{ error }}</p> }
   </section>

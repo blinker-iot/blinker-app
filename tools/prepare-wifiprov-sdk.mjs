@@ -13,6 +13,7 @@ const pluginPatches = [
   ['8cc0af3-e7154fa', '75831a415781abbf15c9ddd5a9017010d94967e499c76c32a4f9c2776980d483', 'd9beeffcc255333702b56ee30d661dcdccc175aa'],
   ['e7154fa-03ae281', 'e0fdbf1eb4059701410f5f04cfed8f8aefa9e47252d52668eca81b9caabec22c', '18ce070df2e9b5bac9970945d965c1c64f6993c6'],
   ['03ae281-0f08aeb', '635a52d811cbfb13c8571e26666e3302920f69cb7da8318508160f5dd123f068', '728e17189c3b2031c848611a77f269ad127c4733'],
+  ['0f08aeb-963cab1', '9b6a11048187d35453c4905aa38ba079446624f100841c0bc1fd180cf4fdccb1', '467422e816e43f20fa59710199de74b9e29b76d3'],
 ];
 export const pluginTree = pluginPatches.at(-1)[2];
 const patchFile = fileURLToPath(new URL('../../capacitor-wifiprov/patches/esp-provisioning-owner-lifecycle.patch', import.meta.url));
@@ -72,7 +73,7 @@ export function prepareWifiProvPlugin({ io = fs, run = git } = {}) {
   } catch (error) {
     throw Error(`WiFiProv 插件准备失败。${error.message} 已保留现场，请核对 ${plugin}。`);
   }
-  return 'WiFiProv 插件已准备，三份补丁已暂存。请在插件目录执行 npm ci --ignore-scripts 和 npm run build。';
+  return 'WiFiProv 插件已准备，四份补丁已暂存。请在插件目录执行 npm ci --ignore-scripts 和 npm run build。';
 }
 
 // Leave actual Java property decoding, path resolution and SDK validation to

@@ -74,6 +74,8 @@ describe('Original device cards', () => {
     const text = (selector: string) => root.querySelector(selector)?.textContent?.trim();
     expect(root.querySelector('img')?.getAttribute('src')).toBe('img/legacy-import/devices/plant3.png');
     expect(root.querySelector('.fa-bluetooth-b')).toBeTruthy();
+    expect(text('.device-type')).toBe('蓝牙设备');
+    expect(root.querySelector('.device-type')?.classList.contains('sr-only')).toBe(false);
     expect(text('.device-name')).toBe('盆栽养护');
     expect(text('.device-state')).toContain('待接入');
     const original = page.record();
@@ -92,6 +94,7 @@ describe('Original device cards', () => {
       expect(root.textContent).not.toMatch(/在线|离线|可连接|INVALID_STRUCTURE/);
     }
     expect(root.querySelector('.fa-bluetooth-b, .fa-circle-info')).toBeNull();
+    expect(root.querySelector('.device-type')).toBeNull();
     expect(root.querySelector('img')?.getAttribute('src')).toContain('ownlight.png');
     page.identifier.set('fixture-id');
     page.note.set('部分旧版设置未复制');

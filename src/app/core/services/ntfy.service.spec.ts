@@ -61,6 +61,8 @@ vi.mock('capacitor-ntfy', () => ({
     getMessages: vi.fn(),
     clearMessages: vi.fn(),
     consumeNotificationAction: vi.fn(),
+    takeAlarmRecoveryWindow: vi.fn(),
+    showRecoveredAlarm: vi.fn(),
   },
 }));
 
@@ -70,6 +72,7 @@ interface DataServiceDouble {
   user: { id?: string };
   sessionEpoch: number;
   authDataChanged: Subject<void>;
+  authCommitCompleted: Subject<number>;
   authRestoreCompleted: BehaviorSubject<boolean>;
   userDataLoader: BehaviorSubject<boolean>;
 }
@@ -122,6 +125,7 @@ describe('NtfyService backend installation', () => {
       user: { id: 'account-a' },
       sessionEpoch: 1,
       authDataChanged: new Subject<void>(),
+      authCommitCompleted: new Subject<number>(),
       userDataLoader: new BehaviorSubject(true),
     };
 
@@ -181,6 +185,211 @@ describe('NtfyService backend installation', () => {
       key === NTFY_CONFIG.secureStorageKey ? current as Record<string, unknown> : null);
     vi.mocked(Ntfy.getStatus).mockResolvedValue(running);
   }
+
+  describe('Android alarm recovery for an existing installation', () => {
+    const installation = '0168e44a-4310-4c78-97f6-e70952cbbbcc';
+    const topic = 'blinker_' + '1a'.repeat(16);
+    const stream = { ...running, topics: [topic] };
+    const ticket = { id: 'f1'.repeat(16), startedAgoMs: 7000, endedAgoMs: 15 };
+    const alarm = { messageId: '74e910c4-8cb7-4d73-9636-7c2a82a923ec', providerMessageId: 'transport-1' };
+    const path = API.NOTIFICATION_INSTALLATIONS.DETAIL(installation) + '/missed-alarm';
+    const headers = { 'Cache-Control': 'private, no-store' };
+    const bridge = Ntfy as typeof Ntfy & {
+      takeAlarmRecoveryWindow: ReturnType<typeof vi.fn>;
+      showRecoveredAlarm: ReturnType<typeof vi.fn>;
+    };
+
+    async function connect() {
+      const record = storedActiveInstallation();
+      inherit(storedState({ ...record, serverInstallationId: installation, ntfy: { ...credentials, topic } }, []));
+      vi.mocked(Ntfy.getStatus).mockResolvedValue(stream);
+      bridge.takeAlarmRecoveryWindow.mockResolvedValue({ window: null });
+      bridge.showRecoveredAlarm.mockResolvedValue({ shown: true });
+      await service.init();
+      await settle();
+      httpTesting.expectNone(path);
+    }
+
+    async function reconnect() {
+      bridge.takeAlarmRecoveryWindow.mockResolvedValueOnce({ window: ticket });
+      statusListener?.({ ...disconnected, topics: [topic] });
+      statusListener?.(stream);
+      statusListener?.(stream);
+      await settle();
+      return httpTesting.expectOne(path);
+    }
+
+    it('checks the original installation once and posts just the two confirmed IDs without marking read', async () => {
+      await connect();
+      const ids = vi.fn();
+      service.messageIds$.subscribe(ids);
+      const request = await reconnect();
+      expect(request.request.method).toBe('POST');
+      expect(request.request.context.get(GATEWAY_NO_AUTH_REPLAY)).toBe(true);
+      expect(request.request.body).toEqual({
+        installationId: 'client-installation', topic, startedAgoMs: 7000, endedAgoMs: 15,
+      });
+      request.flush({ status: 200, data: { alarm } }, { headers });
+      await settle();
+      expect(bridge.showRecoveredAlarm).toHaveBeenCalledTimes(1);
+      expect(bridge.showRecoveredAlarm).toHaveBeenCalledWith({
+        baseUrl: credentials.baseUrl, topic, windowId: ticket.id, ...alarm,
+      });
+      expect(ids).not.toHaveBeenCalled();
+      expect(service.confirmationPending()).toBe(false);
+      assertUntouched();
+    });
+
+    it.each(['logout', 'switch', 'pause', 'disconnect', 'live', 'uncommitted', 'channel'] as const)(
+      'drops a late alarm check on %s', async mode => {
+        await connect();
+        const request = await reconnect();
+        if (mode === 'logout') dataService.auth = null;
+        if (mode === 'switch') dataService.sessionEpoch++;
+        if (mode === 'uncommitted') dataService.isAuthCommitted = false;
+        if (mode === 'pause') active.next(false);
+        if (mode === 'disconnect') statusListener?.({ ...disconnected, topics: [topic] });
+        if (mode === 'channel') vi.spyOn(androidMessageAlerts, 'blocked').mockResolvedValue(true);
+        if (mode === 'live') messageListener?.({ ...message('live', { sequence_id: alarm.messageId }), topic });
+        request.flush({ status: 200, data: { alarm } }, { headers });
+        await settle();
+        expect(bridge.showRecoveredAlarm).not.toHaveBeenCalled();
+        httpTesting.expectNone(() => true);
+      },
+    );
+
+    it.each(['old gateway', 'cacheable', 'no candidate', 'bad ID', 'payload'] as const)(
+      'keeps normal inbox recovery without a card for %s', async mode => {
+        await connect();
+        const inbox = vi.fn();
+        service.inboxRecovered$.subscribe(inbox);
+        const request = await reconnect();
+        if (mode === 'old gateway') request.flush({}, { status: 404, statusText: 'Not Found' });
+        else {
+          const value = mode === 'no candidate' ? null : mode === 'bad ID' ? { ...alarm, providerMessageId: '../bad' }
+            : mode === 'payload' ? { ...alarm, title: 'untrusted' } : alarm;
+          request.flush({ status: 200, data: { alarm: value } }, mode === 'cacheable' ? {} : { headers });
+        }
+        await settle();
+        expect(bridge.showRecoveredAlarm).not.toHaveBeenCalled();
+        expect(inbox).toHaveBeenCalledTimes(1);
+        expect(service.confirmationPending()).toBe(false);
+        assertUntouched();
+      },
+    );
+
+    it('keeps the one-shot lookup across a same-session account refresh', async () => {
+      await connect();
+      const request = await reconnect();
+      const count = bridge.takeAlarmRecoveryWindow.mock.calls.length;
+      dataService.userDataLoader.next(true);
+      await settle();
+      request.flush({ status: 200, data: { alarm } }, { headers });
+      await settle();
+      expect(bridge.takeAlarmRecoveryWindow).toHaveBeenCalledTimes(count);
+      expect(bridge.showRecoveredAlarm).toHaveBeenCalledTimes(1);
+    });
+
+    it('leaves an incoming notification tap in charge while its native read is pending', async () => {
+      await connect();
+      const request = await reconnect();
+      const taps = vi.fn();
+      service.notificationActions$.subscribe(taps);
+      let finish!: () => void;
+      vi.mocked(Ntfy.consumeNotificationAction).mockImplementationOnce(() => new Promise(resolve => {
+        finish = () => resolve({ message: { ...message('tap', { sequence_id: alarm.messageId }), topic } });
+      }));
+      actionListener?.();
+      await settle();
+      request.flush({ status: 200, data: { alarm } }, { headers });
+      await settle();
+      finish();
+      await settle();
+      expect(taps).toHaveBeenCalledWith(alarm.messageId);
+      expect(bridge.showRecoveredAlarm).not.toHaveBeenCalled();
+    });
+
+    it('lets a late click outrank gap recovery on return without holding up foreground verification', async () => {
+      await connect();
+      const taps = vi.fn();
+      service.notificationActions$.subscribe(taps);
+      let finish!: () => void;
+      vi.mocked(Ntfy.consumeNotificationAction).mockImplementationOnce(() => new Promise(resolve => {
+        finish = () => resolve({ message: { ...message('tap', { sequence_id: alarm.messageId }), topic } });
+      }));
+      actionListener?.();
+      active.next(false);
+      const beforeResume = bridge.takeAlarmRecoveryWindow.mock.calls.length;
+      active.next(true);
+      await settle();
+      expect(service.confirmationPending()).toBe(false);
+      expect(bridge.takeAlarmRecoveryWindow).toHaveBeenCalledTimes(beforeResume);
+      dataService.userDataLoader.next(true);
+      await settle();
+      finish();
+      await settle();
+      expect(taps).toHaveBeenCalledExactlyOnceWith(alarm.messageId);
+      assertUntouched();
+    });
+
+    it.each(['empty', 'failed', 'next pause'] as const)(
+      'preserves an unconsumed recovery window after a late %s tap read', async outcome => {
+        await connect();
+        let finish!: () => void;
+        vi.mocked(Ntfy.consumeNotificationAction).mockImplementationOnce(() => new Promise((resolve, reject) => {
+          finish = () => outcome === 'failed' ? reject(new Error('read interrupted')) : resolve({});
+        }));
+        actionListener?.();
+        active.next(false);
+        const beforeResume = bridge.takeAlarmRecoveryWindow.mock.calls.length;
+        bridge.takeAlarmRecoveryWindow.mockResolvedValueOnce({ window: ticket });
+        active.next(true);
+        await settle();
+        expect(service.confirmationPending()).toBe(false);
+        expect(bridge.takeAlarmRecoveryWindow).toHaveBeenCalledTimes(beforeResume);
+        if (outcome === 'next pause') active.next(false);
+        finish();
+        await settle();
+        if (outcome === 'next pause') {
+          expect(bridge.takeAlarmRecoveryWindow).toHaveBeenCalledTimes(beforeResume);
+          httpTesting.expectNone(path);
+        } else {
+          expect(bridge.takeAlarmRecoveryWindow).toHaveBeenCalledTimes(beforeResume + 1);
+          httpTesting.expectOne(path).flush({ status: 200, data: { alarm } }, { headers });
+          await settle();
+          expect(bridge.showRecoveredAlarm).toHaveBeenCalledOnce();
+        }
+        assertUntouched();
+      });
+
+    it('uses a native window from the background on foreground verification even without an interruption event', async () => {
+      await connect();
+      active.next(false);
+      await settle();
+      bridge.takeAlarmRecoveryWindow.mockResolvedValueOnce({ window: ticket });
+      active.next(true);
+      await settle();
+      httpTesting.expectOne(path).flush({ status: 200, data: { alarm } }, { headers });
+      await settle();
+      expect(bridge.showRecoveredAlarm).toHaveBeenCalledTimes(1);
+      assertUntouched();
+    });
+
+    it('does not send stale, reversed or unproven windows, or retry an unsupported bridge', async () => {
+      await connect();
+      for (const window of [{ ...ticket, startedAgoMs: 900001 }, { ...ticket, endedAgoMs: 7000 },
+        { ...ticket, id: '' }, { ...ticket, endedAgoMs: -1 }, { ...ticket, startedAgoMs: 99.7 }, null]) {
+        if (window) bridge.takeAlarmRecoveryWindow.mockResolvedValueOnce({ window });
+        else bridge.takeAlarmRecoveryWindow.mockRejectedValueOnce(new Error('not implemented'));
+        statusListener?.({ ...disconnected, topics: [topic] });
+        statusListener?.(stream);
+        await settle();
+        expect(service.confirmationPending()).toBe(false);
+        assertUntouched();
+      }
+      expect(bridge.showRecoveredAlarm).not.toHaveBeenCalled();
+    });
+  });
 
   function assertUntouched() {
     for (const call of [Ntfy.start, Ntfy.stop, Ntfy.clearMessages, Ntfy.requestNotificationPermission,
@@ -1086,6 +1295,42 @@ describe('NtfyService backend installation', () => {
 
   const stopped = { ...running, state: 'stopped' as const, running: false, connected: false };
 
+  it('registers once when the user profile arrives before the login storage commit', async () => {
+    vi.spyOn(Capacitor, 'isNativePlatform').mockReturnValue(true);
+    const data = new DataService();
+    await data.init();
+    const notifications = new NtfyService(TestBed.inject(HttpClient), data, { active } as AppVisibilityService);
+    await notifications.init();
+    const changed = vi.fn();
+    const watch = data.authDataChanged.subscribe(changed);
+    let release!: () => void;
+    vi.mocked(SecureStorage.set).mockImplementationOnce(() => new Promise<void>(resolve => { release = resolve; }));
+    const login = data.setAuthData({ accessToken: 'a', refreshToken: 'r', tokenType: 'bearer' });
+    await settle();
+    expect(release).toBeTypeOf('function');
+    data.loadGatewayUser({
+      id: 'account-a', nickname: null, email: 'user@example.test', phone: null, avatar: null,
+      subscription_plan: null, permissions: [], rbac_permissions: [], entitlements: {},
+    });
+    await settle();
+    expect(data.auth?.uuid).toBe('account-a');
+    expect(data.isAuthCommitted).toBe(false);
+    httpTesting.expectNone(() => true);
+    expect(Ntfy.start).not.toHaveBeenCalled();
+    changed.mockClear();
+    release();
+    expect(await login).toBe(true);
+    await settle();
+    expect(data.isAuthCommitted).toBe(true);
+    expect(changed).not.toHaveBeenCalled();
+    watch.unsubscribe();
+    const req = httpTesting.expectOne(API.NOTIFICATION_INSTALLATIONS.COLLECTION);
+    req.flush(installationEnvelope(200, req.request.body.installationId, 'server-installation', 'active', credentials),
+      noStoreResponse(200, 'OK'));
+    await settle();
+    expect(Ntfy.start).toHaveBeenCalledOnce();
+  });
+
   it.each(['granted', 'denied'] as const)('waits for the first Android permission choice (%s) before registering', async choice => {
     const empty = { ...connectedStatus, state: 'stopped' as const, running: false, connected: false };
     vi.mocked(Ntfy.getStatus).mockResolvedValue({ ...empty, notificationPermission: 'prompt' });
@@ -1149,6 +1394,120 @@ describe('NtfyService backend installation', () => {
     vi.mocked(Ntfy.getStatus).mockResolvedValue(status);
     return service.init();
   }
+
+  it.each(['401', '403'])('rechecks a foreground rejection after an established stream loses HTTP %s', async code => {
+    vi.useFakeTimers();
+    inherit();
+    await service.init();
+    expect(service.confirmationPending()).toBe(false);
+    const denied = { ...expired, lastError: 'ntfy HTTP ' + code };
+    // Native reconnect attempts first announce the transition without an error.
+    const reconnecting = { ...disconnected, lastMessageId: denied.lastMessageId };
+    vi.mocked(Ntfy.getStatus).mockResolvedValue(denied);
+    statusListener?.(reconnecting);
+    statusListener?.(denied);
+    statusListener?.(denied);
+    await settle();
+    const first = httpTesting.expectOne(API.NOTIFICATION_INSTALLATIONS.COLLECTION);
+    expect(first.request.body).toEqual({ installationId: 'client-installation', platform: 'android' });
+    expect(first.request.context.get(GATEWAY_NO_AUTH_REPLAY)).toBe(true);
+    first.flush(installationEnvelope(202, 'client-installation', 'server-installation', 'provisioning'),
+      noStoreResponse(202, 'Accepted'));
+    await settle();
+    statusListener?.(reconnecting);
+    statusListener?.(denied);
+    await vi.advanceTimersByTimeAsync(2_000);
+    const poll = httpTesting.expectOne(API.NOTIFICATION_INSTALLATIONS.COLLECTION);
+    expect(poll.request.headers.get('Idempotency-Key')).toBe('operation-key');
+    vi.mocked(Ntfy.start).mockResolvedValueOnce({ ...running, connected: false, state: 'starting' });
+    poll.flush(installationEnvelope(200, 'client-installation', 'server-installation', 'active', renewed),
+      noStoreResponse(200, 'OK'));
+    await settle();
+    expect(Ntfy.start).toHaveBeenCalledOnce();
+    expect(Ntfy.start).toHaveBeenCalledWith(expect.objectContaining({
+      topics: [credentials.topic], token: renewed.token, initialSince: '0s',
+    }));
+    expect(Ntfy.stop).not.toHaveBeenCalled();
+    expect(Ntfy.requestNotificationPermission).not.toHaveBeenCalled();
+    expect(service.confirmationPending()).toBe(true);
+    vi.mocked(Ntfy.getStatus).mockResolvedValue(running);
+    statusListener?.(running);
+    await settle();
+    expect(service.confirmationPending()).toBe(false);
+  });
+
+  it('limits a foreground rejection to one recovery until a new verified stream', async () => {
+    inherit();
+    await service.init();
+    vi.mocked(Ntfy.getStatus).mockResolvedValue(expired);
+    statusListener?.(expired);
+    await settle();
+    httpTesting.expectOne(API.NOTIFICATION_INSTALLATIONS.COLLECTION)
+      .flush(installationEnvelope(200, 'client-installation', 'server-installation', 'active', credentials),
+        noStoreResponse(200, 'OK'));
+    await settle();
+    vi.mocked(Ntfy.getStatus).mockClear();
+    for (let i = 0; i < 3; i++) {
+      statusListener?.(disconnected);
+      statusListener?.(expired);
+      await settle();
+    }
+    expect(Ntfy.getStatus).not.toHaveBeenCalled();
+    assertUntouched();
+    // Only another native read confirming a live stream arms the next visit.
+    vi.mocked(Ntfy.getStatus).mockResolvedValue(running);
+    statusListener?.(running);
+    await settle();
+    expect(service.confirmationPending()).toBe(false);
+    vi.mocked(Ntfy.getStatus).mockResolvedValue(expired);
+    statusListener?.(expired);
+    await settle();
+    httpTesting.expectOne(API.NOTIFICATION_INSTALLATIONS.COLLECTION)
+      .flush(installationEnvelope(200, 'client-installation', 'server-installation', 'active', credentials),
+        noStoreResponse(200, 'OK'));
+    await settle();
+    assertUntouched();
+  });
+
+  it('ignores ordinary disconnects and unscoped foreground rejections', async () => {
+    inherit();
+    await service.init();
+    vi.mocked(Ntfy.getStatus).mockClear().mockResolvedValue(expired);
+    statusListener?.(disconnected);
+    statusListener?.({ ...expired, lastError: 'ntfy HTTP 503' });
+    statusListener?.({ ...expired, topics: ['unrelated'] });
+    statusListener?.({ ...expired, baseUrl: 'https://other.example' });
+    statusListener?.({ ...expired, running: false });
+    statusListener?.({ ...expired, notificationPermission: 'denied' });
+    active.next(false);
+    statusListener?.(expired);
+    await settle();
+    expect(Ntfy.getStatus).not.toHaveBeenCalled();
+    assertUntouched();
+  });
+
+  it.each(['network', 'topic', 'permission', 'channel', 'hidden', 'logout', 'account', 'stopped', 'cursor', 'open'] as const)(
+    'requires fresh native and account proof after a foreground rejection (%s)', async mode => {
+      inherit();
+      await service.init();
+      let finish!: (status: NtfyStatus) => void;
+      vi.mocked(Ntfy.getStatus).mockClear().mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }))
+        .mockResolvedValue(expired);
+      statusListener?.(expired);
+      expect(Ntfy.getStatus).toHaveBeenCalledOnce();
+      if (mode === 'hidden') active.next(false);
+      if (mode === 'logout') dataService.auth = null;
+      if (mode === 'account') dataService.sessionEpoch++;
+      if (mode === 'channel') vi.spyOn(androidMessageAlerts, 'blocked').mockResolvedValue(true);
+      if (mode === 'permission') vi.mocked(Ntfy.getNotificationPermission).mockResolvedValue({ state: 'denied' });
+      finish(mode === 'open' ? running : mode === 'cursor' ? { ...expired, lastMessageId: 'changed' }
+        : mode === 'network' ? disconnected : mode === 'topic' ? { ...expired, topics: ['other'] }
+        : mode === 'stopped' ? stopped : expired);
+      await settle();
+      if (mode === 'open') expect(service.confirmationPending()).toBe(false);
+      assertUntouched();
+    },
+  );
 
   it.each(['401', '403'])('renews only the current Android installation after HTTP %s', async code => {
     vi.useFakeTimers();
@@ -1905,6 +2264,69 @@ describe('NtfyService backend installation', () => {
     expect(offers).toHaveLength(1);
   });
 
+  it.each(['profile', 'renew'])('keeps a failed Android tap retry across a verified same-session %s refresh', async mode => {
+    const { router, offers, retry, tap } = attachTapRouter();
+    await startWithStoredInstallation();
+    router.navigate.mockResolvedValueOnce(false);
+    await tap('alarm-1');
+    expect(offers).toHaveLength(1);
+    const checks = vi.mocked(Ntfy.getStatus).mock.calls.length;
+    if (mode === 'profile') dataService.userDataLoader.next(true);
+    else {
+      dataService.isAuthCommitted = false;
+      dataService.auth = { accessToken: 'renewed', uuid: 'account-a' };
+      dataService.authDataChanged.next();
+      dataService.isAuthCommitted = true;
+      dataService.authCommitCompleted.next(dataService.sessionEpoch);
+    }
+    await settle();
+    expect(vi.mocked(Ntfy.getStatus).mock.calls.length).toBeGreaterThan(checks);
+    const reads = vi.mocked(Ntfy.consumeNotificationAction).mock.calls.length;
+    retry(); retry(); await settle();
+    expect(router.navigate).toHaveBeenCalledTimes(2);
+    expect(router.navigate).toHaveBeenLastCalledWith(['/message'], {
+      queryParams: { messageId: 'alarm-1' }, replaceUrl: true,
+    });
+    expect(Ntfy.consumeNotificationAction).toHaveBeenCalledTimes(reads);
+  });
+
+  it.each(['disconnect', 'pause', 'wrong-topic', 'read-error', 'recheck', 'new-tap', 'identity-change'])(
+    'never revives a retired Android retry after %s and a successful refresh', async change => {
+      const { router, offers, retry, tap } = attachTapRouter();
+      await startWithStoredInstallation();
+      router.navigate.mockResolvedValueOnce(false);
+      await tap('alarm-1');
+      expect(offers).toHaveLength(1);
+      if (change === 'disconnect') {
+        statusListener?.(disconnected);
+        statusListener?.(running);
+      } else if (change === 'pause') {
+        active.next(false);
+        active.next(true);
+      } else if (change === 'new-tap') {
+        await tap('share-2');
+      } else if (change === 'identity-change') {
+        dataService.isAuthCommitted = false;
+        dataService.auth = { accessToken: 'another', uuid: 'account-b' };
+        dataService.authDataChanged.next();
+        dataService.auth = { accessToken: 'renewed', uuid: 'account-a' };
+        dataService.isAuthCommitted = true;
+        dataService.authCommitCompleted.next(dataService.sessionEpoch);
+      } else {
+        if (change === 'wrong-topic') vi.mocked(Ntfy.getStatus).mockResolvedValueOnce({ ...running, topics: ['other'] });
+        else vi.mocked(Ntfy.getStatus).mockRejectedValueOnce(new Error('status unavailable'));
+        dataService.userDataLoader.next(true);
+        if (change === 'recheck') statusListener?.(running);
+      }
+      await settle();
+      if (change === 'recheck') expect(service.confirmationPending()).toBe(false);
+      dataService.userDataLoader.next(true);
+      await settle();
+      expect(service.confirmationPending()).toBe(false);
+      retry(); await settle();
+      expect(router.navigate).toHaveBeenCalledTimes(change === 'new-tap' ? 2 : 1);
+    });
+
   it.each(['logout', 'disconnect', 'pause', 'new-tap', 'already-open'])(
     'retires the Android notification retry on %s', async change => {
       const { router, offers, retry, tap } = attachTapRouter();
@@ -2055,6 +2477,183 @@ describe('NtfyService backend installation', () => {
     await settle();
     expect(actions).toEqual(mode === 'renew' ? ['warm'] : []);
     assertUntouched();
+  });
+
+  // The Android plugin removes the tap before its bridge promise resolves.
+  // A later foreground read returns an empty object unless another card was tapped.
+  async function pendingTapAtPause() {
+    const route = attachTapRouter();
+    await startWithStoredInstallation();
+    let finish!: (value: { message: NtfyMessage }) => void;
+    vi.mocked(Ntfy.consumeNotificationAction).mockReturnValueOnce(new Promise(resolve => { finish = resolve; }));
+    actionListener?.();
+    expect(Ntfy.consumeNotificationAction).toHaveBeenCalledTimes(2);
+    active.next(false);
+    return { ...route, finish: () => finish({ message: message('transport', { sequence_id: 'paused-alarm' }) }) };
+  }
+
+  async function takeBeforePause() {
+    const route = await pendingTapAtPause();
+    route.finish();
+    await settle();
+    expect(route.router.navigate).not.toHaveBeenCalled();
+    return route;
+  }
+
+  it.each(['status', 'tap', 'empty'] as const)(
+    'delivers a slow native tap only after the immediate return is verified and empty (reply during %s)', async phase => {
+      const { router, finish } = await pendingTapAtPause();
+      let connected!: (status: NtfyStatus) => void;
+      let empty!: (value: { message?: NtfyMessage }) => void;
+      vi.mocked(Ntfy.getStatus).mockReturnValueOnce(new Promise(resolve => { connected = resolve; }));
+      vi.mocked(Ntfy.consumeNotificationAction).mockReturnValueOnce(new Promise(resolve => { empty = resolve; }));
+      active.next(true);
+      if (phase === 'status') finish();
+      await settle();
+      expect(router.navigate).not.toHaveBeenCalled();
+      connected(running);
+      await settle();
+      expect(Ntfy.consumeNotificationAction).toHaveBeenCalledTimes(3);
+      if (phase === 'tap') finish();
+      await settle();
+      expect(router.navigate).not.toHaveBeenCalled();
+      empty({});
+      if (phase === 'empty') {
+        await settle();
+        expect(router.navigate).not.toHaveBeenCalled();
+        finish();
+      }
+      await settle();
+      expect(router.navigate).toHaveBeenCalledExactlyOnceWith(['/message'], {
+        queryParams: { messageId: 'paused-alarm' }, replaceUrl: true,
+      });
+      assertUntouched();
+    },
+  );
+
+  it.each(['on return', 'after return'] as const)('opens a newer tap %s without waiting for the old bridge reply', async when => {
+    const { router, finish, tap } = await pendingTapAtPause();
+    if (when === 'on return') {
+      vi.mocked(Ntfy.consumeNotificationAction).mockResolvedValueOnce({
+        message: message('new', { sequence_id: 'new-share' }),
+      });
+    }
+    active.next(true);
+    await settle();
+    if (when === 'after return') await tap('new-share');
+    expect(router.navigate).toHaveBeenCalledExactlyOnceWith(['/message'], {
+      queryParams: { messageId: 'new-share' }, replaceUrl: true,
+    });
+    finish();
+    await settle();
+    expect(router.navigate).toHaveBeenCalledOnce();
+    assertUntouched();
+  });
+
+  it.each(['second pause', 'disconnect', 'account', 'installation', 'denied', 'wrong topic', 'bad reply', 'timeout'] as const)(
+    'does not open a late native tap after %s', async change => {
+      vi.useFakeTimers();
+      const { router, finish } = await pendingTapAtPause();
+      if (change === 'denied') vi.mocked(Ntfy.getStatus).mockResolvedValueOnce({ ...running, notificationPermission: 'denied' });
+      if (change === 'wrong topic') vi.mocked(Ntfy.getStatus).mockResolvedValueOnce({ ...running, topics: ['other'] });
+      if (change === 'bad reply') vi.mocked(Ntfy.consumeNotificationAction).mockResolvedValueOnce([] as never);
+      active.next(true);
+      await settle();
+      if (change === 'second pause') { active.next(false); active.next(true); }
+      if (change === 'disconnect') { statusListener?.(disconnected); statusListener?.(running); }
+      if (change === 'account') {
+        dataService.sessionEpoch++;
+        dataService.auth = { accessToken: 'new', uuid: 'account-b' };
+      }
+      if (change === 'installation') {
+        const current = (service as unknown as { storedInstallation: ReturnType<typeof storedActiveInstallation> }).storedInstallation;
+        current.serverInstallationId = 'replaced';
+      }
+      if (change === 'timeout') await vi.advanceTimersByTimeAsync(10_001);
+      await settle();
+      finish();
+      await settle();
+      expect(router.navigate).not.toHaveBeenCalled();
+      assertUntouched();
+    },
+  );
+
+  it('delivers a tap taken just before pause once, only after verifying the returning stream and checking for a newer tap', async () => {
+    const { router } = await takeBeforePause();
+    let connected!: (status: NtfyStatus) => void;
+    let empty!: (value: { message?: NtfyMessage }) => void;
+    vi.mocked(Ntfy.getStatus).mockReturnValueOnce(new Promise(resolve => { connected = resolve; }));
+    vi.mocked(Ntfy.consumeNotificationAction).mockReturnValueOnce(new Promise(resolve => { empty = resolve; }));
+    active.next(true);
+    await settle();
+    expect(router.navigate).not.toHaveBeenCalled();
+    expect(Ntfy.consumeNotificationAction).toHaveBeenCalledTimes(2);
+    connected(running);
+    await settle();
+    expect(Ntfy.consumeNotificationAction).toHaveBeenCalledTimes(3);
+    expect(router.navigate).not.toHaveBeenCalled();
+    empty({});
+    await settle();
+    expect(router.navigate).toHaveBeenCalledExactlyOnceWith(['/message'], {
+      queryParams: { messageId: 'paused-alarm' }, replaceUrl: true,
+    });
+    active.next(false);
+    active.next(true);
+    await settle();
+    expect(router.navigate).toHaveBeenCalledOnce();
+    assertUntouched();
+  });
+
+  it.each(['switch', 'new-session', 'disconnect', 'wrong-topic', 'other-installation', 'other-subscription',
+    'offline', 'status-failure', 'tap-failure', 'invalid-reply', 'malformed-reply',
+  ] as const)('retires a tap taken before pause on %s, even after a later healthy check', async change => {
+    const { router } = await takeBeforePause();
+    if (change === 'switch' || change === 'new-session') {
+      dataService.sessionEpoch++;
+      dataService.auth = { accessToken: 'new-session', uuid: change === 'switch' ? 'account-b' : 'account-a' };
+      dataService.authDataChanged.next();
+      await settle();
+    }
+    if (change === 'disconnect') statusListener?.(disconnected);
+    if (change === 'wrong-topic') vi.mocked(Ntfy.getStatus).mockResolvedValueOnce({ ...running, topics: ['other'] });
+    const stored = (service as unknown as { storedInstallation: ReturnType<typeof storedActiveInstallation> }).storedInstallation;
+    if (change === 'other-installation') stored.serverInstallationId = 'replacement';
+    if (change === 'other-subscription') stored.ntfy = { ...stored.ntfy };
+    if (change === 'offline') vi.mocked(Ntfy.getStatus).mockResolvedValueOnce(disconnected);
+    if (change === 'status-failure') vi.mocked(Ntfy.getStatus).mockRejectedValueOnce(Error('no status'));
+    if (change === 'tap-failure') vi.mocked(Ntfy.consumeNotificationAction).mockRejectedValueOnce(Error('no reply'));
+    if (change === 'malformed-reply') vi.mocked(Ntfy.consumeNotificationAction).mockResolvedValueOnce([] as never);
+    if (change === 'invalid-reply') vi.mocked(Ntfy.consumeNotificationAction).mockResolvedValueOnce({
+      message: { ...message('other', { sequence_id: 'foreign-id' }), topic: 'other' },
+    });
+    active.next(true);
+    await settle();
+    active.next(false);
+    active.next(true);
+    await settle();
+    expect(router.navigate).not.toHaveBeenCalled();
+  });
+
+  it.each(['on return', 'during the return read'])('keeps only the newer tap %s when an earlier tap completed in pause', async when => {
+    const { router, tap } = await takeBeforePause();
+    let release!: (value: { message?: NtfyMessage }) => void;
+    if (when === 'on return') {
+      vi.mocked(Ntfy.consumeNotificationAction).mockResolvedValueOnce({
+        message: message('new', { sequence_id: 'new-share' }),
+      });
+    } else {
+      vi.mocked(Ntfy.consumeNotificationAction).mockReturnValueOnce(new Promise(resolve => { release = resolve; }));
+    }
+    active.next(true);
+    await settle();
+    if (when === 'during the return read') {
+      await tap('new-share');
+      release({});
+      await settle();
+    }
+    expect(router.navigate).toHaveBeenCalledExactlyOnceWith(['/message'], {
+      queryParams: { messageId: 'new-share' }, replaceUrl: true,
+    });
   });
 
   it('ignores consumed taps for another topic, invalid business IDs, or a changed account session', async () => {

@@ -18,6 +18,7 @@ import { AppVisibilityService } from './app-visibility.service';
 import { AuthSessionScope, captureAuthSessionScope, getAuthSessionBinding, isAuthSessionScopeCurrent } from './auth-session-scope';
 import { DataService } from './data.service';
 import { normalizeMessageId } from './message-deep-link';
+import { recoverAndroidAlarm } from './android-alarm-recovery';
 import { androidMessageAlerts } from './android-message-alerts';
 
 type InstallationState =
@@ -94,6 +95,22 @@ interface RecoverableSubscription {
   cursor?: string;
 }
 
+interface PausedTap {
+  messageId?: string;
+  returnRevision?: number;
+  onReturn?: (messageId: string) => void;
+  sequence: number;
+  sameInstallation: () => boolean;
+}
+
+interface TapRead {
+  revision: number;
+  sequence: number;
+  sameInstallation: () => boolean;
+  paused?: PausedTap;
+  afterRead?: () => void;
+}
+
 @Injectable({ providedIn: 'root' })
 export class NtfyService {
   private static readonly LOGOUT_REVOKE_WAIT_MS = 2000;
@@ -101,6 +118,9 @@ export class NtfyService {
   private initializing: Promise<void> | null = null;
   private visibilityWatch?: Subscription;
   private statusRevision = 0;
+  // A native read has a shorter lifetime than the user's opportunity to
+  // retry a cancelled route. Only an uninterrupted recheck keeps this visit.
+  private tapVisit = 0;
   private readonly pending = signal(false);
   readonly confirmationPending = this.pending.asReadonly();
   private permissionInFlight: Promise<void> | null = null;
@@ -110,14 +130,20 @@ export class NtfyService {
   private storageLoaded = false;
   private removeLegacyAfterWrite = false;
   private verifiedStream: { credentials: NtfyCredentials; epoch: number } | null = null;
+  // The native worker announces reconnecting before it knows the HTTP result.
+  // Keep one opportunity to recheck a previously verified stream across that gap.
+  private readonly rejectionChecks = new WeakMap<NtfyCredentials, number>();
+  private checkingRejection?: { revision: number; error: string; cursor?: string };
   // A paused stream can lose its live proof before the foreground status
   // read. Keep a hint for reconciliation only, never for accepting a tap.
   private pausedStream: { credentials: NtfyCredentials; epoch: number } | null = null;
   private interruptedStream: { credentials: NtfyCredentials; epoch: number } | null = null;
   private opening: { revision: number; epoch: number; credentials: NtfyCredentials; ids: Set<string>; recheck: boolean; wasLive: boolean } | null = null;
-  private readonly tapReads = new Set<{ revision: number }>();
+  private readonly tapReads = new Set<TapRead>();
+  private alarmCheckRevision?: number;
   private tapReadSequence = 0;
   private lastDeliveredTap = 0;
+  private pausedTap?: PausedTap;
   private storedInstallation: StoredInstallation | null = null;
   private pendingCleanup: PendingCleanup[] = [];
   private storageMutation: Promise<void> = Promise.resolve();
@@ -132,6 +158,7 @@ export class NtfyService {
   private listeners: PluginListenerHandle[] = [];
   private subscriptions: Subscription[] = [];
   private observedSessionEpoch: number;
+  private awaitingAuthCommit: number | null = null;
   private userDataReadyEpoch: number | null;
   private userDataResetEpoch: number | null;
   private readonly seenMessageIds = new Set<string>();
@@ -169,12 +196,21 @@ export class NtfyService {
     // Install this observer before the first native read. A temporary bridge
     // failure must not also remove the only opportunity to try on return.
     this.visibilityWatch ??= this.visibility.active.pipe(skip(1)).subscribe(active => {
-      this.statusRevision++;
+      // Android removes the click before the WebView receives its reply.
+      // Hand off just the latest in-flight read to this one pause/resume pair.
+      const pausedTap = active ? this.pausedTap : undefined;
+      this.invalidateStatus();
       if (!active) {
         this.pausedStream = this.verifiedStream;
         this.interruptedStream = null; // Foreground already refreshes the inbox.
+        const latest = Array.from(this.tapReads).find(tap =>
+          tap.revision + 1 === this.statusRevision && tap.sequence === this.tapReadSequence);
+        if (latest && this.pausedStream && this.dataService.isAuthCommitted && latest.sameInstallation()) {
+          latest.paused = { sequence: latest.sequence, sameInstallation: latest.sameInstallation };
+          this.pausedTap = latest.paused;
+        }
       } else if (this.initialized) {
-        this.handleAuthStateChanged();
+        this.handleAuthStateChanged(pausedTap);
       } else if (this.isAndroid()) {
         void this.retryStartupOnReturn().catch(() => this.pending.set(true));
       }
@@ -217,6 +253,12 @@ export class NtfyService {
       this.userDataResetEpoch = this.observedSessionEpoch;
       this.subscriptions.push(
         this.dataService.authDataChanged.subscribe(() => this.handleAuthDataChanged()),
+        this.dataService.authCommitCompleted.subscribe(epoch => {
+          if (this.awaitingAuthCommit !== epoch || this.dataService.sessionEpoch !== epoch
+            || !this.dataService.isAuthCommitted) return;
+          this.awaitingAuthCommit = null;
+          this.handleAuthStateChanged();
+        }),
         this.dataService.authRestoreCompleted.pipe(skip(1)).subscribe(ready => {
           if (ready) {
             this.observedSessionEpoch = this.dataService.sessionEpoch;
@@ -231,7 +273,7 @@ export class NtfyService {
       // Callbacks can outlive a rejected remove() or already be in flight.
       listening = false;
       this.initialized = false;
-      this.statusRevision++;
+      this.invalidateStatus();
       this.clearVerifiedStream();
       this.pausedStream = null;
       this.interruptedStream = null;
@@ -242,19 +284,29 @@ export class NtfyService {
 
   // An inherited Android stream belongs to the native shell. start() writes
   // configuration and disconnects a running stream. Inspect before acting.
-  private async resumeSubscription(): Promise<void> {
+  private async resumeSubscription(pausedTap?: PausedTap): Promise<void> {
     const accountId = this.currentAccountId();
     const epoch = this.dataService.sessionEpoch;
     // Token renewal and user-data refresh can both fire during the same
     // native open. Keep its buffered IDs and one-shot tap in that case.
+    // A consumed recovery window cannot be reacquired on a same-account
+    // refresh. Coalesce that read without blocking the foreground on HTTP.
+    const verifying = this.alarmCheckRevision === this.statusRevision || this.hasTapRead(this.statusRevision);
     const reading = this.opening?.revision === this.statusRevision ? this.opening :
-      Array.from(this.tapReads).some(tap => tap.revision === this.statusRevision) ? this.verifiedStream : null;
+      verifying ? this.verifiedStream : null;
     if (reading && reading.epoch === epoch && this.storedInstallation?.ntfy === reading.credentials
       && this.storedInstallation.ownerAccountId === accountId && this.matchesScope(this.storedInstallation)) return;
+    if (!accountId) { this.invalidateStatus(); this.pending.set(true); return; }
     const revision = ++this.statusRevision;
-    if (!accountId) { this.pending.set(true); return; }
     // Login publishes the in-memory identity before secure storage commits.
-    if (!this.dataService.isAuthCommitted) return;
+    if (!this.dataService.isAuthCommitted) {
+      // Even a temporary change of account or region retires an existing retry.
+      const installation = this.storedInstallation;
+      if (installation?.ownerAccountId !== accountId || !this.matchesScope(installation)) this.tapVisit++;
+      this.awaitingAuthCommit = epoch;
+      return;
+    }
+    this.awaitingAuthCommit = null;
     const current = () => revision === this.statusRevision && this.visibility.active.value
       && this.isCurrentSession(accountId, epoch) && !this.revokeInFlight
       && !this.sessionCleanupInFlight && !this.nativeStartInFlight;
@@ -276,7 +328,7 @@ export class NtfyService {
         // A profile refresh temporarily clears the verified destination. Keep
         // only a handoff hint, scoped to this read and this foreground visit.
         const wasLive = !this.pausedStream && previous?.epoch === epoch && previous.credentials === record.ntfy;
-        await this.verifyNativeStream(record, record.ntfy, epoch, false, wasLive);
+        await this.verifyNativeStream(record, record.ntfy, epoch, false, wasLive, undefined, pausedTap);
       }
       return;
     }
@@ -330,8 +382,16 @@ export class NtfyService {
     } catch { return false; }
   }
 
-  private confirmStream(credentials: NtfyCredentials, epoch: number): void {
+  private invalidateStatus(): void {
+    this.pausedTap = undefined;
+    this.statusRevision++;
+    this.tapVisit++;
+  }
+
+  private confirmStream(credentials: NtfyCredentials, epoch: number, continued = false): void {
+    if (!continued) this.tapVisit++;
     this.verifiedStream = { credentials, epoch };
+    this.rejectionChecks.set(credentials, epoch);
     this.pausedStream = null;
     this.pending.set(false);
   }
@@ -369,11 +429,26 @@ export class NtfyService {
     if (message) {
       if (!this.currentMessageId(message, { credentials, epoch })) return;
     } else if (status !== 'tap' && (!status || !this.connectedTo(status, credentials))) {
+      const reconnecting = status?.state === 'reconnecting' && status.running === true && status.connected === false
+        && status.notificationPermission === 'granted' && this.matchesDestination(status, credentials);
+      // Another native retry can arrive during the installation's 202 wait.
+      // Coalesce only the same transition. Each poll still rereads the native
+      // status, cursor and permission before sending anything.
+      const checking = this.checkingRejection;
+      if (reconnecting && checking?.revision === this.statusRevision && checking.cursor === status.lastMessageId
+        && (status.lastError === undefined || checking.error === status.lastError)) return;
       this.noteInterruption(status, credentials, epoch);
-      this.statusRevision++;
+      this.invalidateStatus();
       this.opening = null;
       this.clearVerifiedStream();
       this.pending.set(true);
+      if (reconnecting && (status.lastError === 'ntfy HTTP 401' || status.lastError === 'ntfy HTTP 403')
+        && this.visibility.active.value && this.dataService.isAuthCommitted && !this.provisionInFlight
+        && !this.nativeStartInFlight && !this.permissionInFlight && this.rejectionChecks.get(credentials) === epoch) {
+        this.rejectionChecks.delete(credentials);
+        void this.verifyNativeStream(record, credentials, epoch, false, false,
+          { error: status.lastError, cursor: status.lastMessageId });
+      }
       return;
     }
     if (!this.visibility.active.value
@@ -390,9 +465,11 @@ export class NtfyService {
 
   private async verifyNativeStream(
     record: StoredInstallation, credentials: NtfyCredentials, epoch: number, deliveryHint = false, wasLive = false,
+    rejection?: { error: string; cursor?: string }, pausedTap?: PausedTap,
   ): Promise<void> {
     const opening = { revision: ++this.statusRevision, credentials, epoch, ids: new Set<string>(), recheck: false, wasLive };
     this.opening = opening;
+    if (rejection) this.checkingRejection = { revision: opening.revision, ...rejection };
     const current = () => this.statusRevision === opening.revision && this.storedInstallation === record
       && this.visibility.active.value && this.isCurrentSession(record.ownerAccountId, epoch)
       && !this.sessionCleanupInFlight && !this.revokeInFlight && record.state === 'active'
@@ -423,12 +500,19 @@ export class NtfyService {
       }
       if (!snapshot || !this.connectedTo(snapshot, credentials)) {
         if (snapshot?.state === 'reconnecting') {
+          if (rejection && (rejection.error !== snapshot.lastError || rejection.cursor !== snapshot.lastMessageId)) return;
           this.opening = null;
+          if (snapshot.lastError === 'ntfy HTTP 401' || snapshot.lastError === 'ntfy HTTP 403') {
+            this.rejectionChecks.delete(credentials);
+            this.checkingRejection = { revision: opening.revision, error: snapshot.lastError, cursor: snapshot.lastMessageId };
+          }
           await this.recoverSubscription(snapshot, record.ownerAccountId, epoch, opening.revision);
         }
         return;
       }
-      this.confirmStream(credentials, epoch);
+      // A second read may have recovered after a disconnect or bridge error.
+      // It can authorize new taps, never resurrect an earlier retry.
+      this.confirmStream(credentials, epoch, wasLive && !recheck);
       const interrupted = this.interruptedStream;
       this.interruptedStream = null;
       if (interrupted?.epoch === epoch && interrupted.credentials === credentials) {
@@ -439,9 +523,42 @@ export class NtfyService {
         if (!current()) return;
         this.emitMessageId(id);
       }
-      if (current()) await this.consumeNotificationAction();
+      const lastTap = this.lastDeliveredTap;
+      if (current()) await this.consumeNotificationAction(
+        recheck || snapshot.notificationPermission !== 'granted' ? undefined : pausedTap,
+      );
+      // A gap can start and end while the WebView is paused. Only the
+      // subscription worker has proof of that interval. Consult it on a
+      // verified resume too, but never synthesize a gap on initial login.
+      const serverInstallationId = record.serverInstallationId;
+      const installationId = record.installationId;
+      if (serverInstallationId && snapshot?.notificationPermission === 'granted'
+        && NTFY_CONFIG.showNotifications && !record.manualReviewRequired && this.isAndroid()) {
+        const authorized = () => current() && this.dataService.isAuthCommitted
+          && this.verifiedStream?.credentials === credentials && this.verifiedStream.epoch === epoch
+          && this.lastDeliveredTap === lastTap && !record.manualReviewRequired
+          && !this.hasTapRead(opening.revision)
+          && record.serverInstallationId === serverInstallationId && record.installationId === installationId;
+        const checkGap = () => {
+          if (!authorized()) return;
+          this.alarmCheckRevision = opening.revision;
+          void recoverAndroidAlarm(this.http, {
+            baseUrl: credentials.baseUrl, topic: credentials.topic, installationId, serverInstallationId,
+          }, authorized, id => this.seenMessageIds.has(id)).finally(() => {
+            if (this.alarmCheckRevision === opening.revision) this.alarmCheckRevision = undefined;
+          });
+        };
+        // A delayed click has priority, but an empty or failed read should
+        // leave this verified return eligible for its original gap check.
+        const returningTap = Array.from(this.tapReads).find(tap => tap.paused?.returnRevision === opening.revision);
+        if (returningTap) returningTap.afterRead = checkGap;
+        else checkGap();
+      }
     } catch { /* Keep pending until another native event or foreground. */ }
-    finally { if (this.opening === opening) this.opening = null; }
+    finally {
+      if (this.opening === opening) this.opening = null;
+      if (this.checkingRejection?.revision === opening.revision) this.checkingRejection = undefined;
+    }
   }
 
   // A stopped destination may outlive logout. A running stream is eligible
@@ -621,7 +738,7 @@ export class NtfyService {
     if (!this.isAndroid()) return Promise.resolve(true);
     const epoch = this.dataService.sessionEpoch, accountId = this.currentAccountId();
     if (this.logoutInFlight && this.logoutEpoch === epoch) return this.logoutInFlight;
-    this.statusRevision++;
+    this.invalidateStatus();
     this.logoutEpoch = epoch;
     // Fence provisioning immediately, but keep the serialized revocation job
     // alive so a late response cannot become a different account's record.
@@ -658,7 +775,7 @@ export class NtfyService {
   private queueRevocation(logout: boolean): Promise<boolean> {
     if (!this.isAndroid()) return Promise.resolve(true);
     if (this.revokeInFlight) return this.revokeInFlight;
-    this.statusRevision++;
+    this.invalidateStatus();
 
     // Stop local delivery immediately on logout. The server can revoke even
     // if a native call stalls, but a new login must wait for the old clear.
@@ -1179,7 +1296,7 @@ export class NtfyService {
   }
 
   private async stopSubscription(clearMessages: boolean): Promise<void> {
-    this.statusRevision++;
+    this.invalidateStatus();
     this.pausedStream = null;
     this.interruptedStream = null;
     this.opening = null;
@@ -1212,18 +1329,27 @@ export class NtfyService {
   notificationTapGuard(): () => boolean {
     const owner = this.currentAccountId();
     const epoch = this.dataService.sessionEpoch;
-    const revision = this.statusRevision;
-    const stream = this.verifiedStream;
+    const visit = this.tapVisit;
+    const tap = this.lastDeliveredTap;
+    const installation = this.storedInstallation;
+    const original = this.verifiedStream;
     return () => {
       const record = this.storedInstallation;
-      return !!owner && !!stream && stream === this.verifiedStream && stream.epoch === epoch
-        && revision === this.statusRevision && this.visibility.active.value && this.isCurrentSession(owner, epoch)
+      const stream = this.verifiedStream;
+      return !!owner && !!original && original.epoch === epoch && stream?.epoch === epoch
+        && original.credentials === stream.credentials && installation === record
+        && visit === this.tapVisit && tap === this.lastDeliveredTap && this.dataService.isAuthCommitted
+        && this.visibility.active.value && this.isCurrentSession(owner, epoch)
         && record?.state === 'active' && record.ownerAccountId === owner && stream.credentials === record.ntfy
         && !!record.scope && this.matchesScope(record);
     };
   }
 
-  private async consumeNotificationAction(): Promise<void> {
+  private hasTapRead(revision: number): boolean {
+    return Array.from(this.tapReads).some(tap => tap.revision === revision || tap.paused?.returnRevision === revision);
+  }
+
+  private async consumeNotificationAction(pausedTap?: PausedTap): Promise<void> {
     const epoch = this.dataService.sessionEpoch;
     const accountId = this.currentAccountId();
     const record = this.storedInstallation;
@@ -1231,15 +1357,51 @@ export class NtfyService {
     if (!this.visibility.active.value || !accountId || !installationId || record?.ownerAccountId !== accountId || !record.scope
       || !this.matchesScope(record) || !this.isCurrentSession(accountId, epoch)
       || this.verifiedStream?.epoch !== epoch || this.verifiedStream.credentials !== record.ntfy) return;
-    const tap = { revision: this.statusRevision, sequence: ++this.tapReadSequence };
+    const stream = this.verifiedStream;
+    const clientId = record.installationId;
+    const sameInstallation = () => this.isCurrentSession(accountId, epoch) && this.storedInstallation === record
+      && record.state === 'active' && record.serverInstallationId === installationId && record.installationId === clientId
+      && record.ownerAccountId === accountId && record.ntfy === stream.credentials && !!record.scope && this.matchesScope(record);
+    const tap: TapRead = { revision: this.statusRevision, sequence: ++this.tapReadSequence, sameInstallation };
     this.tapReads.add(tap);
     try {
-      const stream = this.verifiedStream;
-      const { message } = await firstValueFrom(from(Ntfy.consumeNotificationAction())
+      const reply = await firstValueFrom(from(Ntfy.consumeNotificationAction())
         .pipe(timeout(NOTIFICATION_IO_TIMEOUT_MS)));
-      if (stream !== this.verifiedStream || !this.visibility.active.value || !this.isCurrentSession(accountId, epoch)
-        || installationId !== this.storedInstallation?.serverInstallationId || !message) return;
-      const messageId = this.currentMessageId(message);
+      if (!sameInstallation()) return;
+      if (tap.paused) {
+        // The original stream object may already have been replaced on resume.
+        // Keep only its validated ID. The returning read owns navigation.
+        const id = reply.message && this.currentMessageId(reply.message, stream);
+        if (id && this.dataService.isAuthCommitted) {
+          tap.paused.messageId = id;
+          tap.paused.onReturn?.(id);
+        }
+        return;
+      }
+      if (stream !== this.verifiedStream || !this.visibility.active.value) return;
+      if (!reply.message) {
+        // The resumed native read owns precedence. Only an empty reply, never
+        // a malformed message, a failed read or a superseded check, can yield.
+        if (pausedTap && this.record(reply) && Object.keys(reply).length === 0
+          && this.dataService.isAuthCommitted && pausedTap.sameInstallation()) {
+          const deliver = (id: string) => {
+            if (stream !== this.verifiedStream || tap.revision !== this.statusRevision || !this.visibility.active.value
+              || !this.dataService.isAuthCommitted || !pausedTap.sameInstallation()
+              || tap.sequence !== this.tapReadSequence || pausedTap.sequence <= this.lastDeliveredTap) return;
+            this.lastDeliveredTap = pausedTap.sequence;
+            this.notificationActionSubject.next(id);
+          };
+          if (pausedTap.messageId) deliver(pausedTap.messageId);
+          else {
+            // Keep the original timeout and precedence over gap recovery.
+            // Never delay foreground verification or a newer tap.
+            pausedTap.returnRevision = tap.revision;
+            pausedTap.onReturn = deliver;
+          }
+        }
+        return;
+      }
+      const messageId = this.currentMessageId(reply.message);
       // A cold-start read can finish after a newer tap has already opened its
       // detail. Empty or unrelated replies must not suppress a valid pending tap.
       if (!messageId || tap.sequence <= this.lastDeliveredTap) return;
@@ -1248,7 +1410,10 @@ export class NtfyService {
     } catch {
       // Old native builds or evicted/retired notifications still open the app.
       // Authenticated inbox remains available; never route from arbitrary raw/click.
-    } finally { this.tapReads.delete(tap); }
+    } finally {
+      this.tapReads.delete(tap);
+      tap.afterRead?.();
+    }
   }
 
   private handleMessage(message: NtfyMessage): void {
@@ -1277,16 +1442,17 @@ export class NtfyService {
     this.messageIdSubject.next(messageId);
   }
 
-  private handleAuthStateChanged(): void {
+  private handleAuthStateChanged(pausedTap?: PausedTap): void {
     if (!this.initialized || !this.visibility.active.value || this.sessionCleanupInFlight) return;
-    void this.resumeSubscription().catch(() => this.pending.set(true));
+    void this.resumeSubscription(pausedTap).catch(() => this.pending.set(true));
   }
 
   private handleAuthDataChanged(): void {
-    if (!this.dataService.authRestoreCompleted.value) { this.statusRevision++; return; }
+    if (!this.dataService.authRestoreCompleted.value) { this.invalidateStatus(); return; }
     const sessionEpoch = this.dataService.sessionEpoch;
     if (sessionEpoch !== this.observedSessionEpoch) {
-      this.statusRevision++;
+      this.invalidateStatus();
+      this.awaitingAuthCommit = null;
       this.observedSessionEpoch = sessionEpoch;
       this.userDataReadyEpoch = null;
       this.userDataResetEpoch = null;

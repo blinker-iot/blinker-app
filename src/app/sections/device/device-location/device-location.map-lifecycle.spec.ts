@@ -59,7 +59,7 @@ describe('location page retains the real map terminal state across foreground re
         provideRouter([]), provideIonicAngular({ animated: false }),
         provideHttpClient(withInterceptorsFromDi()), provideHttpClientTesting(),
         { provide: HTTP_INTERCEPTORS, useClass: ServerInterceptor, multi: true },
-        { provide: ActivatedRoute, useValue: { snapshot: { paramMap: convertToParamMap({ id }) } } },
+        { provide: ActivatedRoute, useValue: { snapshot: { paramMap: convertToParamMap({ id }), data: { showDeviceMap: true } } } },
         { provide: DataService, useValue: data }, { provide: AppVisibilityService, useValue: visibility },
         { provide: MapTileClientService, useValue: { createSession } },
         { provide: PhoneLocationService, useValue: phoneLocation },

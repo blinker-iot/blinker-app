@@ -22,9 +22,11 @@ public class BlinkerBleScanPlugin extends Plugin {
                 JSObject event = new JSObject(); event.put("id", id); event.put("result", encode(value));
                 notifyListeners("scan", event);
             }
-            public void ended(String error, long retryAfterMs) {
+            public void ended(String error, long retryAfterMs) { ended(error, retryAfterMs, 0); }
+            public void ended(String error, long retryAfterMs, long elapsedMs) {
                 if (error != null) {
                     JSObject event = new JSObject(); event.put("id", id); event.put("error", error); event.put("retryAfterMs", retryAfterMs);
+                    event.put("phase", "scan"); event.put("elapsedMs", elapsedMs);
                     notifyListeners("scan", event);
                     if (!submitted) call.reject(error);
                 }

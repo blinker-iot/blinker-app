@@ -14,7 +14,7 @@ import { UI_THEMES, UiTheme } from '../../../core/device-v2/ui-theme';
 import { AppVisibilityService } from '../../../core/services/app-visibility.service';
 import { readDeviceTheme } from '../../../device/device-theme';
 import { PageLayoutPanelComponent, PanelAction, PanelCard } from '../../../device/v2/panel/page-layout-panel';
-import { numeric } from '../../../device/v2/widgets/widget-kit';
+import { numeric, numericDraft } from '../../../device/v2/widgets/widget-kit';
 import { VideoWidgetComponent } from '../../../device/v2/widgets/video/video-widget';
 import { WeatherWidgetComponent } from '../../../device/v2/widgets/weather/weather-widget';
 import { WidgetInspectorComponent } from '../widget-inspector/widget-inspector';
@@ -178,9 +178,8 @@ export class ComponentPreviewPage implements OnDestroy {
   private commitDraft(card: PanelCard): PanelCard {
     if (card.field.valueType === 'text') return this.withValue(card, card.draft);
 
-    const value = Number(card.draft);
-
-    if (!card.draft.trim() || !Number.isFinite(value)) return { ...card, error: '请输入有效数值' };
+    const value = numericDraft(card.field, card.draft);
+    if (value === undefined) return { ...card, error: '请按范围和步长输入有效数值' };
 
     return this.withValue(card, value);
   }

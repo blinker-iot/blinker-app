@@ -8,8 +8,10 @@ describe('home BLE presence lifetime', () => {
   beforeEach(() => vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] }));
   afterEach(() => vi.useRealTimers());
   const turn = async () => { for (let i = 0; i < 16; ++i) await Promise.resolve(); };
-  const harness = () => {
+  const harness = (alreadyInitialized = false) => {
     const data = { auth: { uuid: 'owner-a' } as { uuid: string } | null, sessionEpoch: 1,
+      initCompleted: new BehaviorSubject(alreadyInitialized), configLoadError: new BehaviorSubject<unknown>(null),
+      userLoadError: new BehaviorSubject<unknown>(null), deviceLoadError: new BehaviorSubject<unknown>(null),
       device: { list: ['device-a'] }, deviceDataLoader: new BehaviorSubject(true),
       userDataLoader: new BehaviorSubject(true), authDataChanged: new Subject<void>() };
     const events = new Subject<unknown>(), active = new BehaviorSubject(true), adapter = new BehaviorSubject<boolean | null>(true);
@@ -37,16 +39,112 @@ describe('home BLE presence lifetime', () => {
         expect(priority).toBe(10000); backHandler = callback; return backSubscription;
       }) } };
     const navigateForward = vi.fn(async () => true);
+    const recoverInventoryGap = vi.fn(async (_error: unknown, current: () => boolean) => current());
+    const refreshInventoryOnReturn = vi.fn(async (current: () => boolean) => current());
+    const ui = { refreshBlePresence: refresh, watchBleAdapterEnabled: watchAdapter,
+      inventoryCloudPause: undefined as 'blocked' | 'released' | undefined };
     const component = new TabDeviceComponent(data as any, { url: '/home/device', events } as any,
-      { navigateForward } as any, { refreshBlePresence: refresh, watchBleAdapterEnabled: watchAdapter } as any,
+      { navigateForward } as any, ui as any,
       { markForCheck: vi.fn() } as any,
       { onDestroy: (cb: () => void) => { callbacks.add(cb); return () => callbacks.delete(cb); } } as any,
-      { active } as any, editor as any, alerts as any, platform as any);
+      { active } as any, editor as any, alerts as any, platform as any, undefined, { refreshInventoryOnReturn,
+        get inventoryGap() {
+          const startup = data.userLoadError.value ?? data.deviceLoadError.value;
+          const cause = startup ?? data.configLoadError.value;
+          return cause ? { source: startup ? 'startup' : 'received', cause, retryable: true } : undefined;
+        }, recoverInventoryGap } as any);
     component.ngOnInit();
     return { data, events, active, navigateForward, adapter, refresh, watchAdapter, component, editor, alert, alerts, backSubscription,
+      ui, refreshInventoryOnReturn, recoverInventoryGap,
       setDismissRole: (role: string) => { dismissRole = role; }, back: (next: () => void) => backHandler(next),
       destroy: () => { for (const cb of [...callbacks]) cb(); } };
   };
+
+  it('distinguishes the directory that failed and schedules a single recovery while visible', async () => {
+    const h = harness();
+    const error = new Error('unavailable');
+    h.data.configLoadError.next(error);
+    expect(h.component.inventoryNotice).toBe('共享设备列表暂未更新。');
+    await vi.advanceTimersByTimeAsync(2999);
+    expect(h.recoverInventoryGap).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(h.recoverInventoryGap).toHaveBeenCalledOnce();
+    const [cause, current] = h.recoverInventoryGap.mock.calls[0];
+    expect(cause).toBe(error);
+    expect(current()).toBe(true);
+    h.active.next(false);
+    expect(current()).toBe(false);
+    h.destroy();
+  });
+
+  it.each(['userLoadError', 'deviceLoadError'] as const)('schedules only the startup gap for %s', async field => {
+    const h = harness();
+    const cause = new Error('startup timeout');
+    h.data[field].next(cause);
+    await vi.advanceTimersByTimeAsync(2000);
+    h.data.configLoadError.next(new Error('regions unavailable'));
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(h.recoverInventoryGap).toHaveBeenCalledWith(cause, expect.any(Function));
+    await vi.advanceTimersByTimeAsync(10000);
+    expect(h.recoverInventoryGap).toHaveBeenCalledOnce();
+    h.destroy();
+  });
+
+  it.each(['manual', 'background', 'edit', 'switch', 'provisioning', 'cancel', 'destroy'])(
+    'cancels a pending recovery on %s', async reason => {
+      const h = harness();
+      h.data.configLoadError.next(new Error('unavailable'));
+      if (reason === 'manual') h.component.retrying = true;
+      if (reason === 'background') h.active.next(false);
+      if (reason === 'edit') h.editor.generation.update(n => n + 1);
+      if (reason === 'switch') h.data.sessionEpoch++;
+      if (reason === 'provisioning') h.ui.inventoryCloudPause = 'blocked';
+      if (reason === 'cancel') h.data.configLoadError.next(null);
+      if (reason === 'destroy') h.destroy();
+      await vi.advanceTimersByTimeAsync(3100);
+      expect(h.recoverInventoryGap).not.toHaveBeenCalled();
+      if (reason !== 'destroy') h.destroy();
+    },
+  );
+
+  it('reconciles on a real return from the inbox or background, without duplicating startup', () => {
+    const h = harness();
+    h.active.next(true);
+    h.events.next(new NavigationEnd(1, '/home/device', '/home/device?room=all'));
+    expect(h.refreshInventoryOnReturn).not.toHaveBeenCalled();
+    h.events.next(new NavigationEnd(2, '/message', '/message'));
+    h.active.next(false); h.active.next(true);
+    expect(h.refreshInventoryOnReturn).not.toHaveBeenCalled();
+    h.events.next(new NavigationEnd(3, '/home/device', '/home/device'));
+    expect(h.refreshInventoryOnReturn).toHaveBeenCalledOnce();
+    const first = h.refreshInventoryOnReturn.mock.calls[0][0];
+    expect(first()).toBe(true);
+    h.active.next(false); h.active.next(true);
+    expect(first()).toBe(false);
+    expect(h.refreshInventoryOnReturn).toHaveBeenCalledTimes(2);
+    h.editor.generation.update(n => n + 1);
+    expect(h.refreshInventoryOnReturn.mock.calls[1][0]()).toBe(false);
+    h.destroy();
+  });
+
+  it('checks freshness when a push opens the inbox before the first home visit', () => {
+    const h = harness(true);
+    expect(h.refreshInventoryOnReturn).toHaveBeenCalledOnce();
+    h.destroy();
+  });
+
+  it('leaves an edit, manual reload and paused cloud alone on foregrounding', () => {
+    const h = harness();
+    const resume = () => { h.active.next(false); h.active.next(true); };
+    h.editor.editing.set(true); resume();
+    h.editor.editing.set(false); h.component.retrying = true; resume();
+    h.component.retrying = false; h.ui.inventoryCloudPause = 'blocked'; resume();
+    h.ui.inventoryCloudPause = 'released'; resume();
+    expect(h.refreshInventoryOnReturn).not.toHaveBeenCalled();
+    h.ui.inventoryCloudPause = undefined; resume();
+    expect(h.refreshInventoryOnReturn).toHaveBeenCalledOnce();
+    h.destroy();
+  });
 
   it('opens the same paste prompt once from the home add menu, preserving the other two destinations', async () => {
     const h = harness();

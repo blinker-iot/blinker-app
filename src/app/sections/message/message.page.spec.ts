@@ -1,6 +1,7 @@
 import 'zone.js';
 
-import { provideZoneChangeDetection } from '@angular/core';
+import { Location } from '@angular/common';
+import { Component, provideZoneChangeDetection } from '@angular/core';
 import { ComponentFixture, TestBed } from '@angular/core/testing';
 import { By } from '@angular/platform-browser';
 import {
@@ -8,14 +9,17 @@ import {
   convertToParamMap,
   type ParamMap,
   provideRouter,
+  RouteReuseStrategy,
   Router,
 } from '@angular/router';
-import { IonContent, Platform, provideIonicAngular } from '@ionic/angular/standalone';
+import {
+  IonApp, IonContent, IonicRouteStrategy, IonRouterOutlet, Platform, provideIonicAngular,
+} from '@ionic/angular/standalone';
 import {
   InfiniteScrollCustomEvent,
   RefresherCustomEvent,
 } from '@ionic/angular';
-import { BehaviorSubject, EMPTY } from 'rxjs';
+import { BehaviorSubject, EMPTY, firstValueFrom, timeout } from 'rxjs';
 
 import { MessageItem } from './message.model';
 import { MessagePage } from './message.page';
@@ -48,7 +52,7 @@ describe('MessagePage', () => {
         },
         { provide: MessageService, useValue: service },
         { provide: AppVisibilityService, useValue: { active } },
-        { provide: DeviceV2ShareInvitationService, useValue: { stageDirected: vi.fn().mockReturnValue(true), accept: vi.fn() } },
+        { provide: DeviceV2ShareInvitationService, useValue: { prepareDirectedInvitation: vi.fn().mockReturnValue(vi.fn()), accept: vi.fn() } },
       ],
     }).compileComponents();
 
@@ -472,6 +476,20 @@ describe('MessagePage', () => {
       .toContain('分享 2');
   });
 
+  it('labels the global unread total and bulk action when the only unread message belongs to another category', () => {
+    Object.assign(service, { categoryFilter: 'device_alarm' });
+    service.items = [message({ type: 'device.alarm', category: 'device_alarm', title: '设备报警', readAt: 123, unread: false })];
+    service.unreadTotal = 1;
+    service.summary = { total: 1, categories: { device_sharing: 1 }, beforeCursor: null };
+    createFixture();
+    const element = fixture.nativeElement as HTMLElement;
+    expect(element.querySelector('.message-summary strong')?.textContent?.trim()).toBe('全部分类共 1 条未读');
+    expect(element.querySelector('.category-unread-badge')?.textContent).toContain('分享 1');
+    expect(element.querySelector('.message-filters [aria-pressed="true"]')?.textContent?.trim()).toBe('设备报警');
+    expect(element.querySelector('ion-button.header-action')?.getAttribute('aria-label')).toBe('将所有分类的消息标为已读，共1条未读');
+    expect(service.markAllRead).not.toHaveBeenCalled();
+  });
+
   it('distinguishes loading, retryable error, and empty states', async () => {
     service.items = [];
     service.hasLoaded = false;
@@ -747,7 +765,7 @@ describe('MessagePage', () => {
     expect(service.items[0].body).toContain('接受或拒绝');
     await page.openInvitation();
     expect(service.getMessage).toHaveBeenCalledOnce();
-    expect(TestBed.inject(DeviceV2ShareInvitationService).stageDirected).not.toHaveBeenCalled();
+    expect(TestBed.inject(DeviceV2ShareInvitationService).prepareDirectedInvitation).not.toHaveBeenCalled();
   });
 
   it('does not infer a closed invitation from a list or a failed detail GET', async () => {
@@ -784,7 +802,7 @@ describe('MessagePage', () => {
     expect(root.textContent).toContain('当前无法操作');
     expect(root.textContent).not.toContain('接受或拒绝');
     expect(root.querySelector('[data-testid="message-invitation-action"]')).toBeNull();
-    expect(TestBed.inject(DeviceV2ShareInvitationService).stageDirected).not.toHaveBeenCalled();
+    expect(TestBed.inject(DeviceV2ShareInvitationService).prepareDirectedInvitation).not.toHaveBeenCalled();
   });
 
   it('revalidates the authenticated message action and enters the sole confirmation flow without accepting', async () => {
@@ -802,7 +820,7 @@ describe('MessagePage', () => {
     expect(fixture.nativeElement.querySelector('[data-testid="message-invitation-action"]')).not.toBeNull();
     await page.openInvitation();
     expect(service.getMessage).toHaveBeenCalledTimes(2);
-    expect(flow.stageDirected).toHaveBeenCalledWith(invitationId);
+    expect(flow.prepareDirectedInvitation).toHaveBeenCalledWith(invitationId);
     expect(flow.accept).not.toHaveBeenCalled();
     expect(navigate).toHaveBeenCalledWith('/share-invitation');
   });
@@ -812,16 +830,21 @@ describe('MessagePage', () => {
     createFixture(() => { page.detailItem = item; });
     service.getMessage.mockResolvedValue({ ...item, action: null });
     await page.openInvitation();
-    expect(TestBed.inject(DeviceV2ShareInvitationService).stageDirected).not.toHaveBeenCalled();
+    expect(TestBed.inject(DeviceV2ShareInvitationService).prepareDirectedInvitation).not.toHaveBeenCalled();
     expect(page.detailError).toContain('已不可操作');
   });
 
-  it('keeps the invitation retryable when the router cancels without throwing', async () => {
+  it.each(['cancel', 'reject'])('releases the invitation for retry on router %s', async mode => {
     const item = message({ action: { type: 'share_invitation', invitationId: 'A'.repeat(22) }, unread: false });
     createFixture(() => { page.detailItem = item; });
     service.getMessage.mockResolvedValue(item);
-    const navigate = vi.spyOn(TestBed.inject(Router), 'navigateByUrl').mockResolvedValueOnce(false).mockResolvedValueOnce(true);
+    const abandon = vi.fn();
+    vi.mocked(TestBed.inject(DeviceV2ShareInvitationService).prepareDirectedInvitation).mockReturnValueOnce(abandon);
+    const navigate = vi.spyOn(TestBed.inject(Router), 'navigateByUrl').mockResolvedValue(true);
+    if (mode === 'cancel') navigate.mockResolvedValueOnce(false);
+    else navigate.mockRejectedValueOnce(new Error('navigation failed'));
     await page.openInvitation();
+    expect(abandon).toHaveBeenCalledOnce();
     expect(page.detailError).toContain('未能打开');
     expect(page.openingInvitation).toBe(false);
     await page.openMessage(item);
@@ -838,7 +861,7 @@ describe('MessagePage', () => {
     } }));
     const navigate = vi.spyOn(TestBed.inject(Router), 'navigateByUrl').mockResolvedValue(true);
     await page.openInvitation();
-    expect(TestBed.inject(DeviceV2ShareInvitationService).stageDirected).not.toHaveBeenCalled();
+    expect(TestBed.inject(DeviceV2ShareInvitationService).prepareDirectedInvitation).not.toHaveBeenCalled();
     expect(navigate).not.toHaveBeenCalled();
     expect(page.detailError).toContain('已不可操作');
   });
@@ -862,7 +885,7 @@ describe('MessagePage', () => {
     expect(page.openingInvitation).toBe(true);
     finishSecond(second);
     await current;
-    expect(TestBed.inject(DeviceV2ShareInvitationService).stageDirected).toHaveBeenCalledExactlyOnceWith('B'.repeat(22));
+    expect(TestBed.inject(DeviceV2ShareInvitationService).prepareDirectedInvitation).toHaveBeenCalledExactlyOnceWith('B'.repeat(22));
     expect(navigate).toHaveBeenCalledTimes(1);
   });
 
@@ -875,7 +898,7 @@ describe('MessagePage', () => {
     expect(service.getMessage).toHaveBeenCalledTimes(1);
     service.sessionEpoch++;
     resolve(item); await first;
-    expect(TestBed.inject(DeviceV2ShareInvitationService).stageDirected).not.toHaveBeenCalled();
+    expect(TestBed.inject(DeviceV2ShareInvitationService).prepareDirectedInvitation).not.toHaveBeenCalled();
     expect(page.detailItem).toBeNull();
   });
 
@@ -910,6 +933,26 @@ describe('MessagePage', () => {
       expect(page.detailItem).toBe(item);
       expect(service.markRead).not.toHaveBeenCalled();
       expect(service.deleteMessage).not.toHaveBeenCalled();
+    });
+
+    it('labels unconfirmed content, pauses invitation actions and retries without reading an unread message', async () => {
+      page.detailItem = message({ expiresAt: Date.now(), unread: true, type: 'share.invitation',
+        action: { type: 'share_invitation', invitationId: 'A'.repeat(22) } });
+      service.recheckExpiration.mockResolvedValueOnce(null).mockResolvedValueOnce(false);
+      await vi.advanceTimersByTimeAsync(1000);
+      fixture.detectChanges();
+      const status = fixture.nativeElement.querySelector('[data-testid="message-expiry-unconfirmed"]');
+      expect(status.textContent).toContain('上次加载');
+      expect(fixture.nativeElement.querySelector('[data-testid="message-invitation-action"]')).toBeNull();
+      await page.openInvitation();
+      status.querySelector('button').click();
+      await vi.advanceTimersByTimeAsync(0);
+      fixture.detectChanges();
+      expect(service.recheckExpiration).toHaveBeenCalledTimes(2);
+      expect(page.detailItem?.unread).toBe(true);
+      expect(page.expiryUnconfirmed()).toBe(false);
+      expect(service.getMessage).not.toHaveBeenCalled();
+      expect(service.markRead).not.toHaveBeenCalled();
     });
 
     it('closes a server-confirmed missing detail outside the list only after the grace period', async () => {
@@ -983,7 +1026,7 @@ describe('MessagePage', () => {
       finish(item);
       await pending;
       expect(page.detailError).toContain('重试');
-      expect(TestBed.inject(DeviceV2ShareInvitationService).stageDirected).not.toHaveBeenCalled();
+      expect(TestBed.inject(DeviceV2ShareInvitationService).prepareDirectedInvitation).not.toHaveBeenCalled();
       expect(navigate).not.toHaveBeenCalled();
       await vi.advanceTimersByTimeAsync(1);
       expect(service.recheckExpiration).toHaveBeenCalledExactlyOnceWith(item);
@@ -1068,6 +1111,13 @@ describe('MessagePage', () => {
     expect(page.actionError).toContain('已不可用');
     fixture.detectChanges();
     expect(fixture.nativeElement.textContent.match(/该消息已不可用/g)).toHaveLength(1);
+    expect(fixture.nativeElement.querySelector('[data-testid="message-empty"]')).not.toBeNull();
+    expect(fixture.nativeElement.querySelector('[data-testid="message-error"]')).toBeNull();
+    service.errorMessage = '网络连接失败';
+    fixture.detectChanges();
+    expect(fixture.nativeElement.querySelector('[data-testid="message-error"] button')).not.toBeNull();
+    expect(fixture.nativeElement.textContent).toContain('网络连接失败');
+    expect(fixture.nativeElement.textContent.match(/该消息已不可用/g)).toHaveLength(1);
   });
 
   it('shows a failed list action once with retry, preserving independent notices', async () => {
@@ -1142,6 +1192,95 @@ describe('MessagePage', () => {
   });
 });
 
+@Component({
+  imports: [IonApp, IonRouterOutlet],
+  template: '<ion-app><ion-router-outlet [animated]="false" /></ion-app>',
+})
+class InboxHost {}
+
+@Component({ template: '<p>Home</p>' })
+class HomeStub {}
+
+describe('MessagePage in the Ionic navigation stack', () => {
+  async function start() {
+    const service = createMessageService();
+    service.items = [message({ unread: false })];
+    service.getMessage.mockResolvedValue(service.items[0]);
+    await TestBed.configureTestingModule({
+      imports: [InboxHost],
+      providers: [
+        provideIonicAngular({ animated: false }),
+        provideRouter([
+          { path: 'home/device', component: HomeStub },
+          { path: 'home/profile', component: HomeStub },
+          { path: 'message', component: MessagePage },
+        ]),
+        { provide: RouteReuseStrategy, useClass: IonicRouteStrategy },
+        { provide: MessageService, useValue: service },
+        { provide: AppVisibilityService, useValue: { active: new BehaviorSubject(true) } },
+        { provide: DeviceV2ShareInvitationService, useValue: {} },
+      ],
+    }).compileComponents();
+    const fixture = TestBed.createComponent(InboxHost);
+    fixture.autoDetectChanges();
+    const outlet = fixture.debugElement.query(By.directive(IonRouterOutlet)).componentInstance as IonRouterOutlet;
+    const router = TestBed.inject(Router);
+    const push = async (url: string) => {
+      const changed = firstValueFrom(outlet.stackDidChange.pipe(timeout(3000)));
+      await router.navigateByUrl(url);
+      await changed;
+      await fixture.whenStable();
+    };
+    const button = (selector: string) =>
+      (fixture.nativeElement as HTMLElement).querySelector<HTMLElement>('app-message ' + selector)!;
+    return { fixture, outlet, router, service, push, button };
+  }
+
+  it.each(['/home/device', '/home/profile'])('pops to %s after tapping the three category filters', async origin => {
+    const { fixture, outlet, router, service, push, button } = await start();
+    await push(origin);
+    await push('/message');
+    expect(outlet.canGoBack()).toBe(true);
+    for (const n of [2, 3, 1]) {
+      button(`.message-filters button:nth-child(${n})`).click();
+      await fixture.whenStable();
+    }
+    expect(service.loadFirst.mock.calls.map(([options]) => options.category)).toEqual([
+      'device_sharing', 'device_alarm', undefined,
+    ]);
+    button('ion-back-button').click();
+    await vi.waitFor(() => expect(router.url).toBe(origin));
+    expect(outlet.canGoBack()).toBe(false);
+  });
+
+  it.each(['hardware', 'toolbar'])('closes the detail, then leaves a cold inbox by %s without a history loop', async source => {
+    const { fixture, outlet, router, push, button } = await start();
+    await push('/message?messageId=message-1');
+    expect(outlet.canGoBack()).toBe(false);
+    expect(button('.message-detail-card')).toBeTruthy();
+    const back = () => {
+      if (source === 'toolbar') return button('ion-buttons[slot="start"] > *').click();
+      const handlers: { priority: number; run: (next: () => void) => void }[] = [];
+      TestBed.inject(Platform).backButton.next({
+        register: (priority, run) => handlers.push({ priority, run }),
+      });
+      handlers.sort((a, b) => a.priority - b.priority);
+      const next = () => handlers.pop()?.run(next);
+      next();
+    };
+    back();
+    await vi.waitFor(() => expect(router.url).toBe('/message'));
+    await fixture.whenStable();
+    expect(button('.message-filters')).toBeTruthy();
+    const replace = vi.spyOn(TestBed.inject(Location), 'replaceState');
+    back();
+    await vi.waitFor(() => expect(router.url).toBe('/home/device'));
+    expect(replace.mock.calls.some(([url]) => url === '/home/device')).toBe(true);
+    expect(outlet.canGoBack()).toBe(false);
+    expect(router.url).toBe('/home/device');
+  });
+});
+
 describe('TabProfileComponent message badge', () => {
   it('initializes messages and hides zero while capping large unread counts', async () => {
     const messageService = {
@@ -1198,6 +1337,7 @@ function createMessageService() {
     items: [] as MessageItem[],
     summary: { total: 0, categories: {}, beforeCursor: null },
     unreadTotal: 0,
+    hasUnreadSummary: true,
     unreadUnavailable: false,
     hasMore: false,
     hasLoaded: true,
@@ -1212,6 +1352,7 @@ function createMessageService() {
     loadMore: vi.fn().mockResolvedValue(undefined),
     refresh: vi.fn().mockResolvedValue(undefined),
     getMessage: vi.fn().mockResolvedValue(null),
+    inboxRefreshed$: EMPTY,
     recheckExpiration: vi.fn().mockResolvedValue(false),
     markRead: vi.fn().mockResolvedValue(null),
     markAllRead: vi.fn().mockResolvedValue(null),

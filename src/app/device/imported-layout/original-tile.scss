@@ -47,6 +47,39 @@ fieldset:focus-within {
   border: 0;
   cursor: pointer;
 }
+// 2.6 Dashboard: the filled portion clips a white copy of the same caption
+// and value. Keep the two layers aligned even in a narrow editor preview.
+.dashboard-slider {
+  position: absolute;
+  top: 8px; right: 8px; bottom: 8px; left: 8px;
+  border-radius: 20px;
+  overflow: hidden;
+  background: #fff;
+  box-shadow: 0 0 10px rgba(0, 0, 0, .1);
+  .bar {
+    position: absolute;
+    width: 100%; height: 100%;
+    display: flex;
+    align-items: center;
+    font-size: 14px;
+  }
+  span { position: absolute; white-space: nowrap; text-overflow: ellipsis; overflow: hidden; }
+  .text { left: min(30px, 15%); max-width: 46%; }
+  .value { left: min(120px, 64%); max-width: 35%; }
+  .activebar {
+    background: currentColor;
+    clip-path: inset(0 calc(100% - var(--progress)) 0 0);
+    span { color: #fff; }
+  }
+  &.vertical {
+    .bar { justify-content: center; }
+    span { left: auto; max-width: 94%; }
+    .text { bottom: min(30px, 15%); }
+    .value { bottom: min(120px, 64%); }
+    .activebar { clip-path: inset(calc(100% - var(--progress)) 0 0 0); }
+  }
+}
+
 // Keep the hit areas coincident with the master layouter's shrinking side buttons.
 .slider-controls {
   input { width: 100%; flex: 0 1 100%; min-width: 0; margin: 0; padding: 0; cursor: pointer; }
@@ -74,17 +107,256 @@ fieldset:focus-within {
       text-align: center;
     }
   }
+  // Original ios26.1 switch, blinker-app-legacy-publish 5263c120.
+  // These are the runtime edge values from bezel=13, not the SCSS fallbacks.
+  --ios261-arrive: cubic-bezier(0.16, 1, 0.3, 1);
+  --ios261-glass-edge-white-alpha: .3403;
+  --ios261-glass-edge-blue-alpha: .0737;
+  --ios261-glass-edge-orange-alpha: .0585;
+  --ios261-glass-edge-bottom-alpha: .039;
+  --ios261-toggle-collapse-x: .5313;
+  --ios261-toggle-collapse-y: .619;
+  &.original-switch, &.original-switch [widget] { overflow: visible; }
+
   .toggle-box {
+    transform: scale(var(--widget-control-scale, 1));
+    transform-origin: center;
+    flex: none;
+    isolation: isolate;
+    overflow: visible;
+    width: var(--ios261-toggle-track-width, 60px) !important;
+    height: var(--ios261-toggle-track-height, 30px) !important;
+    border: 0;
+    border-radius: var(--ios261-toggle-track-radius, 15px) !important;
+    background: #c7c7cc !important;
+    box-shadow: none;
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+    transition:
+      background 160ms ease;
+    touch-action: none;
+  }
+
+  &.toggle-on .toggle-box {
+    background: var(--widget-accent, #32c658) !important;
+    @supports (color: color-mix(in srgb, white, black)) {
+      background: color-mix(in srgb, var(--widget-accent, #34c759) 92%, #21b94e) !important;
+    }
+  }
+
+  .toggle-inner {
+    right: auto !important;
+    top: var(--ios261-toggle-dot-gap, 2px) !important;
+    left: var(--ios261-toggle-dot-gap, 2px) !important;
+    z-index: 1;
+    width: var(--ios261-toggle-dot-width, 34px) !important;
+    height: var(--ios261-toggle-dot-height, 26px) !important;
+    border-radius: var(--ios261-toggle-dot-radius, 13px) !important;
+    background: #fff;
+    box-shadow: 0 1px 3px rgba(30, 46, 58, 0.2);
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+    transform-origin: center;
+    transition:
+      opacity 180ms ease,
+      transform 180ms var(--ios261-arrive) !important;
+  }
+  .toggle-inner.on { transform: translate3d(22px, 0, 0); }
+  .toggle-inner.off { transform: translate3d(0, 0, 0); }
+  &.unknown-state .toggle-inner {
+    transform: translate3d(11px, 0, 0);
+    opacity: .6;
+    transition: none !important;
+  }
+
+  .toggle-glass-lens {
+    display: none !important;
+    position: absolute;
     box-sizing: border-box;
-    width: 45px;
-    height: 25px;
-    border: 1px solid #959595;
-    border-radius: 13.5px;
-    background-color: #e0e0e0;
-    .toggle-inner { width: 21px; height: 21px; background: #fff; box-shadow: none; }
-    .toggle-inner.off { right: calc(100% - 22px); }
+    top: var(--ios261-toggle-lens-top, -6px);
+    z-index: 3;
+    width: var(--ios261-toggle-lens-width, 64px);
+    height: var(--ios261-toggle-lens-height, 42px);
+    border: 0;
+    border-radius: var(--ios261-toggle-lens-radius, 21px);
+    opacity: 0;
+    background: rgba(244, 252, 255, var(--ios261-glass-tint-alpha, 0));
+    box-shadow:
+      inset 0 2px 1.5px rgba(255, 255, 255, var(--ios261-glass-edge-white-alpha, 0.92)),
+      inset 1.5px 0 1.5px rgba(63, 178, 255, var(--ios261-glass-edge-blue-alpha, 0.34)),
+      inset -1.5px 0 1.5px rgba(255, 166, 55, var(--ios261-glass-edge-orange-alpha, 0.27)),
+      inset 0 -2px 2px rgba(34, 67, 87, var(--ios261-glass-edge-bottom-alpha, 0.18)),
+      0 7px 14px rgba(24, 52, 70, var(--ios261-glass-shadow-alpha, 0.1));
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+    transform-origin: center;
+    pointer-events: none;
+    will-change: auto;
+  }
+
+  &.to-on .toggle-glass-lens {
+    left: var(--ios261-toggle-lens-on-left, 9px);
+  }
+
+  &:not(.to-on) .toggle-glass-lens {
+    left: var(--ios261-toggle-lens-off-left, -13px);
+  }
+
+  &[data-flight] .toggle-glass-lens {
+    display: block !important;
+    -webkit-backdrop-filter: url(#bl-original-switch-refraction);
+    backdrop-filter: url(#bl-original-switch-refraction);
+    will-change: transform, opacity;
+  }
+
+  .toggle-glass-lens::before {
+    content: '';
+    position: absolute;
+    top: 2px;
+    right: 4px;
+    left: 4px;
+    height: 31%;
+    border-radius: inherit;
+    background: linear-gradient(180deg, rgba(255, 255, 255, 0.92), rgba(255, 255, 255, 0));
+    opacity: var(--ios261-glass-specular-opacity, 0);
+  }
+
+  // Keep the real white thumb at the starting point during lift, even when
+  // the device replies early. Only the visual track anticipates the write.
+  &[data-flight='outbound'] {
+    .toggle-inner {
+      transition: none !important;
+      transform: translate3d(22px, 0, 0);
+      animation: ios261-toggle-ui-lift 750ms cubic-bezier(0.45, 0, 0.2, 1) both;
+    }
+    &.to-on .toggle-inner { transform: translate3d(0, 0, 0); }
+    .toggle-glass-lens { animation: ios261-toggle-outbound-left 750ms cubic-bezier(0.45, 0, 0.2, 1) both; }
+    &.to-on .toggle-glass-lens { animation-name: ios261-toggle-outbound-right; }
+  }
+
+  &[data-flight='landing'], &[data-flight='return'] {
+    .toggle-inner {
+      transition: none !important;
+      animation: ios261-toggle-ui-land 633ms cubic-bezier(0.65, 0, 0.35, 1) both;
+    }
+    .toggle-glass-lens { animation: ios261-toggle-land 633ms cubic-bezier(0.65, 0, 0.35, 1) both; }
+  }
+  &[data-flight='return'] {
+    .toggle-glass-lens { animation-name: ios261-toggle-return-right; }
+    &.to-on .toggle-glass-lens { animation-name: ios261-toggle-return-left; }
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .toggle-box, .toggle-inner { transition: none !important; }
+    &[data-flight] .toggle-inner { animation: none !important; }
+    &[data-flight='outbound'] .toggle-inner.on { transform: translate3d(22px, 0, 0) !important; }
+    &[data-flight='outbound'] .toggle-inner.off { transform: translate3d(0, 0, 0) !important; }
+    &[data-flight] .toggle-glass-lens { animation: none !important; display: none !important; }
   }
 }
+
+@keyframes ios261-toggle-ui-lift {
+  0% { opacity: 0.92; }
+  18% { opacity: 0.62; }
+  52% { opacity: 0.18; }
+  84% { opacity: 0; }
+  100% { opacity: 0; }
+}
+
+@keyframes ios261-toggle-ui-land {
+  0% { opacity: 0; }
+  46% { opacity: 0.22; }
+  78% { opacity: 0.64; }
+  100% { opacity: 1; }
+}
+
+@keyframes ios261-toggle-outbound-right {
+  0% {
+    opacity: 0.08;
+    transform: translate3d(var(--ios261-toggle-right-start, -22px), 0, 0) scale(var(--ios261-toggle-collapse-x, 0.5313), var(--ios261-toggle-collapse-y, 0.619));
+  }
+  18% {
+    opacity: 0.38;
+    transform: translate3d(var(--ios261-toggle-right-early, -20.53px), 0, 0) scale(0.78, 0.83);
+  }
+  52% {
+    opacity: 0.82;
+    transform: translate3d(var(--ios261-toggle-right-mid, -11px), 0, 0) scale(0.93, 0.96);
+  }
+  84% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+  92% { transform: translate3d(0.4px, 0, 0) scale(1.012, 1.018); }
+  100% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+
+@keyframes ios261-toggle-outbound-left {
+  0% {
+    opacity: 0.08;
+    transform: translate3d(var(--ios261-toggle-left-start, 22px), 0, 0) scale(var(--ios261-toggle-collapse-x, 0.5313), var(--ios261-toggle-collapse-y, 0.619));
+  }
+  18% {
+    opacity: 0.38;
+    transform: translate3d(var(--ios261-toggle-left-early, 20.53px), 0, 0) scale(0.78, 0.83);
+  }
+  52% {
+    opacity: 0.82;
+    transform: translate3d(var(--ios261-toggle-left-mid, 11px), 0, 0) scale(0.93, 0.96);
+  }
+  84% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+  92% { transform: translate3d(-0.4px, 0, 0) scale(1.012, 1.018); }
+  100% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+
+@keyframes ios261-toggle-return-left {
+  0% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+  46% { opacity: 0.78; }
+  78% { opacity: 0.36; }
+  100% {
+    opacity: 0;
+    transform: translate3d(var(--ios261-toggle-right-start, -22px), 0, 0) scale(var(--ios261-toggle-collapse-x, 0.5313), var(--ios261-toggle-collapse-y, 0.619));
+  }
+}
+
+@keyframes ios261-toggle-return-right {
+  0% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+  46% { opacity: 0.78; }
+  78% { opacity: 0.36; }
+  100% {
+    opacity: 0;
+    transform: translate3d(var(--ios261-toggle-left-start, 22px), 0, 0) scale(var(--ios261-toggle-collapse-x, 0.5313), var(--ios261-toggle-collapse-y, 0.619));
+  }
+}
+
+@keyframes ios261-toggle-land {
+  0% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+  46% { opacity: 0.78; }
+  78% { opacity: 0.36; }
+  100% {
+    opacity: 0;
+    transform: translate3d(0, 0, 0) scale(var(--ios261-toggle-collapse-x, 0.5313), var(--ios261-toggle-collapse-y, 0.619));
+  }
+}
+
 :host fieldset:enabled:active ::ng-deep widget-button.visual .action {
   transform: scale(.95);
 }
@@ -342,22 +614,9 @@ fieldset:focus-within {
   .header {
     display: flex; align-items: center; flex-shrink: 0;
     color: white; background: #959595; font-size: 12px; height: 30px; padding: 3px 8px;
-    span { margin-right: auto; }
-    i { margin-left: 32px; font-size: 16px; }
+    span:first-child { margin-right: auto; }
   }
-  .display { flex: 1; overflow: hidden; padding: 5px; font-size: 12px; white-space: pre-wrap; overflow-wrap: anywhere; }
-}
-.history {
-  height: 100%; display: flex; flex-direction: column;
-  .series { display: flex; gap: 3vw; padding: 10px; font-size: 13px; color: #666; }
-  span {
-    width: 16vw; text-align: center;
-    border: 1px solid #ccc; border-radius: 4px; line-height: 20px;
-    overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
-  }
-  .selected { background: var(--series-color); border-color: transparent; color: #fff; }
-  .period { margin-left: auto; flex: 0 0 min(100px, 30%); i { margin-left: 6px; } }
-  small { flex: 1; display: grid; place-items: center; color: #666; font-size: 13px; }
+  .display { flex: 1; min-height: 0; overflow: auto; padding: 5px; font-size: 12px; white-space: pre-wrap; overflow-wrap: anywhere; }
 }
 .timer {
   display: flex; align-items: center; justify-content: center; height: 100%; color: #959595;

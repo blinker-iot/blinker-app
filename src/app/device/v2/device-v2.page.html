@@ -1,4 +1,4 @@
-@if (!embedded && !showOriginal) {
+@if (!embedded && !showOriginal && !openingOriginal) {
 <ion-header class="control-page-header">
   <ion-toolbar color="transparent">
     <ion-buttons slot="start">
@@ -23,12 +23,20 @@
 }
 
 <ion-content [fullscreen]="true" [scrollY]="!customPanel || !!panelEditSession">
-  <main class="v2-content" [class.content-under-header]="!showOriginal"
-    [class.original-content]="showOriginal" [class.custom-panel-view]="!!customPanel && !panelEditSession">
+  <main class="v2-content" [class.content-under-header]="!showOriginal && !openingOriginal"
+    [class.original-content]="showOriginal || !!openingOriginal" [class.custom-panel-view]="!!customPanel && !panelEditSession">
 
     @if (panelEditSession; as session) {
       <app-panel-editor [embeddedSession]="session" [liveSnapshot]="snapshot" [hostRevision]="panelRevision"
         [editingActive]="viewActive" (changed)="panelEditChanged.emit()" (saved)="acceptPanelEdit($event)" />
+    } @else if (openingOriginal; as title) {
+      <section class="original-opening" aria-busy="true">
+        <header>
+          <ion-back-button originalBack text="" defaultHref="/home/device" aria-label="返回" />
+          <strong>{{ title }}</strong>
+        </header>
+        <div role="status"><ion-spinner name="crescent" aria-hidden="true" />正在加载旧版界面…</div>
+      </section>
     } @else {
 
     <small class="client-timing" hidden data-client-timing-page="control" [attr.data-client-timings]="timingJson">{{ timingText }}</small>
@@ -61,11 +69,11 @@
       <section class="notice">
         @if (hasOriginal) {
           <ion-button size="small" fill="clear" [disabled]="editingOriginal || !originalThemeAvailable" (click)="useModern ? selectOriginalTheme() : selectModernTheme()">
-            {{ useModern ? '查看旧界面' : '切换新版界面' }}
+            {{ canLinkHomeTheme ? (useModern ? '全部切换旧版界面' : '全部切换新版界面') : (useModern ? '查看旧界面' : '切换新版界面') }}
           </ion-button>
         } @else if (canOpenBlankOriginal) {
           <ion-button size="small" fill="clear" (click)="selectOriginalTheme()">
-            打开旧界面编辑器
+            {{ canLinkHomeTheme ? '全部切换旧版界面' : '打开旧界面编辑器' }}
           </ion-button>
         } @else {
           <span>{{ hasLegacyLayout(legacyRecord) ? '旧界面暂时无法读取，先显示新版界面。' : '已关联旧设备资料' }}</span>
@@ -94,14 +102,17 @@
         <ion-button fill="clear" routerLink="/home/device">返回设备列表</ion-button>
       </section>
     } @else if (showOriginal && originalContext) {
-      <app-imported-layout [record]="originalContext!" [devicePage]="true" [connected]="connectionReady && !legacyRecord?.previewOnly"
+      <app-imported-layout #legacyBoard [chartLookup]="originalChart" [record]="originalContext!" [devicePage]="true" [shared]="!!device.config.isShared" [connected]="connectionReady && !legacyRecord?.previewOnly"
         [allowReconnect]="showOriginalReconnect" (reconnect)="reconnectOriginal()"
         [generationScope]="originalGenerationScope" [generationActive]="originalGenerationActive" [allowBlank]="!hasOriginal"
+        [liveManifest]="snapshot.manifestAccepted && !snapshot.fromCache"
         [endpoints]="legacyRecord?.previewOnly ? [] : originalEndpoints"
+        [capabilityNames]="device.displayMetadata?.logicalDeviceId === originalContext!.logicalDeviceId ? device.displayMetadata?.capabilities : undefined"
         [editable]="!legacyRecord?.previewOnly && !legacyRecord?.snapshot?.disabled && canEdit && device.config.canEditConsole !== false"
+        [layoutConflict]="!!pendingOriginal"
         [controlEnabled]="!savedCanvasReadOnly && !legacyRecord?.previewOnly && !legacyRecord?.snapshot?.disabled && canControl"
         [pending]="pending" [errors]="fieldErrors" [hiddenKeys]="device.config.hiddenEndpointKeys || []"
-        [controlScope]="controlScope" (control)="onOriginalCommand($event)" (editingChange)="editingOriginal = $event">
+        [controlScope]="controlScope" (control)="onOriginalCommand($event)" (editingChange)="onOriginalEditingChange($event)">
         <ion-back-button originalBack text="" defaultHref="/home/device" aria-label="返回"></ion-back-button>
         <div originalState class="original-state">
           @if (legacyRecord?.previewOnly) {
@@ -114,8 +125,8 @@
             <button type="button" (click)="reconnectOriginal()" [attr.aria-label]="stateLabel + '，重新连接设备'">({{ stateLabel }} · 重连)</button>
           } @else { ({{ stateLabel }}) }
         </div>
-        <button originalActions class="original-action" type="button" [disabled]="editingOriginal" (click)="selectModernTheme()">切换新版界面</button>
-        <button originalActions class="original-action" type="button" [disabled]="editingOriginal" (click)="themePickerRequested.emit()">设备主题</button>
+        <button originalActions class="original-action" type="button" [disabled]="editingOriginal" (click)="selectModernTheme()">{{ canLinkHomeTheme ? '全部切换新版界面' : '切换新版界面' }}</button>
+        <button originalActions class="original-action" type="button" [disabled]="editingOriginal" (click)="legacyBoard.closeSettings(); themePickerRequested.emit()">设备主题</button>
         <a originalActions class="original-action" [routerLink]="['/device-manager', device.id || device.deviceName]">{{ canRevealAuthKey ? '设备设置与授权码' : '设备设置' }}</a>
         <div originalInfo class="original-links">
           <p>{{ device.config.customName }} · {{ stateLabel }}</p>

@@ -257,7 +257,7 @@ async function cardTests() {
       };
       return {title:status.title,aria:status.getAttribute('aria-label'),
         icon:status.querySelector('i').className,
-        nearby:nearby?.title || '',badge:nearby?.textContent.trim() || '',
+        nearby:nearby?.getAttribute('aria-label') || nearby?.title || '',badge:nearby?.textContent.trim() || '',
         boxes:[card,card.querySelector('.device-name-text'),nearby,status].map(xy)};
     });
     report.checks[key]=state;

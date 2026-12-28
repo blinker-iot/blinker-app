@@ -10,6 +10,7 @@ describe('LegacyDeviceThemeService', () => {
   const storage = {
     getItem: vi.fn((key: string) => values.get(key) ?? null),
     setItem: vi.fn((key: string, value: string) => { values.set(key, value); }),
+    removeItem: vi.fn((key: string) => { values.delete(key); }),
   };
   const data = { auth: { uuid: 'account-a', accessToken: 'private-test' } as { uuid: string; accessToken: string } | null };
   const service = () => new LegacyDeviceThemeService(data as unknown as DataService);
@@ -20,6 +21,66 @@ describe('LegacyDeviceThemeService', () => {
     vi.stubGlobal('localStorage', storage);
   });
   afterEach(() => vi.unstubAllGlobals());
+
+  it('saves 100 distinct sources and recreates their selection without a global default', () => {
+    const sources = Array.from({ length: 100 }, (_, n) => ({ ...source, sourceId: (n + 1).toString(16).padStart(24, '0') }));
+    const home = vi.fn(() => true);
+    expect(service().saveBatch(sources, 'modern', home)).toBe(true);
+    expect(home).toHaveBeenCalledTimes(1);
+    expect(sources.every(row => service().read(row) === 'modern')).toBe(true);
+    expect(values.size).toBe(100);
+  });
+
+  it('rejects duplicate sources before writes but keeps the same ID in different collections independent', () => {
+    const home = vi.fn(() => true);
+    expect(service().saveBatch([source, { ...source }], 'modern', home)).toBe(false);
+    expect(values.size).toBe(0); expect(home).not.toHaveBeenCalled();
+    const other = { ...source, sourceCollection: 'diy_devices' as const };
+    expect(service().saveBatch([source, other], 'modern', home)).toBe(true);
+    expect(values.size).toBe(2);
+    expect(service().save(source, 'legacy')).toBe(true);
+    expect(service().read(other)).toBe('modern');
+  });
+
+  it.each(['throw', 'ignored', 'home'] as const)('rolls back both existing and absent keys after %s failure', failure => {
+    const second = { ...source, sourceId: 'b'.repeat(24) };
+    const third = { ...source, sourceId: 'c'.repeat(24) };
+    expect(service().save(source, 'legacy')).toBe(true);
+    const before = new Map(values);
+    let writes = 0;
+    storage.setItem.mockImplementation((key, value) => {
+      if (++writes === 3 && failure !== 'home') {
+        if (failure === 'throw') throw Error('quota');
+        return;
+      }
+      values.set(key, value);
+    });
+    const home = vi.fn(() => failure !== 'home');
+    try {
+      expect(service().saveBatch([source, second, third], 'modern', home)).toBe(false);
+      expect(values).toEqual(before);
+      expect(home).toHaveBeenCalledTimes(failure === 'home' ? 1 : 0);
+    } finally { storage.setItem.mockImplementation((key, value) => { values.set(key, value); }); }
+  });
+
+  it('does not apply home or write a batch without a logged-in identity', () => {
+    const home = vi.fn(() => true);
+    for (const auth of [null, { uuid: 'account-a', accessToken: '' }]) {
+      data.auth = auth;
+      expect(service().saveBatch([source], 'modern', home)).toBe(false);
+    }
+    expect(values.size).toBe(0); expect(home).not.toHaveBeenCalled();
+  });
+
+  it('isolates batch choices from a different account and region', () => {
+    expect(service().saveBatch([source], 'modern', () => true)).toBe(true);
+    data.auth!.uuid = 'account-b'; expect(service().read(source)).toBe('legacy');
+    data.auth!.uuid = 'account-a';
+    const region = getServiceRegion();
+    setServiceRegion(region === 'Global' ? 'China' : 'Global');
+    expect(service().read(source)).toBe('legacy');
+    setServiceRegion(region); expect(service().read(source)).toBe('modern');
+  });
 
   it('only recognizes an already saved, nonempty canvas for the current owner, source and linked device', () => {
     const id = 'device_11111111-1111-4111-8111-111111111111';
@@ -46,6 +107,33 @@ describe('LegacyDeviceThemeService', () => {
     values.set(linked, '{');
     expect(service().hasLinkedCanvas(cached)).toBe(false);
     expect(values.has(pending)).toBe(true);
+  });
+
+  it('only counts an explicit validated background as content on a linked board without widgets', () => {
+    const id = 'device_11111111-1111-4111-8111-111111111111';
+    const record = { ...source, logicalDeviceId: id, snapshot: { displayName: 'Lamp', layout: { format: 'none' } } };
+    const cached = { ...record, previewOnly: true as const, snapshot: { ...record.snapshot, disabled: true } };
+    const key = originalLinkedBlankDraftKey(originalDraftKey(record, data.auth)!, id);
+    const doc = { dashboard: [], config: {} };
+    const skin = { headerColor: 'transparent' as const, headerStyle: 'dark' as const,
+      background: { img: 'assets/img/bg/f3.jpg', isFull: true } };
+    const raw = storeOriginalDraft(key, doc, [], skin)!;
+    expect(service().hasLinkedCanvas(record)).toBe(true);
+    expect(service().hasLinkedCanvas(cached)).toBe(true);
+    expect(service().hasLinkedCanvas({ ...cached, logicalDeviceId: 'another' })).toBe(false);
+    const draft = JSON.parse(raw);
+    for (const changed of [
+      { ...draft, identity: 'other' }, { ...draft, skin: null }, { ...draft, background: skin.background },
+      { ...draft, skin: { ...skin, extra: true } },
+      { ...draft, skin: { ...skin, background: { ...skin.background, extra: true } } },
+      { ...draft, skin: { ...skin, background: { ...skin.background, img: 'file:///bad.jpg' } } },
+    ]) {
+      values.set(key, JSON.stringify(changed));
+      expect(service().hasLinkedCanvas(cached)).toBe(false);
+    }
+    storeOriginalDraft(key, doc, [], { headerColor: 'transparent', headerStyle: 'light',
+      background: { img: '', isFull: false } });
+    expect(service().hasLinkedCanvas(cached)).toBe(false);
   });
 
   it('defaults to 2.0 and reads the saved selection after registration, re-import and service recreation', () => {

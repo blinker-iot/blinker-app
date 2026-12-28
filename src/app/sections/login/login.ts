@@ -1,15 +1,19 @@
 import { Capacitor } from '@capacitor/core';
 import { installedBetaApp } from '../../core/services/app-version-label';
+import { emailSuggestions } from './email-suggestions';
 import { wechatAvailability } from './social-login-availability';
 import { returnAfterLogin } from '../../core/services/login-return';
 import { ActivatedRoute } from '@angular/router';
-import { Subscription } from 'rxjs';
+import { HttpErrorResponse } from '@angular/common/http';
+import { Subscription, TimeoutError } from 'rxjs';
 
 import {
   ChangeDetectorRef,
   ChangeDetectionStrategy,
   Component,
+  ElementRef,
   OnDestroy,
+  ViewChild,
 } from '@angular/core';
 
 import {
@@ -20,11 +24,13 @@ import {
   IonToolbar,
   ModalController,
   NavController,
+  Platform,
 } from '@ionic/angular/standalone';
 
 import { UserService } from 'src/app/core/services/user.service';
 import { AuthService, LoginGuard } from 'src/app/core/services/auth.service';
-import { captureAuthSessionScope, isAuthSessionScopeCurrent } from '../../core/services/auth-session-scope';
+import { captureAuthSessionScope, getAuthSessionBinding, isAuthSessionScopeCurrent } from '../../core/services/auth-session-scope';
+import { GatewayHttpError } from '../../core/model/response.model';
 import { CONFIG } from 'src/app/configs/app.config';
 import { getServiceRegion } from 'src/app/configs/service-region.config';
 import { DocPage } from 'src/app/core/pages/doc/doc.page';
@@ -36,12 +42,22 @@ import { DeviceV2ShareInvitationService } from 'src/app/core/services/device-v2-
 import { AppVisibilityService } from 'src/app/core/services/app-visibility.service';
 
 const CODE_COOLDOWN_MS = 60_000;
+// The SMS template in docs/blinker-phone-login-plan.md specifies five minutes.
+// Older email responses contain no duration. Do not infer it from the cooldown.
+const SMS_VALIDITY_SECONDS = 300;
 type CodeMethod = 'phone' | 'email';
 type LoginRequest = {
-  provider: CodeMethod | 'wechat' | 'github' | 'bindWechat' | 'bindEmail' | 'skipEmail' | 'restore';
+  provider: CodeMethod | 'wechat' | 'github' | 'bindWechat' | 'bindEmail' | 'skipEmail' | 'restore' | 'profile';
   epoch: number;
   resume?: () => void;
 };
+
+function canRetryProfileRead(error: unknown): boolean {
+  if (error instanceof TimeoutError) return true;
+  const transient = [0, 408, 502, 503, 504];
+  if (error instanceof GatewayHttpError) return error.retryAfterSeconds == null && transient.includes(error.httpStatus);
+  return error instanceof HttpErrorResponse && !error.headers.has('Retry-After') && transient.includes(error.status);
+}
 
 @Component({
   selector: 'app-login',
@@ -63,36 +79,112 @@ type LoginRequest = {
 export class LoginPage implements OnDestroy {
   LOGO = CONFIG.LOGIN_LOGO;
   githubReturnName = '';
+  readonly registrationMethods = ['phone', 'email'] as const;
+  registering = false;
+  registrationAgreed = false;
+  // Each tab holds only the delivery hint for its current recipient. Editing
+  // that recipient invalidates the hint; the entered code never follows a tab.
+  private codeHints: Partial<Record<CodeMethod, { validUntil: number; duration: number; label: string }>> = {};
+  get codeDuration(): number { return this.codeHints[this.method]?.duration ?? 0; }
+  get codeHint(): string { return this.codeHints[this.method]?.label ?? 'ACCOUNT.VERIFY_CODE'; }
 
-  phoneAvailable = getServiceRegion() === 'China';
+  private region = getServiceRegion();
+  phoneAvailable = this.region === 'China';
   private selectedMethod: CodeMethod = this.phoneAvailable ? 'phone' : 'email';
   get method(): CodeMethod { return this.choosingEmail ? 'email' : this.selectedMethod; }
   private phoneNumber = '';
   get phone(): string { return this.phoneNumber; }
   set phone(value: string) {
-    if (value !== this.phoneNumber) this.resetRecipientCode();
+    if (value !== this.phoneNumber) this.resetRecipientCode('phone');
     this.phoneNumber = value;
     this.syncCountdown();
   }
   email: string = '';
   changeEmail(value: string): void {
-    if (value !== this.email) this.resetRecipientCode();
+    if (value !== this.email) this.resetRecipientCode('email');
     this.email = value;
+    this.syncCountdown();
   }
 
-  private resetRecipientCode(): void {
+  emailOptions: string[] = [];
+  activeEmailOption = -1;
+  @ViewChild('emailMenu') private emailMenu?: ElementRef<HTMLElement>;
+
+  suggestEmail(): void {
+    this.activeEmailOption = -1;
+    this.emailOptions = this.method === 'email' && !this.codeBusy ? emailSuggestions(this.email) : [];
+    if (this.emailMenu) this.emailMenu.nativeElement.scrollTop = 0;
+  }
+
+  closeEmailMenu(): void {
+    if (!this.emailOptions.length) return;
+    this.activeEmailOption = -1;
+    this.emailOptions = [];
+    this.cd.markForCheck();
+  }
+
+  selectEmail(address: string): void {
+    if (this.codeBusy || !this.emailOptions.includes(address)) return;
+    this.changeEmail(address);
+    this.closeEmailMenu();
+  }
+
+  onEmailKey(event: KeyboardEvent): void {
+    const count = this.emailOptions.length;
+    if (!count || event.isComposing || this.codeBusy) return;
+    if (event.key === 'Escape') {
+      event.preventDefault();
+      this.closeEmailMenu();
+    } else if (event.key === 'Enter' && this.activeEmailOption >= 0) {
+      event.preventDefault();
+      this.selectEmail(this.emailOptions[this.activeEmailOption]);
+    } else if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+      event.preventDefault();
+      const next = this.activeEmailOption + (event.key === 'ArrowDown' ? 1 : -1);
+      this.activeEmailOption = next < 0 ? count - 1 : next % count;
+      this.emailMenu?.nativeElement.children[this.activeEmailOption]?.scrollIntoView?.({ block: 'nearest' });
+    }
+  }
+
+  private resetRecipientCode(method: CodeMethod): void {
     this.cancelCodePreparation();
     this.code = '';
+    delete this.codeHints[method];
     if (this.loginStatus === 'ACCOUNT.EMAIL_LOGIN_FAILED') this.loginStatus = '';
   }
 
-  code: string = '';
+  private enteredCode = '';
+  private timedEntryMethod?: CodeMethod;
+  get code(): string { return this.enteredCode; }
+  set code(value: string) {
+    // Only an untouched complete entry can age out here. A later edit (even
+    // retyping the same digits) may be a new code issued on another phone.
+    const deadline = this.codeHints[this.method]?.validUntil ?? 0;
+    const now = Date.now();
+    // A new entry may also be the first input after expiry, including on
+    // returning to this tab. A zero deadline alone can mean an unknown TTL.
+    const elapsed = this.codeHint === 'ACCOUNT.CODE_EXPIRED' || (deadline > 0 && deadline <= now);
+    if (elapsed && (value || this.timedEntryMethod === this.method)) delete this.codeHints[this.method];
+    this.timedEntryMethod = this.completeCode(value) && deadline > now ? this.method : undefined;
+    this.enteredCode = value;
+  }
+  get expiredEntry(): boolean {
+    return this.timedEntryMethod === this.method && this.codeHint === 'ACCOUNT.CODE_EXPIRED';
+  }
   countdown: number = 0;
+  get countdownText(): string {
+    const seconds = this.countdown;
+    if (seconds <= 60) return seconds + 's';
+    const pair = (value: number) => String(value).padStart(2, '0');
+    const hours = Math.floor(seconds / 3600);
+    return (hours ? hours + ':' : '') + pair(Math.floor(seconds / 60) % 60) + ':' + pair(seconds % 60);
+  }
   private countdownTimer?: ReturnType<typeof setInterval>;
   private readonly countdownUntil = new Map<string, number>();
   private get countdownKey(): string { return this.method === 'phone' ? `phone:${this.phone}` : 'email'; }
   private pageVisible = false;
   private readonly visibilitySubscription: Subscription;
+  private viewSubscriptions?: Subscription;
   private codePreparation?: AbortController;
   get preparingCode(): boolean { return !!this.codePreparation; }
   sendingCode = false;
@@ -100,6 +192,7 @@ export class LoginPage implements OnDestroy {
 
   private loginRequest?: LoginRequest;
   private loadingRequest?: LoginRequest;
+  private profileFailure?: { epoch: number; cause: unknown };
   choosingEmail = false;
   get socialPending(): boolean { return !!this.loginRequest || this.sendingCode; }
   // Keep code login available during a native WeChat preflight, including a hung plugin.
@@ -108,7 +201,8 @@ export class LoginPage implements OnDestroy {
   get wechatNeedsBinding(): boolean { return this.authService.wechatNeedsBinding; }
   get title(): string {
     if (this.emailNeedsWechatBinding) return 'ACCOUNT.BIND_WECHAT';
-    return this.wechatNeedsBinding ? 'ACCOUNT.BIND_EMAIL' : 'ACCOUNT.LOGIN';
+    if (this.wechatNeedsBinding) return 'ACCOUNT.BIND_EMAIL';
+    return this.registering ? 'ACCOUNT.REGISTER' : 'ACCOUNT.LOGIN';
   }
   socialMessage = '';
   loginStatus: '' | 'ACCOUNT.SESSION_ENDED' | 'ACCOUNT.EMAIL_LOGIN_FAILED'
@@ -127,11 +221,15 @@ export class LoginPage implements OnDestroy {
     private route: ActivatedRoute,
     private readonly cd: ChangeDetectorRef,
     private readonly visibility: AppVisibilityService,
+    private readonly platform?: Platform,
   ) {
     void this.loadGithubReturnName();
     this.visibilitySubscription = visibility.active.subscribe(active => {
       this.syncCountdown();
-      if (active) this.loginRequest?.resume?.();
+      if (active) {
+        this.showExpiryIfNeeded();
+        this.loginRequest?.resume?.();
+      }
     });
   }
 
@@ -146,24 +244,130 @@ export class LoginPage implements OnDestroy {
 
   ionViewWillEnter(): void {
     if (this.destroyed) return;
-    const phoneAvailable = getServiceRegion() === 'China';
-    if (this.phoneAvailable !== phoneAvailable) {
-      this.phoneAvailable = phoneAvailable;
-      this.selectedMethod = phoneAvailable ? 'phone' : 'email';
+    const region = getServiceRegion();
+    if (this.region !== region) {
+      this.region = region;
+      this.phoneAvailable = region === 'China';
+      this.registrationAgreed = false;
+      this.clearCodeHint();
+      this.selectedMethod = this.phoneAvailable ? 'phone' : 'email';
       this.phone = this.email = this.code = '';
       this.choosingEmail = false;
       this.countdownUntil.clear();
     }
     if (!this.pageVisible) {
+      this.pageVisible = true;
       this.loginStatus = '';
+      const subscriptions = this.viewSubscriptions = new Subscription();
+      this.listenForRegistrationBack(subscriptions);
+      // A browser callback can finish on the existing /login route. Navigating
+      // to that same route after expiry may never trigger another Ionic entry.
+      subscriptions.add(this.dataService.authDataChanged.subscribe(() => this.showExpiryIfNeeded()));
+      // The GitHub callback can commit credentials before the first /me read fails.
+      // Keep a cached error tied to that login even across Ionic page re-entry.
+      subscriptions.add(this.dataService.userLoadError?.subscribe(cause => {
+        if (cause !== this.profileFailure?.cause) {
+          this.profileFailure = canRetryProfileRead(cause) && this.currentProfileSession() && !this.dataService.auth?.uuid
+            ? { epoch: this.dataService.sessionEpoch, cause } : undefined;
+        }
+        this.cd.markForCheck();
+      }));
       this.showExpiryIfNeeded();
     }
-    this.pageVisible = true;
     this.syncCountdown();
   }
 
+  @ViewChild(IonContent, { read: ElementRef }) private content?: ElementRef<HTMLIonContentElement>;
+  private beforeKeyboard?: {
+    width: number; height: number; shrunk: boolean;
+    scroll?: HTMLElement; top?: number; frame?: number;
+  };
+
+  // Android adjustResize can leave ion-content scrolled after dismissing
+  // the IME even when the input stays focused. Remember the original offset
+  // before the resize, never an account value or the suggested address.
+  rememberScroll(event: Event): void {
+    const input = event.target;
+    if (!(input instanceof HTMLInputElement) || input.type === 'checkbox' || !this.canPresent ||
+        this.beforeKeyboard?.shrunk || !this.content?.nativeElement.getScrollElement) return;
+    const saved: NonNullable<typeof this.beforeKeyboard> = {
+      width: window.innerWidth, height: window.innerHeight, shrunk: false,
+    };
+    this.beforeKeyboard = saved;
+    void this.content.nativeElement.getScrollElement().then(scroll => {
+      if (this.beforeKeyboard !== saved || saved.shrunk) return;
+      saved.scroll = scroll;
+      saved.top = scroll.scrollTop;
+    }).catch(() => { if (this.beforeKeyboard === saved) this.cancelScrollRestore(); });
+  }
+
+  keepManualScroll(): void {
+    const saved = this.beforeKeyboard;
+    if (!saved?.shrunk) return this.cancelScrollRestore();
+    // Retain the full viewport height until the keyboard actually closes.
+    // Switching fields can resize it again and must not re-arm auto scroll.
+    saved.scroll = undefined;
+    saved.top = undefined;
+  }
+
+  cancelScrollRestore(): void {
+    const frame = this.beforeKeyboard?.frame;
+    if (frame != null) cancelAnimationFrame(frame);
+    this.beforeKeyboard = undefined;
+  }
+
+  private readonly onLoginResize = () => {
+    const saved = this.beforeKeyboard;
+    if (!saved) return;
+    if (!this.canPresent || window.innerWidth !== saved.width) return this.cancelScrollRestore();
+    const shrink = saved.height - window.innerHeight;
+    if (shrink > 100) saved.shrunk = true;
+    if (!saved.shrunk || shrink > 2 || saved.frame != null) return;
+    saved.frame = requestAnimationFrame(() => {
+      if (this.beforeKeyboard !== saved) return;
+      saved.frame = undefined;
+      if (window.innerHeight + 2 < saved.height) return;
+      if (this.canPresent && window.innerWidth === saved.width && saved.scroll &&
+          saved.top != null && saved.scroll.scrollTop > saved.top) saved.scroll.scrollTop = saved.top;
+      this.cancelScrollRestore();
+    });
+  };
+
+  private listenForRegistrationBack(subscriptions: Subscription): void {
+    const platform = this.platform;
+    if (!platform) return;
+    window.addEventListener('resize', this.onLoginResize);
+    subscriptions.add(() => {
+      window.removeEventListener('resize', this.onLoginResize);
+      this.cancelScrollRestore();
+    });
+    let keyboardOpen = false;
+    subscriptions.add(platform.keyboardDidShow.subscribe(() => { keyboardOpen = true; }));
+    subscriptions.add(platform.keyboardDidHide.subscribe(() => { keyboardOpen = false; }));
+    // Registration shares /login. Ionic overlays and menus go first, then
+    // this inline view, then ViewService's route pop at priority 1.
+    subscriptions.add(platform.backButton.subscribeWithPriority(2, next => {
+      if (subscriptions.closed || !this.canPresent || !this.registering ||
+          this.emailNeedsWechatBinding || this.wechatNeedsBinding) {
+        next();
+        return;
+      }
+      const field = document.activeElement;
+      if (keyboardOpen && field instanceof HTMLInputElement) {
+        keyboardOpen = false;
+        field.blur();
+        return;
+      }
+      // The same guard as the header consumes Back while auth is in flight.
+      this.setRegistration(false);
+    }));
+  }
+
   private showExpiryIfNeeded(): void {
-    if (!this.dataService.takeSessionExpiryNotice()) return;
+    if (!this.canPresent || !this.dataService.takeSessionExpiryNotice()) return;
+    this.cancelCodePreparation();
+    this.registering = this.registrationAgreed = false;
+    this.clearCodeHint();
     this.loginStatus = 'ACCOUNT.SESSION_ENDED';
     this.countdownUntil.clear();
     this.phone = this.email = this.code = '';
@@ -171,7 +375,9 @@ export class LoginPage implements OnDestroy {
   }
 
   ionViewWillLeave(): void {
+    this.closeEmailMenu();
     this.pageVisible = false;
+    this.viewSubscriptions?.unsubscribe();
     this.cancelCodePreparation();
     this.cancelPendingLogin();
     this.stopCountdownTimer();
@@ -181,6 +387,7 @@ export class LoginPage implements OnDestroy {
     this.destroyed = true;
     this.cancelCodePreparation();
     this.cancelPendingLogin();
+    this.viewSubscriptions?.unsubscribe();
     this.visibilitySubscription.unsubscribe();
     this.stopCountdownTimer();
   }
@@ -199,10 +406,26 @@ export class LoginPage implements OnDestroy {
     void returnAfterLogin(this.navCtrl, this.route.snapshot.queryParamMap, this.shareInvitation.hasPending);
   }
 
+  setRegistration(active: boolean): void {
+    if (this.socialPending || this.wechatNeedsBinding || this.emailNeedsWechatBinding || this.registering === active) return;
+    this.cancelCodePreparation();
+    this.closeEmailMenu();
+    this.cancelScrollRestore();
+    this.registering = active;
+    this.registrationAgreed = false;
+    this.socialMessage = '';
+    this.loginStatus = '';
+    this.code = '';
+    this.syncCountdown();
+  }
+
   selectMethod(method: CodeMethod): void {
     if (this.codeBusy || !this.phoneAvailable || this.wechatNeedsBinding || this.method === method) return;
     this.cancelCodePreparation();
+    this.closeEmailMenu();
+    this.cancelScrollRestore();
     this.selectedMethod = method;
+    this.socialMessage = '';
     if (this.loginStatus === 'ACCOUNT.EMAIL_LOGIN_FAILED') this.loginStatus = '';
     this.code = '';
     this.syncCountdown();
@@ -212,6 +435,21 @@ export class LoginPage implements OnDestroy {
     const sms = this.method === 'phone';
     if (sms ? /^1[3-9]\d{9}$/.test(this.phone) : /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(this.email)) return true;
     void this.noticeService.showToast(sms ? 'needValidPhone' : 'needValidEmail');
+    return false;
+  }
+
+  private completeCode(value: string): boolean {
+    if (this.method === 'phone') return /^\d{6}$/.test(value);
+    const length = value.trim().length;
+    return length >= 4 && length <= 6;
+  }
+
+  private validCodeEntry(): boolean {
+    // A tap or a keyboard submit may precede the next timer tick.
+    this.syncCountdown();
+    if (this.expiredEntry) return false;
+    if (this.completeCode(this.code)) return true;
+    void this.noticeService.showToast(this.method === 'phone' ? 'needSmsCode' : 'needVerifyCode');
     return false;
   }
 
@@ -227,6 +465,9 @@ export class LoginPage implements OnDestroy {
 
     const method = this.method;
     const recipient = method === 'phone' ? this.phone : this.email;
+    let validity = method === 'phone' ? SMS_VALIDITY_SECONDS : 0;
+    let retryAfterSeconds = 0;
+    let installationLimit = false;
     const epoch = this.dataService.sessionEpoch;
     const scope = captureAuthSessionScope();
     const task = this.codePreparation = new AbortController();
@@ -241,6 +482,11 @@ export class LoginPage implements OnDestroy {
       const guard = {
         signal: task.signal,
         canSend: () => current() && this.canPresent && !this.socialPending,
+        onCodeLifetime: (seconds: number) => { validity = seconds; },
+        onCodeRateLimited: (seconds: number, daily: boolean) => {
+          retryAfterSeconds = seconds;
+          installationLimit = daily;
+        },
         onSending: () => {
           this.codePreparation = undefined;
           this.sendingCode = true;
@@ -251,13 +497,23 @@ export class LoginPage implements OnDestroy {
         : await this.authService.sendEmailCode(recipient, guard);
       // A hidden page retains the deadline for an accepted POST, without a timer.
       if (!current()) return;
-      if (result !== false) {
-        if (result === true) this.resetRecipientCode();
-        this.startCountdown(result === true ? CODE_COOLDOWN_MS : result.retryAfterSeconds * 1000);
+      if (result === true) {
+        this.resetRecipientCode(method);
+        const minutes = validity % 60 === 0;
+        this.codeHints[method] = validity ? {
+          validUntil: Date.now() + validity * 1000,
+          duration: minutes ? validity / 60 : validity,
+          label: minutes ? 'ACCOUNT.CODE_MINUTES' : 'ACCOUNT.CODE_SECONDS',
+        } : { validUntil: 0, duration: 0, label: 'ACCOUNT.CODE_EMAIL_HINT' };
+        this.startCountdown();
+      } else if (retryAfterSeconds) {
+        // No new code was issued. Keep any previous code and its original expiry.
+        this.startCountdown(retryAfterSeconds * 1000, installationLimit);
       }
       if (this.canPresent && !this.loginRequest) {
         const sent = method === 'phone' ? 'smsCodeSent' : 'codeSent';
-        void this.noticeService.showToast(result === true ? sent : 'sendCodeFailed');
+        const limited = installationLimit ? 'smsDailyLimit' : 'codeRateLimited';
+        void this.noticeService.showToast(result === true ? sent : retryAfterSeconds ? limited : 'sendCodeFailed');
       }
     } finally {
       if (this.codePreparation === task) this.codePreparation = undefined;
@@ -279,10 +535,14 @@ export class LoginPage implements OnDestroy {
   }
 
   // UI only: authoritative send limits remain on the existing Auth service.
-  startCountdown(durationMs = CODE_COOLDOWN_MS) {
+  startCountdown(durationMs = CODE_COOLDOWN_MS, installationLimit = false) {
     if (this.destroyed) return;
-    this.countdownUntil.set(this.countdownKey, Date.now() + durationMs);
+    this.countdownUntil.set(installationLimit ? 'sms-installation' : this.countdownKey, Date.now() + durationMs);
     this.syncCountdown();
+  }
+
+  private clearCodeHint(): void {
+    this.codeHints = {};
   }
 
   private syncCountdown(): void {
@@ -290,10 +550,19 @@ export class LoginPage implements OnDestroy {
       this.stopCountdownTimer();
       return;
     }
-    const deadline = this.countdownUntil.get(this.countdownKey) ?? 0;
-    this.countdown = Math.max(0, Math.ceil((deadline - Date.now()) / 1000));
-    if (this.countdown === 0) {
-      this.countdownUntil.delete(this.countdownKey);
+    const now = Date.now();
+    // An installation quota applies across phone numbers but never to email or code entry.
+    const daily = this.method === 'phone' ? this.countdownUntil.get('sms-installation') ?? 0 : 0;
+    const deadline = Math.max(daily, this.countdownUntil.get(this.countdownKey) ?? 0);
+    this.countdown = Math.max(0, Math.ceil((deadline - now) / 1000));
+    if (this.countdown === 0) this.countdownUntil.delete(this.countdownKey);
+    const hint = this.codeHints[this.method];
+    if (hint?.validUntil && now >= hint.validUntil) {
+      hint.validUntil = 0;
+      hint.duration = 0;
+      hint.label = 'ACCOUNT.CODE_EXPIRED';
+    }
+    if (this.countdown === 0 && !hint?.validUntil) {
       this.stopCountdownTimer();
     } else if (this.countdownTimer === undefined) {
       this.countdownTimer = setInterval(() => this.syncCountdown(), 1000);
@@ -312,17 +581,12 @@ export class LoginPage implements OnDestroy {
       || (this.wechatNeedsBinding && !this.choosingEmail)) return;
     if (!this.validRecipient()) return;
 
-    const sms = this.method === 'phone';
-    if (sms ? !/^\d{6}$/.test(this.code) : !this.code || this.code.length < 4) {
-      this.noticeService.showToast(sms ? 'needSmsCode' : 'needVerifyCode');
-
-      return;
-    }
-
+    if (this.registering && !this.registrationAgreed) return;
     if (this.choosingEmail) {
       await this.completeWechatLogin(false);
       return;
     }
+    if (!this.validCodeEntry()) return;
     // A deliberate code login supersedes a pending provider preflight.
     await this.submitLogin(this.method);
   }
@@ -342,6 +606,8 @@ export class LoginPage implements OnDestroy {
 
   async loginWithGithub(): Promise<void> {
     if (!this.canPresent || this.socialPending || this.emailNeedsWechatBinding || this.wechatNeedsBinding) return;
+    if (this.registering) return;
+    if (this.canRetryProfile) return this.restoreSession();
     if (!this.authService.githubLoginSupported) {
       this.socialMessage = 'ACCOUNT.GITHUB_NATIVE_ONLY';
       this.cd.markForCheck();
@@ -352,6 +618,7 @@ export class LoginPage implements OnDestroy {
 
   async loginWithWechat(): Promise<void> {
     if (!this.canPresent || this.socialPending || this.emailNeedsWechatBinding || this.wechatNeedsBinding) return;
+    if (this.registering) return;
     await this.submitLogin('wechat');
   }
 
@@ -363,7 +630,9 @@ export class LoginPage implements OnDestroy {
   chooseEmailBinding(choosing: boolean): void {
     if (this.socialPending || !this.wechatNeedsBinding) return;
     this.cancelCodePreparation();
+    this.closeEmailMenu();
     this.choosingEmail = choosing;
+    this.clearCodeHint();
     this.code = '';
     this.syncCountdown();
   }
@@ -376,6 +645,7 @@ export class LoginPage implements OnDestroy {
   private resetBinding(): void {
     this.cancelCodePreparation();
     this.authService.cancelEmailWechatBinding();
+    this.clearCodeHint();
     this.choosingEmail = false;
     this.code = '';
     this.syncCountdown();
@@ -389,6 +659,7 @@ export class LoginPage implements OnDestroy {
       await this.noticeService.showToast('wechatAuthorizationExpired');
       return;
     }
+    if (!skipEmail && (!this.choosingEmail || !this.validCodeEntry())) return;
     await this.submitLogin(skipEmail ? 'skipEmail' : 'bindEmail');
   }
 
@@ -396,10 +667,23 @@ export class LoginPage implements OnDestroy {
     return this.dataService.canRetryAuthRestore;
   }
 
+  private currentProfileSession(): boolean {
+    const auth = this.dataService.auth;
+    const binding = auth && getAuthSessionBinding(auth);
+    return !!binding && this.dataService.isAuthCommitted && this.authService.isLogin()
+      && binding.isCurrent() && isAuthSessionScopeCurrent(binding.scope);
+  }
+
+  get canRetryProfile(): boolean {
+    return !!this.profileFailure && this.profileFailure.epoch === this.dataService.sessionEpoch
+      && !this.dataService.auth?.uuid && this.currentProfileSession();
+  }
+
   async restoreSession(): Promise<void> {
-    if (!this.canPresent || !this.canRestoreSession || this.socialPending
+    if (!this.canPresent || this.socialPending || this.registering
       || this.emailNeedsWechatBinding || this.wechatNeedsBinding) return;
-    await this.submitLogin('restore');
+    if (this.canRetryProfile) await this.submitLogin('profile');
+    else if (this.canRestoreSession) await this.submitLogin('restore');
   }
 
   private cancelPendingLogin(): void {
@@ -451,6 +735,17 @@ export class LoginPage implements OnDestroy {
       this.loadingRequest = request;
       await this.noticeService.showLoading(provider === 'bindWechat' ? 'wechatBinding' : 'login');
       if (!current()) return;
+      if (provider === 'profile') {
+        if (!this.canRetryProfile) return;
+        // This is a read on the original epoch, with no new login or authorization.
+        const loaded = await this.userService.getAllInfo();
+        await this.dismissLogin(request);
+        if (!this.visibility.active.value) await this.waitForForeground(request);
+        if (loaded && current() && this.currentProfileSession() && this.dataService.auth?.uuid?.trim()) {
+          this.returnAfterLogin();
+        }
+        return;
+      }
       if (provider === 'github') {
         // The browser callback completes authentication in ViewService.
         if (!await this.authService.loginWithGithub() && current()) {
@@ -514,6 +809,8 @@ export class LoginPage implements OnDestroy {
           if (result === 'review_required') {
             await this.noticeService.showToast('phoneAccountReviewRequired');
           } else if (this.emailNeedsWechatBinding || this.wechatNeedsBinding) {
+            this.registering = this.registrationAgreed = false;
+            this.clearCodeHint();
             this.choosingEmail = false;
             this.code = '';
           } else if (provider === 'wechat') {
@@ -528,6 +825,8 @@ export class LoginPage implements OnDestroy {
       }
 
       if (current(true)) {
+        this.registering = this.registrationAgreed = false;
+        this.clearCodeHint();
         this.choosingEmail = false;
         this.code = '';
         await this.userService.getAllInfo();
@@ -535,7 +834,7 @@ export class LoginPage implements OnDestroy {
         if (!this.visibility.active.value) await this.waitForForeground(request);
         if (current(true)) this.returnAfterLogin();
       }
-    } catch {
+    } catch (error) {
       if (current()) {
         if (provider === 'wechat') {
           this.socialMessage = '微信登录暂不可用，请稍后重试或使用邮箱验证码登录。';
@@ -543,6 +842,8 @@ export class LoginPage implements OnDestroy {
           this.loginStatus = 'ACCOUNT.EMAIL_LOGIN_FAILED';
         } else if (provider === 'restore') {
           this.loginStatus = 'ACCOUNT.SESSION_RESTORE_FAILED';
+        } else if (provider === 'profile') {
+          if (canRetryProfileRead(error)) this.profileFailure = { epoch: request.epoch, cause: error };
         } else {
           await this.noticeService.showToast({
             phone: 'phoneLoginFailed', github: 'githubLoginFailed', bindWechat: 'wechatBindingFailed',

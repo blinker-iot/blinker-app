@@ -1,5 +1,5 @@
 <div
-  class="device-list"
+  class="device-list" [class.classic]="classicHome"
   #sortbox
 >
   @for (deviceId of deviceDataList; track deviceId) {
@@ -11,7 +11,7 @@
   @let artwork = bleCover ? { name: '', image: bleCover.image } : covers?.get(deviceId);
   <div
     class="deviceblock device-card-item"
-    [class.legacy-item]="!!artwork"
+    [class.legacy-item]="classicHome || !!artwork"
     #item
     [class.editing]="editing"
     [class.sortable-card]="interactiveEditor"
@@ -20,7 +20,7 @@
     [attr.role]="editing ? 'group' : 'link'"
     [attr.tabindex]="editing && !interactiveEditor ? -1 : 0"
     [attr.aria-keyshortcuts]="editing ? 'Enter ArrowUp ArrowDown' : null"
-    [attr.aria-description]="editing ? '拖动卡片任意位置排序；按 Enter 设置，按上下方向键排序' : null"
+    [attr.aria-description]="editing ? (classicHome ? '拖动卡片或按上下方向键排序' : '拖动卡片任意位置排序；按 Enter 设置，按上下方向键排序') : null"
     (focus)="interactiveEditor && cardEditor.select(deviceId)"
     (pointerdown)="onPress(deviceId, $event)"
     (pointermove)="onPressMove($event)"
@@ -36,7 +36,7 @@
       [linkedArtwork]="artwork"
       (wideChange)="item.classList.toggle('wide-device', $event)"
       [bindings]="cardEditor.bindings(deviceId)" [editing]="editing"
-      [controlsEnabled]="controlsEnabled" [controlStates]="cardControls.states(deviceId)"
+      [controlsEnabled]="!classicHome && controlsEnabled" [controlStates]="cardControls.states(deviceId)"
       (configure)="configureCard(deviceId, $event)"
       (control)="control(deviceId, $event)" (interactionChange)="controlInteraction($event)"
       (capacityChange)="cardEditor.setCapacity(deviceId, card.wide ? 'wide' : 'standard', $event)"

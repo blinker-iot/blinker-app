@@ -4,6 +4,7 @@ import { BehaviorSubject, Subject } from 'rxjs';
 import { deviceComponentDict } from '../configs/components.config';
 import { BlinkerDevice } from '../core/model/device.model';
 import { DataService } from '../core/services/data.service';
+import { homeCardStyle } from '../core/services/home-card-style';
 import { DebugService } from '../debug/debug.service';
 import { DevicePage } from './device.page';
 
@@ -32,6 +33,7 @@ vi.mock('@ionic/angular/standalone', () => ionicMock);
 
 describe('DevicePage component switching', () => {
   let device: BlinkerDevice;
+  let dataService: DataService;
   let page: DevicePage;
   let createComponent: ReturnType<typeof vi.fn>;
   let detectChanges: ReturnType<typeof vi.fn>;
@@ -86,7 +88,7 @@ describe('DevicePage component switching', () => {
     deviceDict = { 'device-1': device };
     detectChanges = vi.fn();
     saveDeviceConfig = vi.fn().mockResolvedValue(true);
-    const dataService = {
+    dataService = {
       device: { dict: deviceDict },
       deviceDataLoader: new BehaviorSubject(false),
     } as unknown as DataService;
@@ -121,6 +123,76 @@ describe('DevicePage component switching', () => {
     page.ngOnDestroy();
   });
 
+  function replayFixture() {
+    Object.assign(dataService, { auth: { uuid: 'guide-owner', accessToken: 'fixture' }, isAuthCommitted: true, sessionEpoch: 1 });
+    Object.assign(device.config, { mode: 'bbp2', component: 'DeviceV2', isPreview: false, isShared: false });
+    device.subject.next({ key: 'component', value: 'DeviceV2' });
+    return Object.assign(componentRefs[1].instance, {
+      device, snapshot: { accessInvalidated: false }, originalThemeAvailable: true,
+      selectOriginalTheme: vi.fn(() => true), beginPanelEdit: vi.fn(() => true),
+    });
+  }
+
+  it('opens an owner replay only on the explicit picker dismissal and can replay after skipping', () => {
+    const panel = replayFixture();
+    page.openThemePicker();
+    expect(page.canReplayGuide).toBe(true);
+    expect(page.showGuide).toBe(false);
+    page.onThemePickerDismiss('backdrop');
+    expect(page.showGuide).toBe(false);
+    page.openThemePicker();
+    page.onThemePickerDismiss('replay-guide');
+    expect(page.themePickerOpen).toBe(false);
+    expect(page.showGuide && page.replayingGuide).toBe(true);
+    page.finishGuide();
+    expect(panel.selectOriginalTheme).not.toHaveBeenCalled();
+    expect(page.showGuide).toBe(false);
+    page.openThemePicker();
+    page.onThemePickerDismiss('replay-guide');
+    page.finishGuide({ panel: 'legacy', edit: false });
+    expect(panel.selectOriginalTheme).toHaveBeenCalledOnce();
+    expect(panel.beginPanelEdit).not.toHaveBeenCalled();
+    expect(saveDeviceConfig).not.toHaveBeenCalled();
+  });
+
+  it('omits replay for imported, original 2.0 and editable shared panels and rechecks the session when the picker closes', () => {
+    const panel = replayFixture();
+    for (const key of ['legacyRecord', 'originalThemeSelected', 'showOriginal']) {
+      panel[key] = true;
+      page.openThemePicker();
+      expect(page.canReplayGuide).toBe(false);
+      page.onThemePickerDismiss();
+      delete panel[key];
+    }
+    Object.assign(device.config, { isShared: true, canEditConsole: true });
+    page.openThemePicker();
+    expect(page.canReplayGuide).toBe(false);
+    page.onThemePickerDismiss();
+    device.config.isShared = false;
+    page.openThemePicker();
+    expect(page.canReplayGuide).toBe(true);
+    Object.assign(dataService, { sessionEpoch: 2 });
+    page.onThemePickerDismiss('replay-guide');
+    expect(page.showGuide).toBe(false);
+  });
+
+  it.each(['session', 'access', 'disabled', 'destroy'])('rejects replay choices after %s changes', reason => {
+    const panel = replayFixture();
+    const before = homeCardStyle();
+    page.openThemePicker();
+    page.onThemePickerDismiss('replay-guide');
+    expect(page.showGuide).toBe(true);
+    if (reason === 'session') Object.assign(dataService, { sessionEpoch: 2 });
+    if (reason === 'access') panel.snapshot.accessInvalidated = true;
+    if (reason === 'disabled') device.config.disabled = true;
+    if (reason === 'destroy') page.ngOnDestroy();
+    expect(page.showGuide).toBe(false);
+    page.finishGuide({ panel: 'legacy', home: before === 'classic' ? 'modern' : 'classic', edit: true });
+    expect(homeCardStyle()).toBe(before);
+    expect(panel.selectOriginalTheme).not.toHaveBeenCalled();
+    expect(panel.beginPanelEdit).not.toHaveBeenCalled();
+  });
+
   it('routes the fourth theme to the original renderer and modern themes back without overwriting the other layout', () => {
     const selectOriginalTheme = vi.fn(() => true), selectModernTheme = vi.fn(() => true);
     Object.assign(componentRefs[0].instance, { originalThemeAvailable: true,
@@ -131,6 +203,46 @@ describe('DevicePage component switching', () => {
     expect(selectModernTheme).toHaveBeenCalledOnce();
     expect(page.selectedDeviceTheme).toBe('electronic');
     expect(createComponent).toHaveBeenCalledTimes(1);
+  });
+
+  it('links the explicit palette once without replacing a saved independent choice or moving on a failed save', () => {
+    const panel = Object.assign(replayFixture(), { canLinkHomeTheme: true, selectModernTheme: vi.fn(() => true) });
+    const link = { enabled: () => true, selectDevice: vi.fn().mockReturnValueOnce(false).mockReturnValue(true) };
+    Object.assign(page, { themeLink: link, selectedDeviceTheme: 'natural' });
+    const previous = localStorage.getItem('blinker-device-theme:device-1');
+    page.selectDeviceTheme('dark');
+    expect(page.themeSaved).toBe(false);
+    expect(panel.selectModernTheme).not.toHaveBeenCalled();
+    page.selectDeviceTheme('electronic');
+    expect(link.selectDevice.mock.calls).toEqual([['dark'], ['electronic']]);
+    expect(panel.selectModernTheme).toHaveBeenCalledExactlyOnceWith(false);
+    expect(page.themeSaved).toBe(true);
+    expect(page.selectedDeviceTheme).toBe('natural');
+    expect(localStorage.getItem('blinker-device-theme:device-1')).toBe(previous);
+    page.selectOriginalTheme();
+    expect(panel.selectOriginalTheme).toHaveBeenCalledOnce();
+    expect(link.selectDevice).toHaveBeenCalledTimes(2);
+  });
+
+  it.each(['shared', 'disabled', 'preview', 'readonly', 'unlinked'])('does not change the home palette for %s', reason => {
+    const panel = Object.assign(replayFixture(), {
+      canLinkHomeTheme: reason !== 'readonly', selectModernTheme: vi.fn(() => true),
+    });
+    const link = { enabled: () => reason !== 'unlinked', selectDevice: vi.fn() };
+    Object.assign(page, { themeLink: link });
+    if (reason === 'shared') device.config.isShared = true;
+    if (reason === 'disabled') device.config.disabled = true;
+    if (reason === 'preview') device.config.isPreview = true;
+    const key = 'blinker-device-theme:device-1', previous = localStorage.getItem(key);
+    try {
+      page.selectDeviceTheme('dark');
+      expect(link.selectDevice).not.toHaveBeenCalled();
+      expect(panel.selectModernTheme).toHaveBeenCalledExactlyOnceWith(false);
+      expect(page.selectedDeviceTheme).toBe('dark');
+    } finally {
+      if (previous === null) localStorage.removeItem(key);
+      else localStorage.setItem(key, previous);
+    }
   });
 
   it('rebuilds the cached device view when the component event is emitted', () => {

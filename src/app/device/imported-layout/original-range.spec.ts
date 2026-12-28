@@ -17,7 +17,7 @@ describe('original numeric controls bound to a device', () => {
       notifies: true, minimum: 0, maximum: 40, step: 2, value: 2, ...values };
     const fixture = TestBed.createComponent(OriginalTileComponent);
     const tile = fixture.componentInstance, command = vi.fn();
-    tile.command.subscribe(command);
+    tile.tileCommand.subscribe(command);
     fixture.componentRef.setInput('widget', widget);
     fixture.componentRef.setInput('value', endpoint.value);
     fixture.componentRef.setInput('interactive', interactive);

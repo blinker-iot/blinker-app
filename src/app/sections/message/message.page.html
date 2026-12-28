@@ -5,6 +5,10 @@
       <ion-button class="header-back" aria-label="返回消息列表" (click)="closeDetail()">
         <i class="fa-light fa-chevron-left" aria-hidden="true"></i>
       </ion-button>
+      } @else if (rootInbox) {
+      <ion-button class="header-back" aria-label="返回设备主页" (click)="leaveRootInbox()">
+        <i class="fa-light fa-chevron-left" aria-hidden="true"></i>
+      </ion-button>
       } @else {
       <ion-back-button text="" defaultHref="/home/device"></ion-back-button>
       }
@@ -17,7 +21,8 @@
       <ion-button
         class="header-action"
         [attr.aria-label]="messageService.unreadUnavailable ? '未读数暂不可用' :
-          unreadTotal > 0 ? '全部标为已读，当前' + unreadTotal + '条未读' : '暂无未读消息'"
+          !messageService.hasUnreadSummary ? '尚未获取未读数' :
+          unreadTotal > 0 ? '将所有分类的消息标为已读，共' + unreadTotal + '条未读' : '暂无未读消息'"
         [disabled]="markingAllRead || messageService.unreadUnavailable || unreadTotal === 0"
         (click)="markAllRead()"
       >
@@ -54,7 +59,7 @@
 <ion-content fullscreen="true">
   <main class="message-content">
 
-    @if (actionError && !detailItem && (messages.length || messageService.errorMessage)) {
+    @if (actionError && !detailItem && (removalConfirmed || messages.length || messageService.errorMessage)) {
     <div class="status-banner" role="status">
       <i class="fa-light fa-circle-info" aria-hidden="true"></i>
       <span>{{ actionError }}</span>
@@ -73,19 +78,22 @@
     }
 
     @if (!detailItem && !openingLinkedDetail && (messages.length || messageService.hasLoaded)) {
-      @if (!messageService.unreadUnavailable && (messages.length || unreadTotal > 0)) {
+      @if (messageService.hasUnreadSummary && !messageService.unreadUnavailable && (messages.length || unreadTotal > 0)) {
       <div class="message-summary" aria-live="polite">
         @if (sharingUnreadCount > 0) {
           <span class="category-unread-badge">分享 {{ sharingUnreadCount }}</span>
         }
-        <strong>{{ unreadTotal }} 条未读</strong>
+        <strong>{{ messageService.categoryFilter ? '全部分类共 ' : '' }}{{ unreadTotal }} 条未读</strong>
       </div>
       }
       <nav class="message-filters" aria-label="消息分类">
-        <button type="button" [attr.aria-pressed]="!messageService.categoryFilter" [disabled]="retryBusy" (click)="selectCategory()">全部</button>
-        <button type="button" [attr.aria-pressed]="messageService.categoryFilter === 'device_sharing'" [disabled]="retryBusy" (click)="selectCategory('device_sharing')">分享</button>
-        <button type="button" [attr.aria-pressed]="messageService.categoryFilter === 'device_alarm'" [disabled]="retryBusy" (click)="selectCategory('device_alarm')">设备报警@if (!messageService.unreadUnavailable && alarmUnreadCount > 0) { <span> {{ alarmUnreadCount }}</span> }</button>
+        <button type="button" [attr.aria-pressed]="!messageService.categoryFilter" [attr.aria-busy]="messageService.switchingCategory === 'all'" [disabled]="retryBusy" (click)="selectCategory()">全部</button>
+        <button type="button" [attr.aria-pressed]="messageService.categoryFilter === 'device_sharing'" [attr.aria-busy]="messageService.switchingCategory === 'device_sharing'" [disabled]="retryBusy" (click)="selectCategory('device_sharing')">分享</button>
+        <button type="button" [attr.aria-pressed]="messageService.categoryFilter === 'device_alarm'" [attr.aria-busy]="messageService.switchingCategory === 'device_alarm'" [disabled]="retryBusy" (click)="selectCategory('device_alarm')">设备报警@if (!messageService.unreadUnavailable && alarmUnreadCount > 0) { <span> {{ alarmUnreadCount }}</span> }</button>
       </nav>
+      @if (categoryProgress && messages.length) {
+        <div class="category-progress" role="status" data-testid="category-progress">{{ categoryProgress }}</div>
+      }
     }
 
     @if (openingLinkedDetail || (detailItem && detailLoading && !confirmingRead)) {
@@ -94,7 +102,13 @@
         <strong>正在加载消息详情</strong>
       </div>
     } @else if (detailItem) {
-        @if (detailError) {
+        @if (expiryUnconfirmed()) {
+        <div class="status-banner" role="status" data-testid="message-expiry-unconfirmed">
+          <i class="fa-light fa-clock" aria-hidden="true"></i>
+          <span>暂时无法确认消息是否已过期，以下是上次加载的内容。</span>
+          <button type="button" [disabled]="openingInvitation" (click)="retryExpiry()">重新核对</button>
+        </div>
+        } @else if (detailError) {
         <div class="status-banner status-banner--error" role="alert">
           <i class="fa-light fa-circle-exclamation" aria-hidden="true"></i>
           <span>{{ detailError }}</span>
@@ -118,7 +132,7 @@
         </time>
         <p>{{ detailBody }}</p>
 
-        @if (detailItem.action?.type === 'share_invitation' && !detailError) {
+        @if (detailItem.action?.type === 'share_invitation' && !detailError && !expiryUnconfirmed()) {
         <ion-button [disabled]="openingInvitation || confirmingRead" (click)="openInvitation()" data-testid="message-invitation-action">
           {{ openingInvitation ? '正在核对邀请' : '查看设备分享邀请' }}
         </ion-button>
@@ -133,9 +147,9 @@
     } @else if (initialLoading) {
     <div class="message-state" role="status" data-testid="message-loading">
       <ion-spinner name="crescent" aria-hidden="true"></ion-spinner>
-      <strong>正在加载消息</strong>
+      <strong>{{ categoryProgress || (messageService.restoringSession ? '正在恢复登录状态' : '正在加载消息') }}</strong>
     </div>
-    } @else if ((listError || actionError) && messages.length === 0) {
+    } @else if ((listError || (actionError && !removalConfirmed)) && messages.length === 0) {
     <div class="message-state message-state--error" role="alert" data-testid="message-error">
       <i class="fa-light fa-cloud-exclamation" aria-hidden="true"></i>
       <strong>{{ listError || actionError }}</strong>
@@ -161,7 +175,7 @@
       </div>
       }
 
-    <section #inbox class="message-list" aria-label="消息列表">
+    <section #inbox class="message-list" aria-label="消息列表" [attr.aria-busy]="messageService.loading">
       @for (message of messages; track message.id) {
       <article class="message-item" [class.is-unread]="message.unread">
         <button
@@ -213,7 +227,7 @@
       }
 
     </section>
-    @if (!messageService.hasMore && !messageService.errorMessage) {
+    @if (!messageService.hasMore && !messageService.errorMessage && !messageService.loading) {
     <div class="inbox-hint" role="status">以上是全部消息</div>
     }
     }

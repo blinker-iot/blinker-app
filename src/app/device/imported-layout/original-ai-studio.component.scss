@@ -54,7 +54,7 @@ p { margin: 4px 0 10px; font-size: 13px; line-height: 1.55; color: var(--studio-
   &.full { height: 100vh; padding-bottom: 0; }
   &.offline { filter: grayscale(30%); }
 }
-.canvas.with-image .preview-heading { color: white; text-shadow: 0 1px 3px rgba(0,0,0,.45); }
+.canvas.with-image.image-ready .preview-heading { color: white; text-shadow: 0 1px 3px rgba(0,0,0,.45); }
 .preview-heading {
   height: 42px;
   margin-bottom: 10px;

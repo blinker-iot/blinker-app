@@ -64,6 +64,19 @@ export function originalSkin(document?: OriginalDocument): OriginalSkin {
   return skinFrom(dataField(document, 'config'));
 }
 
+// For the editor's opt-in action only. Imported skins, thumbnails and widgets
+// must continue to ignore remote URLs until the user selects a background.
+export function originalBackgroundChoice(config: unknown): OriginalSkin | undefined {
+  const skin = skinFrom(config, true);
+  const img = skin.background.img;
+  if (!/^https:\/\/[^/?#@]+(?:[/?]|$)/i.test(img) || img.includes('#')) return;
+  const { hostname } = new URL(img); // Already parsed by isOriginalBackgroundImage.
+  // Offer named HTTPS origins, not IP literals, single-label or local names.
+  if (!hostname.includes('.') || hostname.endsWith('.') ||
+    /\.(?:\d+|localhost|local|lan|internal|home\.arpa)$/i.test(hostname)) return;
+  return skin;
+}
+
 // Legacy imports tolerate missing settings. A new edit or a copied preview
 // must instead reproduce the chosen appearance exactly and contain no extras.
 export function checkedOriginalSkin(source: unknown): OriginalSkin | undefined {
@@ -85,6 +98,15 @@ const blockedNames = new Set(['__proto__', 'prototype', 'constructor']);
 
 function record(value: unknown): value is Fields {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+// Old exports may include empty placeholders beside the actual layout.
+// An explicit [] is a saved blank canvas. Never fall through a nonempty
+// but unreadable value and revive an older copy of the controls.
+function hasLayoutValue(value: unknown): boolean {
+  if (value == null) return false;
+  if (typeof value === 'string') return value.trim() !== '';
+  return !record(value) || Object.keys(value).length > 0;
 }
 
 // Import data only. Never call a model's getters, toJSON or valueOf. Charge
@@ -175,6 +197,15 @@ function widgets(items: unknown[]): OriginalWidget[] | undefined {
       cols, rows,
       lstyle: integer(source['lstyle'], 0, Number.MAX_SAFE_INTEGER) ?? 0,
     };
+    // Layouter2 buttons read tex before t0. Resolve it only on this imported
+    // copy, so an edited t0 (including an empty one) survives draft reloads.
+    if (type === 'btn') {
+      const caption = source['tex'];
+      if (typeof caption === 'string' || typeof caption === 'number' || typeof caption === 'boolean') {
+        widget['t0'] = typeof caption === 'boolean' ? String(caption) : caption;
+        delete widget['tex'];
+      }
+    }
     if (source['layerIndex'] != null) {
       widget['layerIndex'] = integer(source['layerIndex'], 0, 2) ?? 1;
     }
@@ -232,8 +263,8 @@ export function readOriginalDocument(layout: LegacyDeviceSnapshot['layout']): Or
       // The old app stores a JSON string in config.layouter. Prefer a direct
       // dashboard on subsequent reads so edits always supersede older fields.
       const config = raw['config'];
-      const body: unknown = raw['dashboard'] ?? raw['elements'] ?? raw['layouter']
-        ?? (record(config) ? config['layouter'] ?? config['dashboard'] ?? config['elements'] : undefined);
+      const body = [raw['dashboard'], raw['elements'], raw['layouter']].find(hasLayoutValue)
+        ?? (record(config) ? [config['layouter'], config['dashboard'], config['elements']].find(hasLayoutValue) : undefined);
       // A config.layouter wrapper can supply the skin while the nested panel
       // only supplies widget settings. Explicit inner choices always win.
       const outer = document['config'];

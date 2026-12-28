@@ -15,6 +15,7 @@ export interface Layouter2Widget {
   // ngOnDestroy;
 }
 
+// Offer only addable widgets. Keep map defaults and styles below for existing layouts.
 export let widgetList = [
   { name: '文字', icon: 'fa-light fa-font', type: 'tex' },
   { name: '按键', icon: 'fa-light fa-circle-dot', type: 'btn' },
@@ -24,7 +25,6 @@ export let widgetList = [
   { name: '摇杆', icon: 'fal fa-gamepad', type: 'joy' },
   { name: '调试', icon: 'fa-light fa-terminal', type: 'deb' },
   { name: '图表', icon: 'fa-light fa-chart-line', type: 'cha' },
-  { name: '地图', icon: 'fa-light fa-map-location-dot', type: 'map' },
   // { name: '选项卡', icon: 'fa-light fa-table-columns', type: 'tab' },
   { name: '视频', icon: 'fal fa-camera-retro', type: 'vid' },
   { name: '输入框', icon: 'fal fa-keyboard', type: 'inp' },

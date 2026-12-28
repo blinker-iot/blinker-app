@@ -2,7 +2,9 @@ import { BehaviorSubject, Subject } from 'rxjs';
 import { DeviceUicPage } from './device-uic.page';
 import { BlinkerDevice } from '../../../core/model/device.model';
 import { DeviceUiSnapshot } from '../../../core/device-v2/device-ui.port';
+import { DeviceV2EndpointKind, DeviceV2ValueType } from '../../../core/protocol/device-v2/types';
 import { capabilityTiles } from './interface-draft';
+import { validateWorkflowProposal } from './interface-workflow';
 
 const snapshot: DeviceUiSnapshot = {
   manifestAccepted: true, manifestFingerprint: 'a'.repeat(64), manifestRevision: 1, stateRevision: 1, stateFresh: true,
@@ -107,6 +109,30 @@ describe('interface studio workflow', () => {
     page.prompt = '开关在上面'; await page.generate(); expect(page.canApply).toBe(true); expect(page.tiles).toHaveLength(1);
 
     generate.mockRejectedValueOnce(new Error()); await page.generate(); expect(page.tiles).toHaveLength(1); expect(page.generated).toBe(true);
+  });
+
+  it.each([
+    { title: 'temperature', alias: undefined, expected: '温度' },
+    { title: 'temperature', alias: '棚内温度', expected: '棚内温度' },
+    { title: '温室温度', alias: '棚内温度', expected: '温室温度' },
+  ])('previews a combined AI reading as $expected without rewriting the proposal', async ({ title, alias, expected }) => {
+    const kind = DeviceV2EndpointKind.Property, type = DeviceV2ValueType.Float32;
+    const temperature = { ...snapshot.endpoints[1], manifestKind: kind, manifestType: type };
+    const humidity = { ...temperature, id: 3, key: 'humidity', value: 52, unit: '%' };
+    const readings = { ...snapshot, endpoints: [temperature, humidity] };
+    if (alias) device.displayMetadata = { logicalDeviceId: device.deviceName, name: '大棚', revision: 1,
+      capabilities: [{ key: temperature.key, kind, type, displayName: alias }] };
+    state.next(readings);
+    await select('ai');
+    const [primary, extra] = page.sourceTiles;
+    generate.mockResolvedValueOnce(validateWorkflowProposal({ summary: '温湿度', widgets: [
+      { id: primary.id, type: 'value', variant: 'number', title, width: 4, appearance: 'default', extras: [extra.id] },
+    ] }, page.sourceTiles, readings, 'natural'));
+    await page.generate();
+    expect(page.panelCards).toMatchObject([{ widget: { title: expected }, extras: [{ field: { key: 'humidity' }, value: 52 }] }]);
+    await page.apply();
+    expect(saveLayout).toHaveBeenCalledOnce();
+    expect(saveLayout.mock.calls[0][1].widgets).toMatchObject([{ title, endpointKey: 'temperature', extraKeys: ['humidity'] }]);
   });
 
   it('can generate from an accepted manifest while the device connection is still pending', async () => {
@@ -247,6 +273,71 @@ describe('interface studio workflow', () => {
     await page.generate();
     expect(page.tiles).toEqual(original); expect(page.generated).toBe(true); expect(page.error).toContain('未完成');
     await page.generate(); expect(page.error).toBe(''); expect(page.canApply).toBe(true);
+  });
+
+  it.each([
+    { change: 'unit', patch: { unit: 'K' } },
+    { change: 'minimum', patch: { minimum: -20 } },
+    { change: 'maximum', patch: { maximum: 100 } },
+    { change: 'step', patch: { step: 0.5 } },
+    { change: 'notification support', patch: { notifies: false } },
+  ])('discards a late preview when only the $change changes under the same manifest fingerprint', async ({ patch }) => {
+    await select('ai');
+    const proposal = { summary: '旧参数', tiles: page.sourceTiles.slice() };
+    let finish!: (value: unknown) => void;
+    generate.mockReturnValueOnce(new Promise(resolve => { finish = resolve; }));
+    const request = page.generate();
+    const options = generate.mock.lastCall![3];
+    state.next({ ...snapshot, endpoints: [snapshot.endpoints[0], { ...snapshot.endpoints[1], ...patch }] });
+    expect(options.signal.aborted).toBe(true);
+    options.onPreview(proposal);
+    finish(proposal);
+    await request;
+    expect(page.generating).toBe(false);
+    expect(page.generated).toBe(false);
+    expect(page.summary).toBe('');
+    expect(page.canApply).toBe(false);
+    await page.apply();
+    expect(saveLayout).not.toHaveBeenCalled();
+    expect(generate).toHaveBeenCalledOnce();
+  });
+
+  it.each(['choices', 'maxLength'])('rechecks a completed draft after an in-place %s edit without another State', async change => {
+    const mode = { ...snapshot.endpoints[1], key: 'mode', valueType: 'text' as const,
+      value: 'low', writable: true, choices: ['low', 'high'], maxLength: 12, unit: undefined };
+    state.next({ ...snapshot, endpoints: [snapshot.endpoints[0], mode] });
+    await select('ai');
+    generate.mockResolvedValueOnce({ summary: '模式', tiles: page.sourceTiles });
+    await page.generate();
+    expect(page.canApply).toBe(true);
+    if (change === 'choices') mode.choices[1] = 'auto';
+    else mode.maxLength = 8;
+    expect(page.canApply).toBe(false);
+    await page.apply();
+    expect(page.generated).toBe(false);
+    expect(saveLayout).not.toHaveBeenCalled();
+  });
+
+  it('keeps a pending result across live values, equivalent choices and hidden field changes', async () => {
+    const mode = { ...snapshot.endpoints[1], key: 'mode', valueType: 'text' as const,
+      value: 'low', writable: true, choices: ['low', 'high'], unit: undefined };
+    device.config.hiddenEndpointKeys = ['temperature'];
+    state.next({ ...snapshot, endpoints: [mode, { ...snapshot.endpoints[1], id: 3 }] });
+    await select('ai');
+    let finish!: (value: unknown) => void;
+    generate.mockReturnValueOnce(new Promise(resolve => { finish = resolve; }));
+    const proposal = { summary: '模式', tiles: page.sourceTiles };
+    const request = page.generate();
+    const options = generate.mock.lastCall![3];
+    state.next({ ...snapshot, endpoints: [
+      { ...mode, choices: [...mode.choices], value: 'high', telemetryMinimumIntervalMs: 5000 },
+      { ...snapshot.endpoints[1], id: 3, unit: 'K' },
+    ] });
+    finish(proposal);
+    await request;
+    expect(options.signal.aborted).toBe(false);
+    expect(page.tiles[0].value).toBe('high');
+    expect(page.canApply).toBe(true);
   });
 
   it('aborts generation when the device manifest changes', async () => {

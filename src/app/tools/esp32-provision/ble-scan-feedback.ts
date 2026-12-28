@@ -1,5 +1,5 @@
 export type BleScanPhase = 'permissions' | 'ownership' | 'native-start' | 'discovery' | 'native-stop';
-export type BleScanOutcome = 'enter' | 'ok' | 'first-result' | 'completed' | 'stopped' | 'cancelled' | 'failure';
+export type BleScanOutcome = 'enter' | 'ok' | 'first-result' | 'completed' | 'stopped' | 'cancelled' | 'deadline' | 'failure';
 export interface BleScanTiming {
   readonly run: number;
   readonly phase: BleScanPhase;
@@ -56,9 +56,9 @@ export class BleScanFeedback {
     this.phaseStarted = this.now();
     this.record('enter');
   }
-  advance(phase: BleScanPhase): void {
+  advance(phase: BleScanPhase, previous: 'ok' | 'deadline' | 'cancelled' = 'ok'): void {
     if (!this.active) return;
-    this.record('ok');
+    this.record(previous);
     this.phase = phase;
     this.phaseStarted = this.now();
     this.record('enter');

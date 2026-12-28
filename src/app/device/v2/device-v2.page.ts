@@ -1,5 +1,7 @@
 import { Inject } from '@angular/core';
+import { environment } from 'src/environments/environment';
 import { LegacyDeviceThemeService } from '../../core/services/legacy-device-theme.service';
+import { ThemeLinkService } from '../../core/services/theme-link';
 import type { NativeOriginalContext, OriginalLayoutContext } from '../imported-layout/original-draft';
 import { SessionLayoutPreviews } from './session-layout-previews';
 import { readDevicePanelMode } from '../device-panel-mode';
@@ -7,9 +9,10 @@ import { formatValue, numericDraft } from './widgets/widget-kit';
 import { DeviceConsoleService, cloudConsole, consoleLayout, consoleWriteConflict, installConsole, installedConsoleRevision, canEditConsole } from '../../core/services/device-console.service';
 import { DEVICE_CONSOLE_HOST, DeviceConsoleHost } from '../../core/device-v2/console-host';
 import { CustomPanelFrameComponent } from '../custom-panel/custom-panel-frame.component';
+import type { ChartLookup } from '../imported-layout/original-history';
 import { EndpointHistory } from '../../core/device-v2/endpoint-history';
 import { ClientTimingTrace, clientTimings, clientTimingFailureCode, clientTimingSummary } from '../../core/device-v2/client-timings';
-import { Bbp2ErrorCode, DeviceV2CommandOutcomeUnknownError, DeviceV2RouteError, DeviceV2ValueType } from '../../core/protocol/device-v2';
+import { Bbp2ErrorCode, DeviceV2CommandOutcomeUnknownError, DeviceV2EndpointKind, DeviceV2RouteError, DeviceV2ValueType } from '../../core/protocol/device-v2';
 import { visiblePageWidgets } from '../../core/device-v2/page-layout';
 import { generateAutomaticPageLayout } from '../../core/device-v2/automatic-page-layout';
 import { PageLayoutPanelComponent, type PanelCard, type PanelAction } from './panel/page-layout-panel';
@@ -179,16 +182,27 @@ export class DeviceV2Page implements OnInit, OnChanges, OnDestroy {
   panelEditSession?: EmbeddedPanelSession;
   get panelRevision(): number { return this.storedLayout?.revision ?? 0; }
 
-  beginPanelEdit(): boolean {
-    if (this.showOriginal && this.originalEditor) {
-      if (this.legacyRecord?.previewOnly || !this.canEdit || this.device.config.canEditConsole === false) return false;
-      this.originalEditor.edit();
-      return true;
-    }
+  get panelEditReady(): boolean {
     if (this.customMode || !this.canEdit || this.device.config.canEditConsole === false
       || !this.panelLayoutReady || !this.layout || !this.snapshot.manifestAccepted || this.pending.size || this.layoutStale || this.layoutError) return false;
     if (cloudConsole(this.device) && (this.consoleRevision === undefined || this.consoleSession !== this.host.sessionVersion
       || this.consoleDevice !== this.device || this.consoleConflict)) return false;
+    return true;
+  }
+
+  beginPanelEdit(): boolean {
+    if (this.openingOriginal) return false;
+    if (this.showOriginal) {
+      // The first-device wizard can switch themes and request edit in the
+      // same turn. Materialize the conditional child before using ViewChild.
+      // Never open the modern editor while the original canvas is selected.
+      if (this.destroyed || this.legacyRecord?.previewOnly || !this.canEdit || this.device.config.canEditConsole === false) return false;
+      if (!this.originalEditor) this.changeDetector.detectChanges();
+      if (!this.originalEditor || !this.showOriginal || this.savedCanvasReadOnly) return false;
+      this.originalEditor.edit();
+      return true;
+    }
+    if (!this.panelEditReady || !this.layout) return false;
     this.panelEditSession = { device: this.device, document: this.layout,
       snapshot: this.snapshot, record: this.storedLayout ?? null, consoleRevision: this.consoleRevision };
     this.releaseTelemetry();
@@ -237,14 +251,41 @@ export class DeviceV2Page implements OnInit, OnChanges, OnDestroy {
 
   legacyRecord?: LegacyImportRecord;
   private linkedSession?: number;
+  private openingLayout?: { title: string; modern: boolean };
+  get openingOriginal(): string | undefined {
+    if (!this.openingLayout || this.openingLayout.modern) return undefined;
+    if (this.host.authenticated && this.host.sessionVersion === this.linkedSession
+      && !this.device.config.isShared && !this.device.config.isPreview && !this.device.config.disabled
+      && !this.customMode && !this.snapshot.accessInvalidated && !this.editingOriginal) return this.openingLayout.title;
+    return undefined;
+  }
   private savedCanvas?: LegacyImportRecord;
   hasOriginal = false;
   creatingOriginal = false;
   useModern = false;
   editingOriginal = false;
+  protected pendingOriginal?: LegacyImportRecord;
+
+  protected onOriginalEditingChange(editing: boolean): void {
+    this.editingOriginal = editing;
+    if (!editing && this.pendingOriginal) {
+      this.installLinkedLayout(this.host.authenticated && this.linkedSession === this.host.sessionVersion
+        ? this.pendingOriginal : undefined);
+    }
+  }
+
+  private installLinkedLayout(record?: LegacyImportRecord): void {
+    this.pendingOriginal = undefined;
+    this.legacyRecord = record;
+    this.editingOriginal = false;
+    this.hasOriginal = !!readOriginalDocument(record?.snapshot.layout);
+    this.restoreOriginalTheme();
+    this.requestRender();
+  }
+
   private nativeOriginal?: NativeOriginalContext;
   private get nativeOriginalAllowed(): boolean {
-    return !this.legacyRecord && !!this.logicalDeviceId && this.host.authenticated && !this.customMode
+    return !this.legacyRecord && !this.openingLayout && !!this.logicalDeviceId && this.host.authenticated && !this.customMode
       && !this.device.config.isShared && !this.device.config.isPreview && !this.device.config.disabled
       && !this.snapshot.accessInvalidated && this.canEdit && this.device.config.canEditConsole !== false;
   }
@@ -285,20 +326,33 @@ export class DeviceV2Page implements OnInit, OnChanges, OnDestroy {
       && (this.hasOriginal || this.canOpenBlankOriginal || this.canViewSavedCanvas);
   }
   get originalThemeSelected(): boolean { return this.originalThemeAvailable && !this.useModern; }
-  selectOriginalTheme(): boolean {
-    if (!this.originalThemeAvailable || this.panelEditSession || this.editingOriginal) return false;
-    this.creatingOriginal = !this.hasOriginal;
-    this.useModern = false;
-    const saved = this.legacyRecord ? this.legacyThemes?.save(this.legacyRecord, 'legacy') ?? false
-      : this.legacyThemes?.saveNative(this.logicalDeviceId, 'legacy') ?? false;
-    this.requestRender(); return saved;
+  get canLinkHomeTheme(): boolean {
+    if (!this.host.authenticated || this.historySession !== this.host.sessionVersion || this.snapshot.accessInvalidated
+      || this.device.config.isShared !== false || this.device.config.isPreview || this.device.config.disabled
+      || this.customMode || this.panelEditSession || this.editingOriginal || this.openingLayout) return false;
+    if (this.legacyRecord && (this.linkedSession !== this.host.sessionVersion || !this.mayEditLinkedDevice)) return false;
+    return this.device.config.canEditConsole !== false && !!this.themeLink?.enabled();
   }
-  selectModernTheme(): boolean {
-    if (!this.originalThemeAvailable || this.panelEditSession || this.editingOriginal) return false;
-    this.useModern = true;
-    const saved = this.legacyRecord ? this.legacyThemes?.save(this.legacyRecord, 'modern') ?? false
-      : this.legacyThemes?.saveNative(this.logicalDeviceId, 'modern') ?? false;
-    this.requestRender(); return saved;
+  selectOriginalTheme(): boolean {
+    return this.chooseTheme('legacy', true);
+  }
+  selectModernTheme(syncHome = true): boolean {
+    // The outer device picker supplies the exact modern palette itself.
+    return this.chooseTheme('modern', syncHome);
+  }
+  private chooseTheme(mode: 'legacy' | 'modern', syncHome: boolean): boolean {
+    if (!this.originalThemeAvailable || this.panelEditSession || this.editingOriginal
+      || this.historySession !== this.host.sessionVersion) return false;
+    const linked = this.canLinkHomeTheme;
+    const saved = linked
+      ? !syncHome || this.themeLink!.selectDevice(mode === 'legacy' ? 'legacy' : this.layoutTheme ?? 'natural')
+      : this.legacyRecord ? this.legacyThemes?.save(this.legacyRecord, mode) ?? false
+        : this.legacyThemes?.saveNative(this.logicalDeviceId, mode) ?? false;
+    if (linked && !saved) return false;
+    this.useModern = mode === 'modern';
+    this.creatingOriginal = !this.useModern && !this.hasOriginal;
+    this.requestRender();
+    return saved;
   }
   private get mayEditLinkedDevice(): boolean {
     const record = this.legacyRecord;
@@ -415,7 +469,7 @@ export class DeviceV2Page implements OnInit, OnChanges, OnDestroy {
   private waitingTimer?: ReturnType<typeof setTimeout>;
   private slowConnection = false;
   private consoleRevision?: number;
-  private previewFallback?: 'last' | 'automatic';
+  private previewFallback?: 'opening' | 'last' | 'automatic';
   private consoleConflict = false;
   private consoleSession?: number;
   private consoleDevice?: BlinkerDevice;
@@ -449,6 +503,26 @@ export class DeviceV2Page implements OnInit, OnChanges, OnDestroy {
   get timingJson(): string { return clientTimings.json('control'); }
   get timingText(): string { return clientTimingSummary('control'); }
   private history?: EndpointHistory;
+  private historySession?: number;
+  readonly originalChart: ChartLookup = key => {
+    const { config } = this.device;
+    const fingerprint = this.snapshot.manifestFingerprint;
+    if (!key || !this.logicalDeviceId || this.destroyed || !this.pageVisible || !this.appActive
+      || !this.host.authenticated || this.historySession !== this.host.sessionVersion
+      || !this.history || this.snapshot.accessInvalidated || !this.snapshot.manifestAccepted || !fingerprint
+      || config.isPreview || config.disabled || config.hiddenEndpointKeys?.includes(key)
+      || this.legacyRecord?.previewOnly || this.legacyRecord?.snapshot.disabled || this.savedCanvasReadOnly) return;
+    const matching = this.snapshot.endpoints.filter(endpoint => endpoint.key === key);
+    const field = matching[0];
+    if (matching.length !== 1 || !field.readable || field.role !== 'property'
+      || (field.valueType !== 'number' && field.valueType !== 'integer')) return;
+    const type = field.manifestType;
+    const archive = config.mode === 'bbp2' && !config.isShared && field.manifestKind === 0
+      && type !== undefined && type >= 1 && type <= 4 && /^[0-9a-f]{64}$/.test(fingerprint)
+      ? { id: this.logicalDeviceId, fingerprint, type } : undefined;
+    return { scope: JSON.stringify([this.logicalDeviceId, this.historySession, fingerprint, field.id]),
+      points: this.history.points(key), unit: field.unit, archive };
+  };
   private readonly drafts = new Map<string, string>();
   readonly fieldErrors = new Map<string, string>();
   private endpointsByKey = new Map<string, DeviceUiEndpoint>();
@@ -465,6 +539,7 @@ export class DeviceV2Page implements OnInit, OnChanges, OnDestroy {
     private readonly previews?: SessionLayoutPreviews,
     private readonly legacyImports?: LegacyImportService,
     private readonly legacyThemes?: LegacyDeviceThemeService,
+    private readonly themeLink?: ThemeLinkService,
   ) {}
 
   ngOnInit(): void {
@@ -582,6 +657,20 @@ export class DeviceV2Page implements OnInit, OnChanges, OnDestroy {
     return this.endpointsByKey.get(widget.endpointKey);
   }
 
+  // The cloud broker moves the reserved text alarm to the owner's inbox.
+  // Other events (including a boolean named alarm) use page-local history.
+  private offersAlarmInbox(field: DeviceUiEndpoint): boolean {
+    const config = this.device.config;
+    return field.key === 'alarm' && field.role === 'event' && field.valueType === 'text'
+      && field.manifestKind === DeviceV2EndpointKind.Event && field.manifestType === DeviceV2ValueType.Text
+      && environment.deployment.messages && config.mode === 'bbp2' && this.device.cloudEnabled === true
+      && !config.isShared && !config.isPreview && !config.disabled && !this.customMode && !this.panelEditSession
+      && !this.legacyRecord?.previewOnly && !this.legacyRecord?.snapshot.disabled && !this.savedCanvasReadOnly
+      && !!this.logicalDeviceId && this.host.authenticated && this.historySession === this.host.sessionVersion
+      && this.pageVisible && this.appActive && !this.destroyed
+      && this.snapshot.manifestAccepted && !this.snapshot.accessInvalidated;
+  }
+
   get panelCards(): PanelCard[] {
     const widgets = this.widgets;
     return widgets.flatMap(widget => {
@@ -596,11 +685,13 @@ export class DeviceV2Page implements OnInit, OnChanges, OnDestroy {
         if (widget !== owner) error = '';
       }
 
+      const alarmInbox = !!field && this.offersAlarmInbox(field);
       return field ? [{ widget: { ...widget, title: this.fieldTitle(widget, field) }, field,
+        ...(alarmInbox ? { alarmInbox } : {}),
         value: this.value(field), extras: this.extras(widget),
         history: this.history?.points(field.key),
         display: this.display(field), draft: this.draft(field), error,
-        disabled: !this.readOnly && (this.pending.has(field.key) || !this.canControl || !this.allowedEndpoint(field)),
+        disabled: !alarmInbox && !this.readOnly && (this.pending.has(field.key) || !this.canControl || !this.allowedEndpoint(field)),
         controlScope: this.controlScope, controlAvailable: this.canControl && this.allowedEndpoint(field) }] : [];
     });
   }
@@ -709,7 +800,9 @@ export class DeviceV2Page implements OnInit, OnChanges, OnDestroy {
   get offlineHint(): string {
     if (this.snapshot.accessInvalidated) return '请返回设备列表，检查登录状态和设备访问权限。';
     if (this.error && !['设备同步失败', '已保存的设备能力读取失败', CONSOLE_SYNC_ERROR, READY_TIMEOUT_MESSAGE].includes(this.error)) return this.error;
-    if (this.showingSavedPanel && this.previewFallback === 'last') return '正在显示上次同步的布局，仅供查看。';
+    if (this.showingSavedPanel && (this.previewFallback === 'opening' || this.previewFallback === 'last')) {
+      return '正在显示上次同步的布局，仅供查看。';
+    }
     if (this.showingSavedPanel && this.previewFallback === 'automatic') return '未能同步布局，暂用默认布局，仅供查看。';
     if (this.showingSavedPanel) return this.readOnly
       ? '当前面板仅供查看，设备状态可能已变化。'
@@ -897,6 +990,17 @@ export class DeviceV2Page implements OnInit, OnChanges, OnDestroy {
     }
   }
 
+  private clearOriginal(): void {
+    this.originalRead = undefined;
+    this.openingLayout = undefined;
+    this.legacyRecord = undefined;
+    this.pendingOriginal = undefined;
+    this.savedCanvas = undefined;
+    this.linkedSession = undefined;
+    this.hasOriginal = this.creatingOriginal = this.editingOriginal = false;
+    this.nativeOriginal = undefined;
+  }
+
   private bindDevice(): void {
     const nextId = this.device?.deviceName || this.device?.id || '';
 
@@ -914,6 +1018,7 @@ export class DeviceV2Page implements OnInit, OnChanges, OnDestroy {
     this.bleAdapterEnabled = null;
     this.logicalDeviceId = nextId;
     this.history = nextId ? new EndpointHistory() : undefined;
+    this.historySession = nextId ? this.host.sessionVersion : undefined;
     this.accountState = 'idle';
     this.activeTransport = 'cloud';
     this.snapshot = emptySnapshot();
@@ -953,33 +1058,57 @@ export class DeviceV2Page implements OnInit, OnChanges, OnDestroy {
     this.deviceSubscriptions = new Subscription();
     this.cloudAccountReady = undefined;
 
-    this.originalRead = undefined;
-    this.legacyRecord = undefined;
-    this.savedCanvas = undefined;
-    this.linkedSession = undefined;
-    this.hasOriginal = this.creatingOriginal = this.editingOriginal = false;
-    this.nativeOriginal = undefined;
+    this.clearOriginal();
     this.useModern = this.legacyThemes?.readNative(nextId) !== 'legacy';
     this.creatingOriginal = !this.useModern;
     if (!nextId) return;
+    if (this.previews && cloudConsole(this.device)) {
+      // A session can end before the pending console GET settles. Token renewal
+      // in the same session is not an account change.
+      this.deviceSubscriptions.add(this.host.sessionChanges?.subscribe(() => {
+        if ((this.previewFallback === 'opening' || this.previewFallback === 'last')
+          && (!this.host.authenticated || this.historySession !== this.host.sessionVersion)) {
+          this.applySnapshot({ ...emptySnapshot(), accessInvalidated: true });
+        }
+      }));
+    }
     if (this.host.authenticated && !this.device.config.isShared && this.legacyImports) {
       const session = this.host.sessionVersion;
       this.linkedSession = session;
-      this.deviceSubscriptions.add(this.legacyImports.linkedLayout(nextId).subscribe(record => {
-        const next = session === this.host.sessionVersion ? record : undefined;
+      this.deviceSubscriptions.add(this.legacyImports.linkedLayout(nextId, summary => {
+        // The directory can supply a title but never an editable board.
+        if (session !== this.host.sessionVersion || this.snapshot.accessInvalidated) return;
+        this.openingLayout = { title: summary.snapshot.displayName || this.device.config.customName || '旧设备',
+          modern: this.legacyThemes?.read(summary) === 'modern' };
+        this.requestRender();
+      }).subscribe(record => {
+        if (this.openingLayout) {
+          this.openingLayout = undefined;
+          this.requestRender();
+        }
+        const next = this.host.authenticated && session === this.host.sessionVersion && !this.snapshot.accessInvalidated
+          ? record : undefined;
         // Unrelated directory refreshes must not retire an in-progress native edit.
         if (!next && !this.legacyRecord) return;
         if (next && next.sourceCollection === this.legacyRecord?.sourceCollection
           && next.sourceId === this.legacyRecord.sourceId && next.logicalDeviceId === this.legacyRecord.logicalDeviceId
-          && (this.hasOriginal || (!hasLegacyLayout(next) && !hasLegacyLayout(this.legacyRecord)))
           && next.previewOnly === this.legacyRecord.previewOnly
-          && JSON.stringify(next.snapshot.layout) === JSON.stringify(this.legacyRecord.snapshot.layout)
-          && next.snapshot.disabled === this.legacyRecord.snapshot.disabled) return;
-        this.legacyRecord = next;
-        this.editingOriginal = false;
-        this.hasOriginal = !!readOriginalDocument(next?.snapshot.layout);
-        this.restoreOriginalTheme();
-        this.requestRender();
+          && !!next.snapshot.disabled === !!this.legacyRecord.snapshot.disabled) {
+          if ((this.hasOriginal || (!hasLegacyLayout(next) && !hasLegacyLayout(this.legacyRecord)))
+            && JSON.stringify(next.snapshot.layout) === JSON.stringify(this.legacyRecord.snapshot.layout)) {
+            // The latest detail may also have reverted to the editor's baseline.
+            if (this.pendingOriginal) { this.pendingOriginal = undefined; this.requestRender(); }
+            return;
+          }
+          // Replacing the record resets the editor. Hold only the newest detail
+          // for this live binding, never a revocation, preview or reassignment.
+          if (this.editingOriginal && this.mayEditLinkedDevice) {
+            this.pendingOriginal = next;
+            this.requestRender();
+            return;
+          }
+        }
+        this.installLinkedLayout(next);
       }));
     }
 
@@ -1071,6 +1200,7 @@ export class DeviceV2Page implements OnInit, OnChanges, OnDestroy {
       // Revocation is different from losing a connection. Purge stale content,
       // including custom HTML, editor drafts and in-flight layout requests.
       this.snapshot = snapshot;
+      this.clearOriginal();
       this.reconcileConsoleTimer();
       this.cancelSynchronization();
       this.cancelBleReconnect();
@@ -1102,6 +1232,10 @@ export class DeviceV2Page implements OnInit, OnChanges, OnDestroy {
       this.retireCommands();
       this.history?.reset();
     }
+    if (this.previewFallback === 'opening' && (!snapshot.manifestAccepted || !snapshot.manifestFingerprint)) {
+      this.previewFallback = undefined;
+      this.layout = undefined;
+    }
     if (!snapshot.manifestAccepted && this.layout) {
       // Keep the last verified panel visible while the connection resynchronizes.
       // Its fields remain read-only until a fresh manifest and state arrive.
@@ -1125,8 +1259,17 @@ export class DeviceV2Page implements OnInit, OnChanges, OnDestroy {
     }
 
     try {
-      const preview = this.previewFallback === 'last' && !snapshot.stateFresh
-        ? this.previews?.display(this.device, this.host, snapshot) : undefined;
+      // Only an already verified, same-session owner layout may appear before
+      // the first GET. Persistent drawings still require a temporary failure.
+      let preview: PageLayout | undefined;
+      if (!snapshot.stateFresh && !this.panelLayoutReady && !this.storedLayout) {
+        if (this.previewFallback === 'last') {
+          preview = this.previews?.display(this.device, this.host, snapshot);
+        } else if (this.previewFallback !== 'automatic' && cloudConsole(this.device)) {
+          preview = this.previews?.read(this.device, this.host, snapshot)?.layout;
+          if (preview) this.previewFallback = 'opening';
+        }
+      }
       if (preview) {
         this.layout = preview;
       } else if (this.storedLayout?.layout.widgets.length) {
@@ -1135,6 +1278,7 @@ export class DeviceV2Page implements OnInit, OnChanges, OnDestroy {
           : migratePageLayout(this.storedLayout.layout, snapshot);
       } else {
         if (this.previewFallback === 'last') this.previewFallback = 'automatic';
+        else if (this.previewFallback === 'opening') this.previewFallback = undefined;
         this.layout = {
           ...generateAutomaticPageLayout(snapshot, this.storedLayout?.layout.style ?? 'natural',
             this.device.config.hiddenEndpointKeys),
@@ -1228,7 +1372,7 @@ export class DeviceV2Page implements OnInit, OnChanges, OnDestroy {
       ? this.previews?.display(this.device, this.host, this.snapshot) : undefined;
     if (saved) {
       this.layout = saved;
-    } else if (this.previewFallback === 'last') {
+    } else if (this.previewFallback === 'last' || this.previewFallback === 'opening') {
       this.layout = generateAutomaticPageLayout(this.snapshot, 'natural', this.device.config.hiddenEndpointKeys);
     }
     this.previewFallback = saved ? 'last' : 'automatic';

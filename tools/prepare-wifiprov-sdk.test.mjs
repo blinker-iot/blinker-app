@@ -17,15 +17,19 @@ const tree = 'b1ab35850843341e620284fc5a79f1471ee27c9c';
 
 test('both source handoffs include every patch required for the documented developer setup', () => {
   const { tooling } = JSON.parse(readFileSync(new URL('./access-source-files.json', import.meta.url), 'utf8'));
-  for (const id of ['8cc0af3-e7154fa', 'e7154fa-03ae281', '03ae281-0f08aeb']) {
+  for (const id of ['8cc0af3-e7154fa', 'e7154fa-03ae281', '03ae281-0f08aeb', '0f08aeb-963cab1']) {
     const file = 'docs/patches/capacitor-wifiprov-' + id + '.patch';
     assert.ok(APP_FILES.includes(file) && tooling.includes(file), file);
   }
 });
 
-test('a fresh plugin uses all three App patches in order and checks each tree before continuing', () => {
+test('a fresh plugin uses all four App patches in order and checks each tree before continuing', () => {
   const plugin = path.join(parent, 'capacitor-wifiprov');
-  const trees = ['d9beeffcc255333702b56ee30d661dcdccc175aa', '18ce070df2e9b5bac9970945d965c1c64f6993c6', pluginTree];
+  const trees = [
+    'd9beeffcc255333702b56ee30d661dcdccc175aa', '18ce070df2e9b5bac9970945d965c1c64f6993c6',
+    '728e17189c3b2031c848611a77f269ad127c4733', '467422e816e43f20fa59710199de74b9e29b76d3',
+  ];
+  assert.equal(pluginTree, trees.at(-1));
   const calls = [];
   const io = {
     lstatSync: () => undefined, mkdirSync: name => assert.equal(name, plugin),
@@ -40,11 +44,11 @@ test('a fresh plugin uses all three App patches in order and checks each tree be
     }
     if (args[0] === 'write-tree') return trees.shift();
   };
-  assert.match(prepareWifiProvPlugin({ io, run }), /三份补丁/);
+  assert.match(prepareWifiProvPlugin({ io, run }), /四份补丁/);
   assert.deepEqual(calls, [
     ['clone', '-c', 'core.autocrlf=false', '--no-checkout', 'https://github.com/i3water/capacitor-wifiprov.git', '.'],
     ['checkout', '--detach', pluginBase],
-    ...Array(3).fill([['apply', '--check', '--index', '-'], ['apply', '--index', '-'], ['write-tree']]).flat(),
+    ...Array(4).fill([['apply', '--check', '--index', '-'], ['apply', '--index', '-'], ['write-tree']]).flat(),
   ]);
   calls.length = 0;
   assert.throws(() => prepareWifiProvPlugin({ io, run }), /Git 树/);
@@ -52,6 +56,15 @@ test('a fresh plugin uses all three App patches in order and checks each tree be
   io.readFileSync = () => 'changed';
   assert.throws(() => prepareWifiProvPlugin({ io, run }), /补丁/);
   assert.equal(calls.length, 5);
+});
+
+test('rejects a changed SSID patch before reserving the plugin directory or invoking Git', () => {
+  const io = {
+    lstatSync: () => undefined,
+    mkdirSync: () => assert.fail('reserved plugin directory'),
+    readFileSync: name => readFileSync(name, 'utf8') + (name.pathname.endsWith('0f08aeb-963cab1.patch') ? 'changed' : ''),
+  };
+  assert.throws(() => prepareWifiProvPlugin({ io, run: () => assert.fail('invoked Git') }), /0f08aeb-963cab1 校验失败/);
 });
 
 test('never writes to an existing or concurrently created plugin, including dirty sources', () => {

@@ -1,10 +1,12 @@
+import { observePictures, loaded } from './original-picture.testing';
 import { TestBed } from '@angular/core/testing';
 import { DataService } from '../../core/services/data.service';
 import { ImportedLayoutComponent } from './imported-layout';
 import { originalDraftKey } from './original-draft';
 import { OriginalBackgroundPickerComponent } from './original-background-picker.component';
-import { OriginalLayoutPasteComponent } from './original-layout-paste.component';
+import { OriginalLayoutPasteComponent, pastedCells } from './original-layout-paste.component';
 import { parseOriginalLayoutPaste } from './original-layout-paste';
+import { OriginalTileComponent } from './original-tile';
 
 const pasted = { dashboard: [
   { type: 'btn', key: 'new-button', t0: '<img src=x onerror=alert(1)>', x: 0, y: 0, cols: 2, rows: 2, lstyle: 0, mode: 0 },
@@ -28,6 +30,34 @@ describe('original layout paste preview and confirmation', () => {
     return { fixture, root, confirmed, input, click };
   }
 
+  it('uses dark captions on a pasted canvas until its bundled backdrop loads, and never fetches a custom URL', async () => {
+    const t = await mount();
+    const setImage = (img: string) => {
+      t.fixture.componentRef.setInput('skin', { background: { img, isFull: true } });
+      t.fixture.detectChanges();
+    };
+    setImage('assets/img/bg/f1.jpg');
+    t.input(JSON.stringify(pasted));
+    t.click('.parse-paste');
+    const ink = () => t.root.querySelector<HTMLElement>('app-original-board')!.style.getPropertyValue('--plain-caption-ink');
+    const first = t.root.querySelector<HTMLImageElement>('.layout-backdrop')!;
+    expect(ink()).toBe('#333');
+    loaded(first);
+    t.fixture.detectChanges();
+    expect(ink()).toBe('');
+    setImage('assets/img/bg/f2.jpg');
+    const second = t.root.querySelector<HTMLImageElement>('.layout-backdrop')!;
+    expect(second).not.toBe(first);
+    second.dispatchEvent(new Event('error'));
+    t.fixture.detectChanges();
+    expect(ink()).toBe('#333');
+    expect(second.style.visibility).toBe('hidden');
+    setImage('https://images.example.invalid/ignored.jpg');
+    expect(t.root.querySelector('.layout-backdrop')).toBeNull();
+    expect(ink()).toBe('#333');
+    expect(t.confirmed).not.toHaveBeenCalled();
+  });
+
   it('parses and previews escaped data without saving, then confirms at most once and retains JSON', async () => {
     const t = await mount();
     t.input(JSON.stringify(pasted)); t.click('.parse-paste');
@@ -46,6 +76,60 @@ describe('original layout paste preview and confirmation', () => {
     expect(localStorage.length).toBe(0);
   });
 
+  it('draws a read-only ZIPSON board using the exact editor projection and discards it on cancel', async () => {
+    const t = await mount();
+    const layout = '{¨dashboard¨|{¨type¨¨tex¨¨key¨¨temp¨¨t0¨¨当前温度¨¨cols¨Í¨rows¨Ê´x´É´y´É}÷}';
+    t.input(layout); t.click('.parse-paste');
+    const board = t.root.querySelector('.paste-canvas app-original-board')!;
+    expect(board.hasAttribute('inert')).toBe(true);
+    expect(board.querySelector('gridster-item')).not.toBeNull();
+    expect(board.querySelector('.original-handle')).toBeNull();
+    const preview = t.fixture.componentInstance.previewCells;
+    expect(preview).toEqual(pastedCells(parseOriginalLayoutPaste(layout)));
+    expect(preview[0].grid).toMatchObject({ x: 0, y: 0, cols: 4, rows: 1 });
+    preview[0].grid.x = 3;
+    expect(t.fixture.componentInstance.candidate?.document.dashboard[0].x).toBe(0);
+    t.click('.cancel-paste');
+    expect(t.root.querySelector('.paste-canvas')).toBeNull();
+    expect(t.fixture.componentInstance.previewCells).toEqual([]);
+    expect(t.confirmed).not.toHaveBeenCalled();
+    expect(t.fixture.componentInstance.source).toBe(layout);
+    expect(localStorage.length).toBe(0);
+  });
+
+  it('excludes old data, external artwork and command payloads before drawing, and clears on the first edit', async () => {
+    const t = await mount();
+    const image = 'https://example.invalid/picture.jpg';
+    t.fixture.componentRef.setInput('skin', { background: { img: image, isFull: true } });
+    t.input(JSON.stringify({ config: { background: { img: image } }, dashboard: [
+      { type: 'img', key: 'photo', list: [{ url: image }], cols: 4, rows: 2, x: 0, y: 0 },
+      { ...pasted.dashboard[0], x: 4, state: true, val: 127, cmd: 'old-command' },
+    ] }));
+    t.click('.parse-paste');
+    const preview = t.root.querySelector<HTMLElement>('.paste-canvas')!;
+    expect(preview.querySelector('img[src^="http"]')).toBeNull();
+    expect(JSON.stringify(t.fixture.componentInstance.previewCells)).not.toContain(image);
+    expect(t.fixture.componentInstance.previewCells[1].widget).not.toHaveProperty('val');
+    expect(t.fixture.componentInstance.previewCells[1].widget).not.toHaveProperty('cmd');
+    expect(t.fixture.componentInstance.previewCells[1].widget).not.toHaveProperty('state');
+    t.input('changed');
+    expect(t.root.querySelector('.paste-canvas')).toBeNull();
+    expect(t.root.querySelector('.confirm-paste')).toBeNull();
+    expect(t.confirmed).not.toHaveBeenCalled();
+  });
+
+  it('warns before clearing a board and retains the draft until explicit confirmation', async () => {
+    const t = await mount();
+    t.input('[]'); t.click('.parse-paste');
+    expect(t.root.querySelector('.paste-canvas')).toBeNull();
+    expect(t.root.querySelector('.paste-warning')?.textContent).toContain('清空组件草稿');
+    expect(t.root.querySelector('.confirm-paste')?.textContent).toContain('确认清空');
+    expect(t.confirmed).not.toHaveBeenCalled();
+    t.click('.confirm-paste');
+    expect(t.confirmed).toHaveBeenCalledOnce();
+    expect(t.confirmed.mock.calls[0][0].document.dashboard).toEqual([]);
+  });
+
   it('keeps the decoded JSON when cancelling, without emitting a replacement', async () => {
     const t = await mount(); t.input(JSON.stringify(pasted)); t.click('.parse-paste'); t.click('.cancel-paste');
     expect(t.confirmed).not.toHaveBeenCalled();
@@ -58,13 +142,41 @@ describe('original layout paste preview and confirmation', () => {
     t.input('{broken');
     expect(t.root.querySelector('.confirm-paste')).toBeNull();
     t.click('.parse-paste');
-    expect(t.root.querySelector('[role="alert"]')!.textContent).toContain('未更改');
+    expect(t.root.querySelector('[role="alert"]')!.textContent).toBe('无法解析这份布局，原资料及当前草稿未更改。');
     expect(t.root.textContent).toContain('上次解析结果');
     expect(t.confirmed).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    [{ type: 'cha', series: Array(4).fill({ key: 'temp' }) }, '最多支持 3 条曲线'],
+    [{ type: 'img', list: Array(6).fill({ url: '' }) }, '最多支持 5 张图片'],
+    [{ type: 'img', img: 'private-value' }, '默认图片编号应为 0 到 4 的整数'],
+  ] as const)('explains slot limits next to the untouched input and allows correction: %s', async (widget, hint) => {
+    const t = await mount();
+    t.input(JSON.stringify(pasted)); t.click('.parse-paste');
+    const source = JSON.stringify([...pasted.dashboard, widget]);
+    t.input(source); t.click('.parse-paste');
+    const input = t.root.querySelector<HTMLTextAreaElement>('.paste-source')!;
+    const warning = input.closest('label')!.nextElementSibling!;
+    expect(warning.getAttribute('role')).toBe('alert');
+    expect(warning.textContent).toContain('第 2 个组件');
+    expect(warning.textContent).toContain(hint);
+    expect(warning.textContent).toContain('已保留粘贴原文，当前草稿未更改');
+    expect(warning.textContent).not.toContain('private-value');
+    expect(input.value).toBe(source);
+    expect(input.getAttribute('aria-invalid')).toBe('true');
+    expect(t.root.querySelector('.confirm-paste')).toBeNull();
+    expect(t.confirmed).not.toHaveBeenCalled();
+    t.input(JSON.stringify(pasted));
+    expect(t.root.querySelector('[role="alert"]')).toBeNull();
+    expect(input.hasAttribute('aria-invalid')).toBe(false);
+    t.click('.parse-paste'); t.click('.confirm-paste');
+    expect(t.confirmed).toHaveBeenCalledOnce();
   });
 });
 
 describe('paste into the real original layout draft', () => {
+  afterEach(() => { vi.unstubAllGlobals(); });
   afterEach(() => { localStorage.clear(); TestBed.resetTestingModule(); });
 
   function fixture() {
@@ -93,6 +205,56 @@ describe('paste into the real original layout draft', () => {
     f.page.edit(); f.page.applyPastedLayout(preview); f.page.save();
     expect(f.create().cells[0].widget).toMatchObject({ key: 'new-button', t0: pasted.dashboard[0].t0 });
     expect(JSON.stringify(f.record)).toBe(original);
+  });
+
+  it('leaves a ZIPSON switch reading in the source only and shows the live switch when available', () => {
+    const f = fixture();
+    const paste = parseOriginalLayoutPaste('|{¨type¨¨btn¨¨key¨¨pump¨¨mode¨Ê¨t0¨¨关¨¨t1¨¨开¨¨swi¨¨on¨}÷');
+    const assertSwitch = (page: ImportedLayoutComponent) => {
+      const tile = new OriginalTileComponent();
+      tile.widget = page.cells[0].widget;
+      tile.ngDoCheck();
+      expect(tile.display).toMatchObject({ t0: '关', swi: 'off', mode: 1 });
+      tile.value = true;
+      tile.ngDoCheck();
+      expect(tile.display).toMatchObject({ t0: '开', swi: 'on' });
+    };
+    f.page.edit();
+    f.page.applyPastedLayout(paste);
+    assertSwitch(f.page);
+    f.page.save();
+    assertSwitch(f.page);
+    assertSwitch(f.create());
+    expect(JSON.parse(paste.json)[0].swi).toBe('on');
+    expect(paste.document.dashboard[0]['swi']).toBe('on');
+  });
+
+  it('projects JSON display settings consistently without old readings, preserving chart and image slots', () => {
+    const f = fixture();
+    const paste = parseOriginalLayoutPaste(JSON.stringify([
+      { type: 'ran', key: 'fan', val: 23, min: 5, max: 70, step: 2, rt: '1' },
+      { type: 'num', key: 'temp', value: 27, unit: '°C', rt: false },
+      { type: 'col', key: 'lamp', brightness: 60, val: '#123456', clr: '#abcdef' },
+      { type: 'cha', series: [null, { key: 'temp', label: '温度', color: '#aa3344' }] },
+      { type: 'img', img: '1', list: [{ url: '' }, { url: 'assets/img/bg/2.jpg' }] },
+    ]));
+    f.page.edit();
+    f.page.applyPastedLayout(paste);
+    const widgets = f.page.cells.map(c => c.widget);
+    expect(widgets[0]).not.toHaveProperty('val');
+    expect(widgets[1]).not.toHaveProperty('value');
+    expect(widgets[2]).not.toHaveProperty('brightness');
+    expect(widgets[2]).not.toHaveProperty('val');
+    expect(widgets).toMatchObject([
+      { key: 'fan', min: 5, max: 70, step: 2, rt: true },
+      { key: 'temp', uni: '°C', rt: false },
+      { key: 'lamp', clr: '#abcdef' },
+      { key1: 'temp', t1: '温度', clr1: '#aa3344' },
+      { img: 1, list: [{ url: '' }, { url: 'assets/img/bg/2.jpg' }] },
+    ]);
+    f.page.save();
+    expect(f.page.cells.map(c => c.widget)).toEqual(widgets);
+    expect(f.create().cells.map(c => c.widget)).toEqual(widgets);
   });
 
   it('keeps Zipson captions, icons, colours and a chosen background after confirming, saving and reopening', () => {
@@ -124,6 +286,7 @@ describe('paste into the real original layout draft', () => {
     const f = fixture();
     const paste = new OriginalLayoutPasteComponent();
     paste.confirmed.subscribe(candidate => f.page.applyPastedLayout(candidate));
+    const images = observePictures();
     const openPicture = () => {
       f.page.openBackground();
       const picker = new OriginalBackgroundPickerComponent();
@@ -137,6 +300,7 @@ describe('paste into the real original layout draft', () => {
     const first = openPicture();
     first.custom('https://example.com/garden.jpg');
     first.confirm();
+    loaded(images[0]);
     const chosen = f.page.skin;
     expect(chosen.background.img).toBe('https://example.com/garden.jpg');
     paste.change('{¨config¨{¨background¨{¨img¨¨https://example.com/from-file.jpg¨}}¨dashboard¨|{¨type¨¨tex¨¨key¨¨mode¨¨tex¨¨工作模式¨}÷}');
@@ -151,6 +315,7 @@ describe('paste into the real original layout draft', () => {
     const second = openPicture();
     second.custom('https://example.com/preview.jpg');
     second.applyCustom();
+    loaded(images[1]);
     expect(f.page.skin.background.img).toBe('https://example.com/preview.jpg');
     second.cancel();
     expect(f.page.skin).toEqual(chosen);

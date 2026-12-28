@@ -43,6 +43,11 @@ export function editorFields(widget: OriginalWidget, bindings: boolean) {
       fields.push(heading, number('size', '文本1字号', 8, 72), text('t1', '显示文本2'), icon(), color('文本1颜色'));
       extra.push(choice('align', '文本对齐', [['left', '左'], ['center', '中'], ['right', '右']], 'left'));
       break;
+    case 'sli':
+      fields.push(heading, choice('dir', '滑块方向', [['x', '横向'], ['y', '纵向']], 'x'),
+        number('min', '最小值'), number('max', '最大值'), color('滑动条颜色'),
+        note('此旧版滑块仅显示读数，不能控制设备。'));
+      break;
     case 'ran':
     case 'num':
       fields.push(heading);
@@ -89,7 +94,7 @@ export function editorFields(widget: OriginalWidget, bindings: boolean) {
       fields.push(choice('inputMode', '输入方式', [['text', '文字'], ['number', '数字']], 'text'));
       if (widget['inputMode'] === 'number') {
         fields.push(heading, number('min', '最小值'), number('max', '最大值'), number('step', '步长', 0));
-      }
+      } else fields.push(text('t0', '提示文字'));
       break;
     case 'tim':
       fields.push(note('该组件没有提供可设置的参数'));

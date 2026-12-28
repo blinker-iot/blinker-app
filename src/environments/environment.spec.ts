@@ -33,7 +33,7 @@ describe('build-time device communication profiles', () => {
   });
   it('opens existing Direct access, automation and Task routes in beta without changing ordinary profiles', () => {
     expect(cloudBeta).toEqual({ ...production, deployment: {
-      ...cloudBetaCapabilities, tasks: true, automation: true, directAccess: true,
+      ...cloudBetaCapabilities, tasks: true, automation: true, directAccess: true, directedSharing: true, consoleLinks: true,
     } });
     expect(Object.isFrozen(cloudBetaCapabilities)).toBe(true);
     expect(cloudBeta.gatewayBaseUrl).toBe('https://iot.yiyu.pro');

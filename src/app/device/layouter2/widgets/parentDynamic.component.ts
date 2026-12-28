@@ -9,7 +9,6 @@ import { WidgetColorComponent } from './widget-color/widget-color';
 import { WidgetDebugComponent } from './widget-debug/widget-debug';
 import { WidgetJoystickComponent } from './widget-joystick/widget-joystick';
 import { WidgetChartComponent } from './widget-chart/widget-chart';
-import { WidgetMapComponent } from './widget-map/widget-map.component';
 import { WidgetTabComponent } from './widget-tab/widget-tab.component';
 import { WidgetInputComponent } from './widget-input/widget-input';
 import { WidgetVideoComponent } from './widget-video/widget-video';
@@ -31,7 +30,6 @@ import { Layouter2EditTapDirective } from './edit-tap.directive';
     WidgetDebugComponent,
     WidgetJoystickComponent,
     WidgetChartComponent,
-    WidgetMapComponent,
     WidgetTabComponent,
     WidgetInputComponent,
     WidgetVideoComponent,

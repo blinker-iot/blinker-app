@@ -89,6 +89,13 @@ ion-content {
   min-width: 0;
   flex: 1;
 
+  .account-contact {
+    display: block;
+    font-size: .875rem;
+    color: var(--blinker-text-secondary);
+    overflow-wrap: anywhere;
+  }
+
   .name {
     overflow-wrap: anywhere;
     font-size: 1.25rem;

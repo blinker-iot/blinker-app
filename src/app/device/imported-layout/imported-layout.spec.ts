@@ -1,3 +1,4 @@
+import { observePictures, loaded } from './original-picture.testing';
 import { TestBed } from '@angular/core/testing';
 import { Subject } from 'rxjs';
 import { AlertController } from '@ionic/angular';
@@ -13,6 +14,7 @@ import { ImportedLayoutComponent } from './imported-layout';
 import { acceptsOriginalCommand, originalField } from './original-binding';
 import { entriesOf, originalDraftKey, storeOriginalDraft } from './original-draft';
 import { parseOriginalLayoutPaste } from './original-layout-paste';
+import { encodeOriginalZipson } from './original-ai-export';
 import { originalRange } from './original-range';
 import { originalAiArrangement, originalAiTiles } from './original-ai-layout';
 import { OriginalAiStudioComponent } from './original-ai-studio.component';
@@ -75,7 +77,7 @@ describe('original Blinker document editing and safe endpoint binding', () => {
     expect(page.canDeactivate()).toBe(true); expect(alerts.create).toHaveBeenCalledTimes(2);
     page.ngOnDestroy();
   });
-  afterEach(() => { localStorage.clear(); TestBed.resetTestingModule(); });
+  afterEach(() => { vi.unstubAllGlobals(); localStorage.clear(); TestBed.resetTestingModule(); });
 
   it.each([{ min: null, max: null }, { min: undefined, max: null }, { min: null, max: undefined }])(
     'saves the previewed read-only gauge scale when clearing inherited bounds %o', bounds => {
@@ -281,6 +283,372 @@ describe('original Blinker document editing and safe endpoint binding', () => {
     return { data, record, view, root, board, send, generate, key, click, enterEditor };
   }
 
+  it('keeps an edited caption mounted but isolates duplicate keys, replacements and cancelled drafts', async () => {
+    const { root, view, board, enterEditor, click, send } = await mountPasteEditor();
+    const tiles = () => Array.from(root.querySelectorAll('gridster-item'));
+    try {
+      enterEditor();
+      const original = tiles()[0];
+      const handle = original.querySelector<HTMLButtonElement>('.original-handle')!;
+      const old = board.cells[0];
+      click('.original-handle');
+      const title = root.querySelector<HTMLInputElement>('.properties input[name=title]')!;
+      title.value = '新的温度';
+      title.dispatchEvent(new Event('input'));
+      view.detectChanges();
+      click('.properties .apply-widget');
+      expect(board.cells[0]).not.toBe(old);
+      expect(board.cells[0].widget['t0']).toBe('新的温度');
+      expect(tiles()[0]).toBe(original);
+      expect(original.textContent).toContain('新的温度');
+      click('.original-handle');
+      expect(board.selected).toBe(board.cells[0]);
+      click('.properties .back');
+
+      const source = root.querySelector<HTMLTextAreaElement>('.draft-paste .paste-source')!;
+      source.value = JSON.stringify([0, 4].map(x => ({
+        type: 'tex', key: 'old', t0: '位置' + x, x, y: 0, cols: 4, rows: 1,
+      })));
+      source.dispatchEvent(new Event('input'));
+      view.detectChanges();
+      click('.parse-paste');
+      click('.confirm-paste');
+      const [first, second] = tiles();
+      expect(first).not.toBe(original);
+      expect(first.textContent).toContain('位置0');
+      expect(second.textContent).toContain('位置4');
+      click('.original-handle');
+      click('.properties .delete');
+      expect(tiles()[0]).toBe(second);
+      click('.cancel-layout');
+      expect(tiles()[0]).not.toBe(second);
+      expect(tiles()[0].textContent).toContain('旧版温度');
+      handle.click();
+      expect(board.selected).toBeUndefined();
+      expect(send).not.toHaveBeenCalled();
+    } finally { view.destroy(); }
+  });
+
+  it('opens the original settings and prefilled ZIPSON, saves once, and returns without committing later input', async () => {
+    const { click, board, root, view, key, record, send, generate } = await mountPasteEditor();
+    const sample = '{¨config¨{¨background¨{¨img¨¨assets/img/headerbg.jpg¨¨isFull¨»}}¨dashboard¨|{¨type¨¨tex¨¨key¨¨temp¨¨t0¨¨当前温度¨¨cols¨Í¨rows¨Ê´x´É´y´É}÷}';
+    const open = () => {
+      click('.open-config');
+      expect(root.querySelector('.legacy-settings h2')!.textContent).toBe('温室配置导出');
+      expect(root.querySelectorAll('.ieconfig textarea, .ieconfig button')).toHaveLength(2);
+      return root.querySelector<HTMLTextAreaElement>('.configzone')!;
+    };
+    const type = (el: HTMLTextAreaElement, value: string) => {
+      el.value = value;
+      el.dispatchEvent(new Event('input'));
+      view.detectChanges();
+    };
+    try {
+      click('.more');
+      const summary = root.querySelector('.legacy-settings .original-summary')!;
+      expect(summary.textContent).toContain('温室');
+      expect(summary.querySelector('img')?.getAttribute('src')).toMatch(/^img\/legacy-import\/devices\/[\w-]+\.png$/);
+      expect(summary.textContent).not.toContain(record.sourceId);
+      const box = open();
+      expect(root.querySelector('.original-summary')).toBeNull();
+      expect(root.querySelector('.device-box app-original-board')).toBeNull();
+      expect(parseOriginalLayoutPaste(box.value).document.dashboard[0].key).toBe('old');
+      click('.btn40');
+      expect(localStorage.getItem(key)).toBeNull();
+      type(box, '{bad');
+      click('.btn40');
+      expect(root.querySelector('.ieconfig [role=alert]')).toBeTruthy();
+      expect(box.value).toBe('{bad');
+      expect(localStorage.getItem(key)).toBeNull();
+      // The repeated dashboard key is a Zipson reference to the first one.
+      type(box, '{¨dashboard¨|{¨type¨¨tex¨¨key¨´a´}÷ß0|÷}');
+      click('.btn40');
+      expect(root.querySelector('.ieconfig [role=alert]')).toBeTruthy();
+      expect(localStorage.getItem(key)).toBeNull();
+      expect(board.cells[0].widget.key).toBe('old');
+      type(box, sample);
+      click('.btn40');
+      expect(root.querySelector('.ieconfig [role=status]')?.textContent).toContain('已更新');
+      const saved = localStorage.getItem(key)!;
+      expect(saved).toContain('当前温度');
+      expect(board.skin.background).toEqual({ img: 'assets/img/headerbg.jpg', isFull: true });
+      expect(board.editing).toBe(false);
+      expect(record.snapshot.layout.data.dashboard[0].key).toBe('old');
+      type(box, '[]');
+      click('.menu-dismiss');
+      expect(parseOriginalLayoutPaste(open().value).document.dashboard[0].key).toBe('temp');
+      expect(localStorage.getItem(key)).toBe(saved);
+      click('.menu-dismiss');
+      click('.menu-dismiss');
+      expect(board.cells[0].widget.key).toBe('temp');
+      expect(root.querySelector('.device-box app-original-board')).toBeTruthy();
+      click('.quick-edit');
+      expect(board.editing).toBe(true);
+      click('.cancel-layout');
+      expect(send).not.toHaveBeenCalled();
+      expect(generate).not.toHaveBeenCalled();
+    } finally { view.destroy(); localStorage.removeItem(key); }
+  });
+
+  it('offers a direct ZIPSON settings import picture only on request, without publishing its URL', async () => {
+    const { click, board, root, view, key, enterEditor, data, send } = await mountPasteEditor();
+    const images = observePictures();
+    const img = 'https://garden.example.invalid/p.jpg?private=direct';
+    try {
+      click('.more');
+      click('.open-config');
+      board.configPage!.source = encodeOriginalZipson({
+        config: { background: { img, isFull: true } },
+        dashboard: [{ type: 'tex', key: 'temp', t0: '温度' }],
+      });
+      click('.btn40');
+      expect(board.configPage!.message).toContain('使用原背景');
+      expect(localStorage.getItem(key)).not.toContain('private');
+      click('.menu-dismiss');
+      click('.menu-dismiss');
+      expect(root.querySelector('.device-bg img')).toBeNull();
+      enterEditor();
+      click('.edit-background');
+      expect(root.querySelector('.original-picture bdi')?.textContent).toBe('garden.example.invalid');
+      expect(root.querySelector('.popup')?.textContent).not.toContain('private=direct');
+      click('.use-original');
+      expect(images).toHaveLength(0);
+      click('.preview-original');
+      expect(images[0].src).toBe(img);
+      loaded(images[0]);
+      view.detectChanges();
+      click('.popup .actions button:last-child');
+      expect(localStorage.getItem(key)).not.toContain('private');
+      click('.save-layout');
+      expect(board.skin.background.img).toBe(img);
+      click('.more');
+      click('.open-config');
+      const source = board.configPage!.source;
+      expect(source).not.toContain('garden.example');
+      board.configPage!.source = source.replace('温度', '气温');
+      click('.btn40');
+      expect(board.cells[0].widget['t0']).toBe('气温');
+      expect(board.skin.background.img).toBe(img);
+      expect(localStorage.getItem(key)).toContain('private=direct');
+      expect(board.configPage!.source).not.toContain('private=direct');
+      data.sessionEpoch++;
+      data.authDataChanged.next();
+      view.detectChanges();
+      expect(board.configPage).toBeUndefined();
+      expect(send).not.toHaveBeenCalled();
+    } finally { view.destroy(); localStorage.removeItem(key); }
+  });
+
+  it('keeps a custom picture when editing the exported text, but still accepts a bundled replacement', async () => {
+    const { click, board, record, key, view, enterEditor } = await mountPasteEditor();
+    const img = 'https://garden.example.invalid/own.jpg?private=local';
+    try {
+      enterEditor();
+      board.skin = { headerColor: 'transparent', headerStyle: 'dark', background: { img, isFull: true } };
+      click('.save-layout');
+      click('.more');
+      click('.open-config');
+      expect(board.configPage!.source).not.toContain('private');
+      board.configPage!.source = board.configPage!.source.replace('old', 'temperature');
+      click('.btn40');
+      expect(board.cells[0].widget.key).toBe('temperature');
+      expect(board.skin.background.img).toBe(img);
+      view.componentRef.setInput('record', { ...record });
+      view.detectChanges();
+      expect(board.skin.background.img).toBe(img);
+      click('.more');
+      click('.open-config');
+      board.configPage!.source = '{"config":{"background":{"img":"assets/img/bg/3.jpg"}},"dashboard":[]}';
+      click('.btn40');
+      expect(board.skin.background.img).toBe('assets/img/bg/3.jpg');
+      expect(localStorage.getItem(key)).not.toContain('private');
+    } finally { view.destroy(); localStorage.removeItem(key); }
+  });
+
+  it('retires a direct picture offer on replacement, record change or lost ownership', async () => {
+    const { click, board, record, root, key, view, enterEditor } = await mountPasteEditor();
+    const images = observePictures();
+    const apply = () => {
+      click('.more');
+      click('.open-config');
+      board.configPage!.source = '{"config":{"background":{"img":"https://old.example.invalid/p.jpg"}},"dashboard":[]}';
+      click('.btn40');
+      click('.menu-dismiss');
+      click('.menu-dismiss');
+    };
+    try {
+      for (const transition of ['updated', 'record', 'permission']) {
+        apply();
+        if (transition === 'updated') {
+          click('.more');
+          click('.open-config');
+          board.configPage!.source = '[]';
+          click('.btn40');
+          click('.menu-dismiss');
+          click('.menu-dismiss');
+        } else if (transition === 'record') {
+          view.componentRef.setInput('record', { ...record });
+          view.detectChanges();
+        } else {
+          view.componentRef.setInput('shared', true);
+          view.detectChanges();
+          view.componentRef.setInput('shared', false);
+          view.detectChanges();
+        }
+        enterEditor();
+        click('.edit-background');
+        expect(root.querySelector('.original-picture')).toBeNull();
+        click('.popup .actions button:first-child');
+        click('.cancel-layout');
+      }
+      expect(images).toHaveLength(0);
+    } finally { view.destroy(); localStorage.removeItem(key); }
+  });
+
+  it('does not overwrite a concurrent layout, or expose config on shared, disabled or stale accounts', async () => {
+    const { click, board, root, view, key, data } = await mountPasteEditor();
+    try {
+      click('.more');
+      click('.open-config');
+      const stale = board.configPage!;
+      localStorage.setItem(key, 'another tab');
+      stale.source = '[]';
+      click('.btn40');
+      expect(stale.error).toContain('未覆盖');
+      expect(board.cells[0].widget.key).toBe('old');
+      expect(localStorage.getItem(key)).toBe('another tab');
+      view.componentRef.setInput('shared', true);
+      view.detectChanges();
+      expect(board.configPage).toBeUndefined();
+      click('.more');
+      expect(root.querySelector('.open-config, .configzone, .quick-edit')).toBeNull();
+      view.componentRef.setInput('shared', false);
+      view.detectChanges();
+      click('.open-config');
+      data.sessionEpoch++;
+      data.authDataChanged.next();
+      view.detectChanges();
+      expect(root.querySelector('.configzone, .quick-edit')).toBeNull();
+      board.updateConfig();
+      expect(localStorage.getItem(key)).toBe('another tab');
+    } finally { view.destroy(); localStorage.removeItem(key); }
+  });
+
+  it('keeps a saved picture intact if the screen cannot display it and isolates late events on replacement and cancel', async () => {
+    const { view, root, board, record, enterEditor, click, key, send } = await mountPasteEditor();
+    const img = 'https://images.example.invalid/garden.jpg?expires=fixture';
+    const picture = () => root.querySelector<HTMLImageElement>('.device-bg img')!;
+    const expectPicture = (shown: boolean) => {
+      expect(root.querySelector('.device-page')!.classList.contains('image-ready')).toBe(shown);
+      expect(picture().style.visibility).toBe(shown ? '' : 'hidden');
+      const canvas = root.querySelector<HTMLElement>('app-original-board')!;
+      expect(canvas.style.getPropertyValue('--plain-caption-ink')).toBe(shown ? '' : '#333');
+    };
+    enterEditor();
+    board.openBackground();
+    board.finishBackground({ ...board.skin, headerStyle: 'dark', background: { img, isFull: true } });
+    view.detectChanges();
+    click('.save-layout');
+    const saved = localStorage.getItem(key);
+    expect(saved).toContain(img);
+    view.componentRef.setInput('record', { ...record });
+    view.detectChanges();
+    const old = picture();
+    expect(old.getAttribute('referrerpolicy')).toBe('no-referrer');
+    expectPicture(false);
+    old.dispatchEvent(new Event('error'));
+    view.detectChanges();
+    expectPicture(false);
+    expect(board.skin.background.img).toBe(img);
+
+    enterEditor();
+    click('.edit-background');
+    click('.popup [aria-label="顶部背景 1"]');
+    const preview = picture();
+    expect(preview).not.toBe(old);
+    loaded(old);
+    view.detectChanges();
+    expectPicture(false);
+    loaded(preview);
+    view.detectChanges();
+    expectPicture(true);
+    old.dispatchEvent(new Event('error'));
+    view.detectChanges();
+    expectPicture(true);
+
+    click('.popup .actions button:first-child');
+    const restored = picture();
+    expect(restored).not.toBe(preview);
+    expect(restored.getAttribute('src')).toBe(img);
+    expectPicture(false);
+    loaded(restored);
+    preview.dispatchEvent(new Event('error'));
+    view.detectChanges();
+    expectPicture(true);
+    click('.cancel-layout');
+    expect(picture()).toBe(restored);
+    expect(localStorage.getItem(key)).toBe(saved);
+    expect(send).not.toHaveBeenCalled();
+    view.destroy();
+  });
+
+  it('retains an existing map placeholder on save but does not offer new maps', async () => {
+    const { view, root, board, record, enterEditor, click, key } = await mountPasteEditor();
+    const map = { type: 'map', key: 'site', t0: '旧位置', x: 0, y: 0, cols: 8, rows: 4, lstyle: 0 };
+    const original = { ...record, snapshot: { ...record.snapshot, layout: {
+      format: 'layouter', data: { dashboard: [map] },
+    } } };
+    view.componentRef.setInput('record', original);
+    view.detectChanges();
+    expect(root.querySelector('.placeholder')?.textContent).toContain('地图 · 暂不支持预览');
+    expect(root.querySelector('widget-map, app-location-map')).toBeNull();
+    enterEditor();
+    expect(board.palette.some(item => item.type === 'map')).toBe(false);
+    expect(board.palette.some(item => item.type === 'btn')).toBe(true);
+    board.add('map');
+    expect(board.form).toBeFalsy();
+    click('.save-layout');
+    expect(localStorage.getItem(key)).not.toBeNull();
+    view.componentRef.setInput('record', { ...original });
+    view.detectChanges();
+    expect(board.cells.map(item => item.widget)).toEqual([map]);
+    view.destroy();
+  });
+
+  it.each([false, true])('reviews a reopened ZIPSON preview before saving, even without retyping (empty=%s)', async empty => {
+    const { view, root, board, key, click, enterEditor, send } = await mountPasteEditor();
+    try {
+      enterEditor();
+      const details = root.querySelector<HTMLDetailsElement>('.draft-paste details')!;
+      details.open = true;
+      const source = details.querySelector<HTMLTextAreaElement>('.paste-source')!;
+      source.value = encodeOriginalZipson({ dashboard: empty ? [] : [
+        { type: 'tex', key: 'temp', t0: '原温度', x: 0, y: 0, cols: 4, rows: 1 },
+      ] });
+      source.dispatchEvent(new Event('input'));
+      view.detectChanges();
+      click('.parse-paste');
+      click('.confirm-paste');
+      expect(board.cells).toHaveLength(empty ? 0 : 1);
+      if (!empty) board.cells[0].widget['t0'] = '修改后';
+      click('.parse-paste');
+      expect(details.querySelector('.confirm-paste')).not.toBeNull();
+      details.open = false;
+      click('.save-layout');
+      expect(board.editing).toBe(true);
+      expect(localStorage.getItem(key)).toBeNull();
+      expect(details.open).toBe(true);
+      expect(details.querySelector('.discard-paste')).not.toBeNull();
+      click('.cancel-paste');
+      expect(details.querySelector('.discard-paste')).toBeNull();
+      click('.save-layout');
+      expect(board.editing).toBe(false);
+      expect(localStorage.getItem(key)).not.toBeNull();
+      if (!empty) expect(board.cells[0].widget['t0']).toBe('修改后');
+      expect(send).not.toHaveBeenCalled();
+    } finally { view.destroy(); localStorage.removeItem(key); }
+  });
+
   it.each(['confirm', 'discard'])('keeps unsaved paste input on Save until the user chooses to %s', async choice => {
     const { record, view, root, board, send, key, click, enterEditor } = await mountPasteEditor();
     enterEditor();
@@ -327,6 +695,82 @@ describe('original Blinker document editing and safe endpoint binding', () => {
     view.destroy();
   });
 
+  it.each(['synced', 'pasted'])('loads the %s original HTTPS image only after explicit preview and saves separately', async mode => {
+    const { view, root, board, record, key, click, enterEditor, send } = await mountPasteEditor();
+    const images = observePictures();
+    const img = 'https://images.example.invalid/old-photo.jpg?private=sample';
+    const config = { headerStyle: 'light', background: { img, isFull: true } };
+    const layout = { format: 'layouter', data: { ...record.snapshot.layout.data, config } };
+    const original = mode === 'synced' ? { ...record, snapshot: { ...record.snapshot, layout } } : record;
+    view.componentRef.setInput('record', original);
+    view.detectChanges();
+    const picture = () => root.querySelector<HTMLImageElement>('.device-bg img');
+    const address = () => root.querySelector<HTMLInputElement>('.image-address input')!;
+    expect(picture()).toBeNull();
+    enterEditor();
+    if (mode === 'pasted') board.applyPastedLayout(parseOriginalLayoutPaste(JSON.stringify(layout.data)));
+    click('.edit-background');
+    expect(root.querySelector('.original-picture bdi')?.textContent).toBe('images.example.invalid');
+    expect(root.querySelector('.popup')?.textContent).not.toContain('private=sample');
+    expect(address().value).toBe('');
+    const typed = 'https://images.example.invalid/my-own.jpg';
+    address().value = typed;
+    address().dispatchEvent(new Event('input'));
+    click('.use-original');
+    expect(picture()).toBeNull();
+    expect(root.querySelector('.image-address')).toBeNull();
+    expect(root.querySelector<HTMLButtonElement>('.popup .actions button:last-child')?.disabled).toBe(true);
+    click('.skip-original');
+    expect(address().value).toBe(typed);
+    expect(picture()).toBeNull();
+    click('.use-original');
+    expect(images).toHaveLength(0);
+    click('.preview-original');
+    expect(picture()).toBeNull();
+    expect(images[0].src).toBe(img);
+    loaded(images[0]);
+    view.detectChanges();
+    expect(picture()?.getAttribute('src')).toBe(img);
+    expect(picture()?.getAttribute('referrerpolicy')).toBe('no-referrer');
+    expect(address().value).toBe('');
+    expect(board.skin).toMatchObject(config);
+    click('.popup .actions button:first-child');
+    expect(picture()).toBeNull();
+    expect(localStorage.getItem(key)).toBeNull();
+    click('.edit-background');
+    click('.use-original');
+    click('.preview-original');
+    loaded(images[1]);
+    view.detectChanges();
+    click('.popup .actions button:last-child');
+    expect(localStorage.getItem(key)).toBeNull();
+    click('.save-layout');
+    view.componentRef.setInput('record', { ...original });
+    view.detectChanges();
+    expect(board.skin).toMatchObject(config);
+    enterEditor();
+    click('.edit-background');
+    expect(address().value).toBe('');
+    expect(root.querySelector('.popup')?.textContent).not.toContain('private=sample');
+    expect(send).not.toHaveBeenCalled();
+    view.destroy();
+  });
+
+  it('withdraws the original picture offer on account change without loading the image', async () => {
+    const { data, board, root, key, enterEditor, view, click } = await mountPasteEditor();
+    enterEditor();
+    board.applyPastedLayout(parseOriginalLayoutPaste('{"dashboard":[],"config":{"background":{"img":"https://images.example.invalid/p.jpg"}}}'));
+    click('.edit-background');
+    click('.use-original');
+    data.sessionEpoch++;
+    data.authDataChanged.next();
+    view.detectChanges();
+    expect(root.querySelector('.original-picture')).toBeNull();
+    expect(root.querySelector('.device-bg img')).toBeNull();
+    expect(localStorage.getItem(key)).toBeNull();
+    view.destroy();
+  });
+
   it('suspends a parsed ZIPSON draft while previewing a background and keeps both choices through a failed save', async () => {
     const { record, view, root, board, send, key, click, enterEditor } = await mountPasteEditor();
     enterEditor();
@@ -339,6 +783,7 @@ describe('original Blinker document editing and safe endpoint binding', () => {
     view.detectChanges();
     click('.draft-paste .parse-paste');
     const json = root.querySelector<HTMLTextAreaElement>('.draft-paste .parsed-json')!.value;
+    const images = observePictures();
     const custom = 'https://example.invalid/garden.jpg';
     const openBackground = () => {
       click('.edit-background');
@@ -352,6 +797,9 @@ describe('original Blinker document editing and safe endpoint binding', () => {
     click('.draft-paste .confirm-paste');
     expect(board.cells[0].widget.key).toBe('old');
     click('.custom-picture button');
+    expect(board.skin.background.img).toBe('');
+    loaded(images[0]);
+    view.detectChanges();
     expect(board.skin.background.img).toBe(custom);
     click('.popup .actions button:first-child');
     expect(board.skin.background.img).toBe('');
@@ -362,6 +810,10 @@ describe('original Blinker document editing and safe endpoint binding', () => {
     expect(board.cells[0].widget.key).toBe('temp');
     openBackground();
     click('.popup .actions button:last-child');
+    expect(root.querySelector('.popup')).not.toBeNull();
+    loaded(images[1]);
+    view.detectChanges();
+    expect(root.querySelector('.popup')).toBeNull();
     const write = vi.spyOn(localStorage, 'setItem').mockImplementationOnce(() => { throw Error('quota'); });
     try { click('.save-layout'); } finally { write.mockRestore(); }
     expect(board.editing).toBe(true);
@@ -701,6 +1153,20 @@ describe('original Blinker document editing and safe endpoint binding', () => {
     expect(pending.snapshot.layout).toEqual({ format: 'none' });
   });
 
+  it('never overlays an older source draft onto a read-only pending canvas with matching widget keys', () => {
+    const { page, data, record } = fixture();
+    const preview = { ...record, logicalDeviceId: null, previewOnly: true as const, pendingCanvasPreview: true as const,
+      snapshot: { ...record.snapshot, disabled: true } };
+    const entries = entriesOf(page.original!);
+    entries[0].widget['t0'] = '上次原布局';
+    storeOriginalDraft(originalDraftKey(preview, data.auth)!, page.original!, entries);
+    Object.assign(page, { record: preview, devicePage: true, editable: false });
+    page.ngOnChanges({ record: {} as any });
+    expect(page.cells[0].widget['t0']).toBe('电源');
+    page.edit();
+    expect(page.editing).toBe(false);
+  });
+
   it('keeps the pending copy when another page fills the linked canvas during migration', () => {
     const { page, data, record } = fixture();
     const linked = { ...record, snapshot: { displayName: '测试花园', layout: { format: 'none' } } };
@@ -752,6 +1218,95 @@ describe('original Blinker document editing and safe endpoint binding', () => {
     expect(page.canPasteFromInfo).toBe(false);
   });
 
+  async function mountNativeExample() {
+    const mounted = await mountPasteEditor();
+    const record = { kind: 'native-device' as const, logicalDeviceId: 'native-lamp',
+      snapshot: { displayName: '温室', layout: { format: 'none' as const } } };
+    const fields: DeviceUiEndpoint[] = [power, { ...power, id: 5, key: 'private' },
+      { ...power, id: 6, key: 'temperature', writable: false, valueType: 'number',
+        manifestType: DeviceV2ValueType.Float32, value: 21, unit: '°C' }];
+    const update = (changes: Record<string, unknown>) => {
+      for (const [name, value] of Object.entries(changes)) mounted.view.componentRef.setInput(name, value);
+      mounted.view.detectChanges();
+    };
+    update({ record, allowBlank: true, generationActive: true, generationScope: 'lamp-v1', liveManifest: true,
+      endpoints: fields, hiddenKeys: ['private'], controlEnabled: true, controlScope: 'active' });
+    return { ...mounted, record, update, key: originalDraftKey(record, mounted.data.auth)! };
+  }
+
+  it('loads real visible controls into a cancellable native example, saving only an explicit edit', async () => {
+    const { root, board, send, generate, click, key, record, update, enterEditor } = await mountNativeExample();
+    expect(root.querySelector('.use-example')?.textContent).toContain('使用示例');
+    click('.use-example');
+    expect(board.editing).toBe(true);
+    expect(board.hasUnsavedChanges).toBe(true);
+    expect(board.cells.map(c => c.widget)).toMatchObject([
+      { type: 'btn', mode: 1, key: 'power' }, { type: 'num', key: 'temperature' },
+    ]);
+    expect(board.cells[1].widget['uni']).toBeUndefined();
+    expect(root.querySelector('app-original-ai-studio')).toBeNull();
+    board.emit(board.cells[0], true);
+    expect(localStorage.getItem(key)).toBeNull();
+    click('.cancel-layout');
+    expect(board.cells).toEqual([]);
+    expect(localStorage.getItem(key)).toBeNull();
+    enterEditor();
+    click('.use-example');
+    board.select(board.cells[0]);
+    board.form!['t0'] = '补光';
+    board.apply();
+    click('.save-layout');
+    update({ record: { ...record } });
+    expect(board.cells[0].widget).toMatchObject({ key: 'power', t0: '补光' });
+    expect(board.customized).toBe(true);
+    expect(root.querySelector('.use-example')).toBeNull();
+    expect(send).not.toHaveBeenCalled();
+    expect(generate).not.toHaveBeenCalled();
+  });
+
+  it('leaves pending paste, cleared drafts and deliberately saved empty layouts alone', async () => {
+    const { root, board, click, key, record, update, enterEditor } = await mountNativeExample();
+    enterEditor();
+    const input = root.querySelector<HTMLTextAreaElement>('.paste-source')!;
+    input.value = '[{"type":"tex","key":"next"}]';
+    input.dispatchEvent(new Event('input'));
+    update({});
+    expect(root.querySelector('.use-example')).toBeNull();
+    board.useExample();
+    expect(board.cells).toEqual([]);
+    expect(input.value).toContain('next');
+    click('.cancel-layout');
+    click('.use-example');
+    click('nav .restore');
+    expect(board.cells).toEqual([]);
+    expect(root.querySelector('.use-example')).toBeNull();
+    click('.save-layout');
+    expect(localStorage.getItem(key)).not.toBeNull();
+    update({ record: { ...record } });
+    board.useExample();
+    expect(board.editing).toBe(false);
+    expect(board.cells).toEqual([]);
+    expect(root.querySelector('.use-example')).toBeNull();
+  });
+
+  it('rechecks the active owner, manifest and unambiguous visible bindings before applying a local example', async () => {
+    const { board, root, data, update } = await mountNativeExample();
+    for (const change of [{ liveManifest: false }, { generationActive: false }, { generationScope: '' },
+      { editable: false }, { hiddenKeys: ['power'] }, { endpoints: [power, { ...power }] },
+      { endpoints: [{ ...power, role: 'event' }] }]) {
+      update({ liveManifest: true, generationActive: true, generationScope: 'lamp-v1', editable: true,
+        hiddenKeys: [], endpoints: [power], ...change });
+      expect(root.querySelector('.use-example')).toBeNull();
+      board.useExample();
+      expect(board.editing).toBe(false);
+    }
+    update({ endpoints: [power] });
+    expect(root.querySelector('.use-example')).not.toBeNull();
+    data.sessionEpoch++;
+    board.useExample();
+    expect(board.editing).toBe(false);
+  });
+
   it('opens the actual studio on a linked empty layout and adopts visible capabilities without sending or saving', async () => {
     const data = { auth: { uuid: 'layout-owner', accessToken: 'fixture' }, sessionEpoch: 2 };
     const record = { sourceCollection: 'devices' as const, sourceId: 'b'.repeat(24), logicalDeviceId: 'lamp',
@@ -771,10 +1326,11 @@ describe('original Blinker document editing and safe endpoint binding', () => {
     const page = view.componentInstance;
     page.control.subscribe(send);
     for (const [name, value] of Object.entries({
-      record, devicePage: true, generationActive: true, generationScope: 'lamp-v1', allowBlank: true,
+      record, devicePage: true, generationActive: true, generationScope: 'lamp-v1', allowBlank: true, liveManifest: true,
       endpoints: [power, { ...power, id: 8, key: 'private' }], hiddenKeys: ['private'],
     })) view.componentRef.setInput(name, value);
     view.detectChanges();
+    expect(view.nativeElement.querySelector('.use-example')).toBeNull();
     view.nativeElement.querySelector('.generate-layout').click();
     view.detectChanges();
     const studio: OriginalAiStudioComponent = view.debugElement.query(By.directive(OriginalAiStudioComponent)).componentInstance;
@@ -810,6 +1366,24 @@ describe('original Blinker document editing and safe endpoint binding', () => {
     page.ngOnChanges({ record: {} as any });
     expect(page.original).toBeUndefined();
     expect(page.canGenerate).toBe(false);
+  });
+
+  it('adopts AI readouts with inherited units but saves subsequent editor overrides literally', () => {
+    const { page, create } = fixture();
+    const sensor: DeviceUiEndpoint = { ...power, key: 'temperature', valueType: 'number', writable: false,
+      manifestType: DeviceV2ValueType.Float32, value: 12, unit: '°C' };
+    const proposal = originalAiArrangement([sensor], originalAiTiles([sensor]));
+    Object.assign(page, { devicePage: true, generationActive: true, generationScope: 'lamp-v1', endpoints: [sensor] });
+    page.edit(); page.openStudio(); page.applyGenerated(page.studio!, proposal);
+    expect(proposal[0].widget['uni']).toBe('°C');
+    expect(page.cells[0].widget['uni']).toBeUndefined();
+    page.save();
+    const again = create();
+    expect(again.cells[0].widget['uni']).toBeUndefined();
+    again.edit();
+    again.cells[0].widget['uni'] = '°C';
+    again.save();
+    expect(create().cells[0].widget['uni']).toBe('°C');
   });
 
   it('keeps manual edits on studio close, ignores late adoption and restores the saved layout on editor cancel', () => {
@@ -974,6 +1548,51 @@ describe('original Blinker document editing and safe endpoint binding', () => {
     expect(stale.cells[0].widget['t0']).toBe('第一版');
     expect(localStorage.getItem(key)).toBe(latest);
     expect(create().cells[0].widget['t0']).toBe(action === 'delete' ? '电源' : '第二版');
+  });
+
+  it('protects an unmatched local paste and picture until the owner restores and saves in the same edit', () => {
+    const { page, record, data, create } = fixture();
+    const key = originalDraftKey(record, data.auth)!;
+    const paste = parseOriginalLayoutPaste(encodeOriginalZipson({
+      dashboard: [{ type: 'tex', key: 'local', t0: '本机标题' }],
+    }));
+    const skin = { headerColor: 'transparent', headerStyle: 'light',
+      background: { img: 'assets/img/bg/f1.jpg', isFull: true } } as const;
+    page.edit();
+    page.applyPastedLayout(paste);
+    page.openBackground();
+    page.finishBackground(skin);
+    page.save();
+    const saved = localStorage.getItem(key)!;
+    expect(create().skin).toEqual(skin);
+    record.snapshot.layout.data.dashboard[0].key = 'changed';
+    const next = create();
+    next.devicePage = true;
+    next.openSettings();
+    next.openConfig();
+    next.configPage!.source = '[]';
+    next.updateConfig();
+    expect(next.configPage!.error).toContain('恢复原版');
+    expect(localStorage.getItem(key)).toBe(saved);
+    next.edit();
+    next.restore();
+    next.cancel();
+    next.edit();
+    next.save();
+    expect(next.saveError).toContain('恢复原版');
+    expect(next.editing).toBe(true);
+    expect(localStorage.getItem(key)).toBe(saved);
+    record.snapshot.layout.data.dashboard[0].key = 'power';
+    const recovered = create();
+    expect(recovered.cells[0].widget['t0']).toBe('本机标题');
+    expect(recovered.skin).toEqual(skin);
+    record.snapshot.layout.data.dashboard[0].key = 'changed';
+    next.restore();
+    expect(localStorage.getItem(key)).toBe(saved);
+    next.save();
+    expect(next.editing).toBe(false);
+    expect(create().cells[0].widget.key).toBe('changed');
+    expect(create().customized).toBe(true);
   });
 
   it('does not reuse a previous baseline after a failed load or write under a different owner', () => {

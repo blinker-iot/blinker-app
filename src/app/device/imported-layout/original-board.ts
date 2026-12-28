@@ -1,3 +1,4 @@
+import type { ChartLookup } from './original-history';
 import { Component, EventEmitter, Input, OnChanges, OnDestroy, Output, SimpleChanges } from '@angular/core';
 import { DisplayGrid, Gridster, GridsterItem, GridType, type GridsterConfig, type GridsterItemConfig } from 'angular-gridster2';
 import type { DeviceUiEndpoint } from '../../core/device-v2/device-ui.port';
@@ -9,6 +10,34 @@ import { OriginalTileComponent } from './original-tile';
 
 export type Cell = DraftEntry & { grid: GridsterItemConfig };
 export const positions = ({ x, y, cols, rows }: GridsterItemConfig) => ({ x, y, cols, rows });
+
+// One snapshot of readable, unplaced properties. This is neither a command
+// binding nor an event log. Don't print action payloads, hidden or ambiguous keys.
+export function monitorText(cells: readonly Cell[], endpoints: readonly DeviceUiEndpoint[],
+                            hiddenKeys: readonly string[]): string {
+  const skip = new Set(hiddenKeys);
+  for (const { widget } of cells) if (widget.type !== 'deb') skip.add(widget.key);
+  const seen = new Set<string>();
+  for (const { key } of endpoints) {
+    if (seen.has(key)) skip.add(key);
+    seen.add(key);
+  }
+  const lines: string[] = [];
+  let length = 0;
+  for (const field of endpoints) {
+    const { key, value } = field;
+    if (!key || skip.has(key) || !field.readable || field.writable || field.role !== 'property') continue;
+    if (!(typeof value === 'string' || typeof value === 'boolean' || typeof value === 'bigint'
+      || (typeof value === 'number' && Number.isFinite(value)))) continue;
+    const raw = typeof value === 'string' ? JSON.stringify(value) : String(value);
+    const line = key === 'debug' && typeof value === 'string' ? value : '{' + JSON.stringify(key) + ':' + raw + '}';
+    if (length + line.length > 4096) { lines.push('…'); break; }
+    if (key === 'debug') lines.unshift(line);
+    else lines.push(line);
+    length += line.length + 1;
+  }
+  return lines.join('\n');
+}
 
 export function cell(entry: DraftEntry): Cell {
   // Only layout coordinates cross into Gridster. Never copy options from the import.
@@ -39,6 +68,7 @@ function options(edit: boolean): GridsterConfig {
 export class OriginalBoardComponent implements OnChanges, OnDestroy {
   @Input({ required: true }) cells: readonly Cell[] = [];
   @Input() endpoints: readonly DeviceUiEndpoint[] = [];
+  @Input() chartLookup?: ChartLookup;
   @Input() hiddenKeys: readonly string[] = [];
   @Input() pending: ReadonlySet<string> = new Set();
   @Input() offline = false;
@@ -50,6 +80,7 @@ export class OriginalBoardComponent implements OnChanges, OnDestroy {
   @Output() readonly press = new EventEmitter<PointerEvent>();
   @Output() readonly inspect = new EventEmitter<{item: Cell; event: MouseEvent}>();
   @Output() readonly command = new EventEmitter<{item: Cell; value: unknown}>();
+  get monitor(): string { return monitorText(this.cells, this.endpoints, this.hiddenKeys); }
   readonly background = originalBackground;
   gridOptions = options(false);
   drawing: GridsterItemConfig[] = [];

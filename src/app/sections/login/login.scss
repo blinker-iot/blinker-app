@@ -20,7 +20,7 @@ $text-muted: var(--blinker-text-tertiary);
     linear-gradient(180deg, #fbfcfe 0%, #f7f9fc 100%);
   --login-surface: #ffffff;
   --login-border: rgba(137, 154, 178, 0.28);
-  // Match main-tab-header's 56px toolbar and 4px top padding so its blur ends above the logo.
+  // Keep the settings and registration actions clear of the logo and system bar.
   --login-header-offset: calc(var(--ion-safe-area-top, 0px) + 60px);
 
   ion-content {
@@ -44,8 +44,21 @@ $text-muted: var(--blinker-text-tertiary);
   --login-border: rgba(132, 160, 188, 0.28);
 
   .logo-box .logo {
-    filter: brightness(0) invert(1) drop-shadow(0 0 20px rgba(var(--ion-color-primary-rgb), 0.28));
+    filter: brightness(0) invert(1);
   }
+}
+
+ion-header.main-tab-header {
+  background: transparent;
+  pointer-events: none;
+
+  &, ion-toolbar, ion-toolbar::part(background) {
+    --background: transparent;
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+  }
+
+  ion-button { pointer-events: auto; }
 }
 
 ion-header.main-tab-header ion-toolbar ion-buttons {
@@ -61,7 +74,6 @@ ion-header.main-tab-header ion-toolbar ion-buttons {
   }
 }
 
-// Background glow orbs
 .login-container {
   box-sizing: border-box;
   flex: 0 0 auto;
@@ -72,10 +84,6 @@ ion-header.main-tab-header ion-toolbar ion-buttons {
   position: relative;
   padding: var(--login-header-offset) 0 calc(20px + var(--ion-safe-area-bottom, 0px));
   background: transparent;
-}
-
-.glow-orb {
-  display: none;
 }
 
 // Inputs global
@@ -103,10 +111,11 @@ i {
   z-index: 1;
 
   .logo {
-    margin-top: 10px;
-    margin-bottom: 12px;
+    display: block;
     max-width: 160px;
-    filter: drop-shadow(0 0 20px rgba(var(--ion-color-primary-rgb), 0.24));
+    margin: 10px auto 16px;
+
+    &:last-child { margin-bottom: 36px; }
   }
 
   .welcome-title {
@@ -171,6 +180,39 @@ i {
       outline: none;
     }
 
+    // The native placeholder can't wrap. Show the same text in the input's
+    // grid cell until typing starts, then keep it below the entered digits.
+    .code-field {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr);
+      flex: 1 1 0;
+      min-width: 0;
+      align-items: center;
+
+      input {
+        grid-area: 1 / 1;
+        width: 100%;
+        &[aria-describedby]::placeholder { opacity: 0; }
+      }
+
+      #code-validity {
+        grid-area: 1 / 1;
+        margin: 0;
+        padding: 2px 4px 2px 2px;
+        pointer-events: none;
+        overflow-wrap: anywhere;
+        text-align: start;
+        color: $text-secondary;
+        font-size: 14px;
+        line-height: 1.4;
+      }
+
+      &.filled {
+        input[aria-describedby] { height: 26px; }
+        #code-validity { grid-row: 2; font-size: 13px; }
+      }
+    }
+
     .send-code-btn,
     .cancel-code-btn {
       flex: 0 0 auto;
@@ -181,8 +223,10 @@ i {
       background: rgba(var(--ion-color-primary-rgb), 0.12);
       border: 1px solid rgba(var(--ion-color-primary-rgb), 0.3);
       border-radius: 8px;
-      white-space: nowrap;
-      min-width: 88px;
+      overflow-wrap: anywhere;
+      line-height: 1.25;
+      max-width: 46%;
+      min-width: 62px;
       transition: all 0.25s;
 
       &:active {
@@ -265,27 +309,109 @@ i {
   line-height: 1.6;
 }
 
-.account-tip {
-  display: grid;
-  align-content: center;
-  min-height: 48px;
-  margin-top: 20px;
-  padding: 0;
-  font-size: 14px;
-  line-height: 24px;
-  color: $text-secondary;
+.registration-switch {
+  min-height: 44px;
+  padding: 10px 14px;
+  color: $accent;
+  background: transparent;
+  font: inherit;
+  font-size: 15px;
+  font-weight: 500;
 }
 
-.email-login-link {
-  margin: -10px 0;
-  margin-inline-start: 4px;
-  padding: 10px 0;
-  background: transparent;
-  color: inherit;
-  font: inherit;
-  text-decoration: underline;
-  text-underline-offset: 2px;
+.form-box .email-input {
+  position: relative;
+  z-index: 2;
+}
+
+.email-suggestions {
+  position: absolute;
+  top: calc(100% + 4px);
+  left: -1px;
+  right: -1px;
+  max-height: 228px;
+  max-height: min(228px, 40vh);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  background: $bg-card;
+  border: 1px solid $border-color;
+  border-radius: 12px;
+  box-shadow: 0 8px 22px rgba(15, 35, 60, 0.12);
+  padding: 2px 0;
+
+  button {
+    display: block;
+    width: 100%;
+    min-height: 46px;
+    padding: 11px 16px;
+    color: $text-primary;
+    font-size: 16px;
+    line-height: 1.4;
+    text-align: start;
+    white-space: normal;
+    word-break: break-word;
+    overflow-wrap: anywhere;
+    background: transparent;
+
+    + button { border-top: 1px solid $border-color; }
+    &[aria-selected='true'], &:active {
+      background: rgba(var(--ion-color-primary-rgb), 0.1);
+      color: $accent;
+    }
+
+    @media (hover: hover) {
+      &:hover { background: rgba(var(--ion-color-primary-rgb), 0.07); }
+    }
+  }
+}
+
+.registration-intro {
+  width: 100%;
+  text-align: center;
+  margin: 0 0 20px;
+  color: $text-secondary;
+  font-size: 14px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+.registration-methods {
+  display: grid;
+  width: 100%;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  background: rgba(var(--ion-color-primary-rgb), 0.07);
+  border-radius: 14px;
+  margin-bottom: 18px;
+  padding: 3px;
+  gap: 4px;
+
+  button {
+    border: 1px solid transparent;
+    border-radius: 11px;
+    background: transparent;
+    color: $text-secondary;
+    min-height: 44px;
+    padding: 6px;
+    font-size: 15px;
+    overflow-wrap: anywhere;
+    &[aria-pressed='true'] {
+      color: $text-primary;
+      font-weight: 600;
+      border-color: $border-color;
+      background: $bg-card;
+    }
+  }
+}
+
+.registration-consent {
   cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  min-height: 44px;
+  vertical-align: middle;
+  color: $text-secondary;
+
+  input { width: 18px; height: 18px; margin: 0; margin-inline-end: 5px; accent-color: $accent; }
 }
 
 .back-to-email-btn {
@@ -344,8 +470,8 @@ i {
 
 // Social login
 .social-login {
-  margin-top: 48px;
-  padding: 0 32px;
+  margin-top: 14px;
+  padding: 0 1.5rem;
   position: relative;
   z-index: 1;
 
@@ -353,7 +479,7 @@ i {
     display: flex;
     align-items: center;
     text-align: center;
-    margin-bottom: 22px;
+    margin-bottom: 12px;
 
     &::before,
     &::after {
@@ -379,29 +505,56 @@ i {
     overflow-wrap: anywhere;
   }
 
+  > p {
+    overflow-wrap: anywhere;
+    color: $text-secondary;
+    line-height: 1.5;
+    font-size: 14px;
+  }
+
   .social-buttons {
-    display: flex;
-    justify-content: center;
-    gap: 22px;
+    background: $bg-card;
+    border: 1px solid $border-color;
+    border-radius: 16px;
+    overflow: hidden;
+  }
 
-    .social-btn {
-      width: 54px;
-      height: 54px;
-      border-radius: 50%;
-      border: 1px solid $border-color;
-      background: $bg-card;
-      display: flex;
+  .social-btn {
+    color: $text-primary;
+    background: transparent;
+    width: 100%;
+    min-height: 60px;
+    display: block;
+    padding: 10px 14px;
+
+    text-align: start;
+    font-size: 15px;
+    line-height: 1.35;
+    font-weight: 600;
+    cursor: pointer;
+    overflow-wrap: anywhere;
+
+    // WebView 80 ignores grid on the button itself.
+    .method-row {
+      display: grid;
+      grid-template-columns: 32px minmax(0, 1fr);
       align-items: center;
-      justify-content: center;
-      font-size: 24px;
-      cursor: pointer;
-      transition: all 0.25s;
+      column-gap: 12px;
+    }
+    + .social-btn { border-top: 1px solid $border-color; }
+    &:active { background: rgba(var(--ion-color-primary-rgb), .08); }
+    &:focus-visible { outline: 2px solid $accent; outline-offset: -3px; }
 
-      &:active {
-        transform: scale(0.94);
-        border-color: rgba(var(--ion-color-primary-rgb), 0.4);
-        background: rgba(var(--ion-color-primary-rgb), 0.1);
-      }
+    i { font-size: 23px; text-align: center; color: $accent; }
+    &.github-btn i { color: $text-primary; }
+    &.wechat-btn i { color: #07b45b; }
+    small {
+      display: block;
+      color: $text-secondary;
+      font-size: 13px;
+      font-weight: 400;
+      line-height: 1.45;
+      margin-top: 2px;
     }
   }
 }
@@ -416,8 +569,7 @@ i {
   color: $text-muted;
 
   .link-text {
-    margin: -8px 0;
-    padding: 8px 0;
+    padding: 6px 0;
     background: transparent;
     font: inherit;
     color: $text-secondary;
@@ -437,7 +589,7 @@ i {
   justify-content: center;
   gap: 8px;
   min-height: 44px;
-  margin: 36px auto 0;
+  margin: 12px auto 0;
   padding: 0 12px;
   border: 0;
   background: transparent;
@@ -446,18 +598,34 @@ i {
 }
 
 @media (max-height: 740px) {
+  .logo-box .logo:last-child { margin-bottom: 26px; }
   .logo-box .welcome-title { margin-bottom: 20px; }
   .login-btn[type="submit"] { margin-top: 10px; }
   .login-consent { margin-top: 12px; }
-  .account-tip { margin-top: 10px; }
-  .social-login { margin-top: 20px; }
-  .social-login .social-divider { margin-bottom: 16px; }
-  .console-link-entry { margin-top: 16px; }
+  .social-login { margin-top: 4px; }
+  .social-login .social-divider { margin-bottom: 8px; }
+  .social-login .social-btn { padding-top: 7px; padding-bottom: 7px; min-height: 54px; }
+  .console-link-entry { margin-top: 6px; }
+}
+
+@media (max-width: 380px) {
+  .form-box, .social-login { padding-left: 16px; padding-right: 16px; }
+  .social-login .social-btn {
+    padding-left: 10px; padding-right: 10px;
+    .method-row { column-gap: 8px; }
+  }
+  .form-box .code-box {
+    padding-left: 8px; padding-right: 8px;
+    .item-img { margin-inline-start: 0; margin-inline-end: 8px; }
+    .send-code-btn, .cancel-code-btn { padding-left: 8px; padding-right: 8px; }
+    input::placeholder { font-size: 14px; }
+  }
 }
 
 @media (max-height: 620px) {
   .login-container { padding-bottom: calc(4px + var(--ion-safe-area-bottom, 0px)); }
-  .logo-box .logo { max-width: 132px; margin: 14px 0 4px; }
+  .logo-box .logo { max-width: 132px; margin: 6px auto 8px; }
+  .logo-box .logo:last-child { margin-bottom: 18px; }
   .logo-box .welcome-title { margin-bottom: 12px; }
   .form-box .input-box { margin-bottom: 12px; }
   .social-login { margin-top: 8px; }

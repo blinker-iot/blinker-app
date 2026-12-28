@@ -12,17 +12,19 @@ import {
   IonInfiniteScroll,
   IonRefresher,
   IonRefresherContent,
+  IonRouterOutlet,
   IonSpinner,
   IonTitle,
   IonToolbar,
+  NavController,
   Platform,
   RefresherCustomEvent,
 } from '@ionic/angular/standalone';
-import { Subscription } from 'rxjs';
+import { Subscription, take } from 'rxjs';
 
 import { normalizeMessageId } from 'src/app/core/services/message-deep-link';
 import { AppVisibilityService } from 'src/app/core/services/app-visibility.service';
-import { DeviceV2ShareInvitationService } from 'src/app/core/services/device-v2-share-invitation.service';
+import { DeviceV2ShareInvitationService, openDirectedInvitation } from 'src/app/core/services/device-v2-share-invitation.service';
 import { DEVICE_ALARM_MESSAGE_CATEGORY, MessageItem } from './message.model';
 import { MessageService } from './message.service';
 
@@ -68,6 +70,8 @@ export class MessagePage implements OnInit, DoCheck, OnDestroy {
   private visibilitySubscription?: Subscription;
   private expiryTimer?: ReturnType<typeof setTimeout>;
   private expiryChecked = false;
+  private expiryRecovery?: Subscription;
+  readonly expiryUnconfirmed = signal(false);
   private readonly expiryCheck = signal<{ item: MessageItem } | null>(null);
   private destroyed = false;
   private visible = true;
@@ -94,6 +98,8 @@ export class MessagePage implements OnInit, DoCheck, OnDestroy {
   }
   set detailItem(item: MessageItem | null) {
     this.cancelExpiry();
+    this.expiryRecovery?.unsubscribe();
+    this.expiryUnconfirmed.set(false);
     this.expiryChecked = false;
     this.currentDetail.set(item);
     this.detailEpoch = this.messageService.sessionEpoch;
@@ -113,7 +119,7 @@ export class MessagePage implements OnInit, DoCheck, OnDestroy {
   private readonly detailIssue = signal('');
   get detailError(): string { return this.detailIssue(); }
   set detailError(value: string) { this.detailIssue.set(value); }
-  private notice?: { epoch: number; text: string };
+  private notice?: { epoch: number; text: string; removed?: boolean };
   private markingEpoch?: number;
   private deleting?: { epoch: number; id: string };
   get actionError(): string {
@@ -121,6 +127,12 @@ export class MessagePage implements OnInit, DoCheck, OnDestroy {
   }
   set actionError(text: string) {
     this.notice = text ? { epoch: this.messageService.sessionEpoch, text } : undefined;
+  }
+  private showRemovalNotice(): void {
+    this.notice = { epoch: this.messageService.sessionEpoch, text: '该消息已不可用，列表已更新', removed: true };
+  }
+  get removalConfirmed(): boolean {
+    return !!this.notice?.removed && this.notice.epoch === this.messageService.sessionEpoch;
   }
   get markingAllRead(): boolean {
     return this.markingEpoch !== undefined && this.markingEpoch === this.messageService.sessionEpoch;
@@ -135,10 +147,14 @@ export class MessagePage implements OnInit, DoCheck, OnDestroy {
   private readonly readAttempts = new Map<string, ReadAttempt>();
   private routeMessageId: string | null = null;
   private routeEpoch: number | null = null;
+  private alarmQuery = false;
+  private alarmEntry?: { epoch: number | null; ready: boolean };
   private linkOnEnter?: number;
   private readonly failedLink = signal<FailedNotification | undefined>(undefined);
   private routeSubscription: Subscription | null = null;
   private backSubscription?: Subscription;
+  private readonly outlet?: IonRouterOutlet | null;
+  private returningHome = false;
   @ViewChild(IonContent) private content?: IonContent;
   private inboxElement?: HTMLElement;
   private returnRow?: { epoch: number; category: MessageService['categoryFilter']; id: string; nextId?: string; top: number };
@@ -168,7 +184,27 @@ export class MessagePage implements OnInit, DoCheck, OnDestroy {
     private readonly router: Router,
     private readonly invitationFlow: DeviceV2ShareInvitationService,
     private readonly injector?: Injector,
-  ) {}
+  ) {
+    this.outlet = injector?.get(IonRouterOutlet, null);
+  }
+
+  // A cold notification may own the only view. Ionic's pop then does
+  // nothing, and defaultHref alone leaves the inbox in browser history.
+  get rootInbox(): boolean {
+    return !!this.outlet?.isActivated && this.outlet.component === this
+      && !this.outlet.parentOutlet && !this.outlet.canGoBack();
+  }
+
+  async leaveRootInbox(): Promise<void> {
+    if (this.returningHome || !this.visible || !this.foreground || this.destroyed ||
+        this.detailItem || this.openingLinkedDetail || !this.rootInbox) return;
+    this.returningHome = true;
+    try {
+      await this.injector?.get(NavController).navigateRoot('/home/device', { replaceUrl: true });
+    } finally {
+      this.returningHome = false;
+    }
+  }
 
   get messages(): readonly MessageItem[] {
     return this.messageService.items;
@@ -183,11 +219,21 @@ export class MessagePage implements OnInit, DoCheck, OnDestroy {
   }
 
   get initialLoading(): boolean {
-    return this.messageService.loading && this.messages.length === 0;
+    return this.messages.length === 0 && (this.messageService.loading ||
+      (this.messageService.restoringSession && !this.restoreFailed && !this.pageError));
+  }
+
+  get categoryProgress(): string {
+    switch (this.messageService.switchingCategory) {
+      case 'device_alarm': return '正在加载设备报警';
+      case 'device_sharing': return '正在加载分享消息';
+      case 'all': return '正在加载全部消息';
+      default: return '';
+    }
   }
 
   get pageError(): string {
-    return this.messageService.errorMessage || this.actionError;
+    return this.messageService.errorMessage || (this.removalConfirmed ? '' : this.actionError);
   }
 
   get listError(): string {
@@ -262,19 +308,37 @@ export class MessagePage implements OnInit, DoCheck, OnDestroy {
     else schedule();
   }
 
+  retryExpiry(): void {
+    const item = this.detailItem;
+    if (!item || !this.expiryUnconfirmed() || !this.foreground || !this.visible || this.destroyed ||
+        this.detailLoading || this.openingInvitation || (this.routeMessageId && this.routeMessageId !== item.id)) return;
+    this.expiryRecovery?.unsubscribe();
+    void this.checkExpiry(item, this.detailRequestId, this.detailEpoch);
+  }
+
   private async checkExpiry(item: MessageItem, request: number, epoch: number): Promise<void> {
     const check = { item };
     this.expiryCheck.set(check);
-    // The phone clock is only a hint. Offline or still visible means keep the
-    // detail without polling or issuing another read receipt.
-    const missing = await this.messageService.recheckExpiration(item);
+    const retry = this.expiryUnconfirmed();
+    const current = () => this.expiryCheck() === check && this.currentRequest(request, epoch)
+      && this.detailItem === item && this.foreground;
+    const missing = await (retry ? this.messageService.recheckExpiration(item, current)
+      : this.messageService.recheckExpiration(item));
     if (this.expiryCheck() !== check) return;
     this.expiryCheck.set(null);
     if (!this.currentRequest(request, epoch) || this.detailItem !== item || !this.foreground) return;
     this.expiryChecked = true;
+    this.expiryUnconfirmed.set(missing === null);
+    if (missing === null && !retry) {
+      // Share one recovery opportunity across resume, push and manual list
+      // refresh. Subsequent failures leave only the explicit read-only check.
+      this.expiryRecovery = this.messageService.inboxRefreshed$.pipe(take(1)).subscribe(() => {
+        if (this.currentRequest(request, epoch) && this.detailItem === item) this.retryExpiry();
+      });
+    }
     if (!missing || (this.routeMessageId && this.routeMessageId !== item.id)) return;
     this.closeDetail();
-    this.actionError = '该消息已不可用，列表已更新';
+    this.showRemovalNotice();
   }
 
   ngDoCheck(): void {
@@ -290,9 +354,9 @@ export class MessagePage implements OnInit, DoCheck, OnDestroy {
     // The detail lives inside the inbox route. Let Ionic close overlays
     // first, but handle this view before ViewService pops the whole page.
     this.backSubscription = this.injector?.get(Platform, null)?.backButton.subscribeWithPriority(2, next => {
-      if (this.visible && this.foreground && !this.destroyed && (this.detailItem || this.openingLinkedDetail)) {
-        this.closeDetail();
-        return;
+      if (this.visible && this.foreground && !this.destroyed) {
+        if (this.detailItem || this.openingLinkedDetail) return this.closeDetail();
+        if (this.rootInbox) return this.leaveRootInbox();
       }
       next();
     });
@@ -309,9 +373,29 @@ export class MessagePage implements OnInit, DoCheck, OnDestroy {
       }
     });
     this.refreshOnEnter = this.messageService.hasLoaded;
-    const initialization = this.initialize();
+    let initialization: Promise<void> | undefined;
     this.routeSubscription = this.route.queryParamMap.subscribe(params => {
       const messageId = normalizeMessageId(params.get('messageId'));
+      // This is a one-shot list shortcut, never a message action. A notification
+      // owns its route even when an alarm category was included alongside it.
+      const alarm = params.get('category') === DEVICE_ALARM_MESSAGE_CATEGORY && params.getAll('category').length === 1;
+      const enterAlarm = alarm && !this.alarmQuery && !params.has('messageId');
+      this.alarmQuery = alarm;
+      initialization ??= this.initialize(enterAlarm);
+      if (!alarm || params.has('messageId')) this.alarmEntry = undefined;
+      if (enterAlarm) {
+        this.cancelExpiry();
+        this.returnRow = undefined;
+        this.routeMessageId = null;
+        this.resetDetail();
+        const entry = { epoch: this.messageService.restoringSession ? null : this.messageService.sessionEpoch, ready: false };
+        this.alarmEntry = entry;
+        void initialization.then(() => {
+          entry.ready = true;
+          this.openAlarmEntry();
+        });
+        return;
+      }
       if (messageId === this.routeMessageId) return;
 
       this.cancelExpiry();
@@ -333,6 +417,26 @@ export class MessagePage implements OnInit, DoCheck, OnDestroy {
     });
   }
 
+  private openAlarmEntry(): boolean {
+    const entry = this.alarmEntry;
+    if (!entry || !this.visible || this.destroyed) return false;
+    const epoch = entry.epoch ?? this.messageService.restoredSessionEpoch;
+    // Leave the ordinary inbox refresh available when Ionic retained a
+    // shortcut for an account that has since signed out.
+    if (epoch != null && epoch !== this.messageService.sessionEpoch) {
+      this.alarmEntry = undefined;
+      return false;
+    }
+    if (!entry.ready || this.restoreFailed) return true;
+    this.alarmEntry = undefined;
+    if (epoch == null) return false;
+    this.actionError = '';
+    // A routed first page supersedes older list or cursor requests. The
+    // service retains the last good filter and an explicit retry on failure.
+    void this.messageService.loadFirst({ category: DEVICE_ALARM_MESSAGE_CATEGORY, limit: 15 }).catch(() => undefined);
+    return true;
+  }
+
   ionViewWillEnter(): void {
     this.visible = true;
     const link = this.linkOnEnter === this.detailRequestId ? this.currentLink : null;
@@ -341,6 +445,7 @@ export class MessagePage implements OnInit, DoCheck, OnDestroy {
     else this.scheduleExpiry();
     const refresh = this.refreshOnEnter;
     this.refreshOnEnter = true;
+    if (this.openAlarmEntry()) return;
     // Push is optional. Reconcile an existing list on return, without
     // competing with initial load, pagination or notification detail reads.
     if (refresh && !this.destroyed && !this.currentLink && !this.detailItem
@@ -352,6 +457,9 @@ export class MessagePage implements OnInit, DoCheck, OnDestroy {
 
   ionViewWillLeave(): void {
     this.visible = false;
+    this.alarmEntry = undefined;
+    this.alarmQuery = false;
+    this.expiryRecovery?.unsubscribe();
     this.deferredRead = undefined;
     this.cancelExpiry();
     // Ionic may retain this component. A pending GET must never turn into an
@@ -372,15 +480,15 @@ export class MessagePage implements OnInit, DoCheck, OnDestroy {
     this.routeSubscription?.unsubscribe();
   }
 
-  private async initialize(): Promise<void> {
+  private async initialize(deferList: boolean): Promise<void> {
     try {
-      await this.messageService.init();
+      await this.messageService.init({ deferList });
     } catch (error) {
       // The service exposes a stable UI-safe error; the page renders it below.
       this.restoreFailed = error instanceof Error && error.message === 'MESSAGE_AUTH_RESTORE_UNAVAILABLE';
       return;
     }
-    if (!this.destroyed && this.visible && !this.messageService.hasLoaded && !this.messageService.loading) {
+    if (!this.destroyed && this.visible && !this.alarmEntry && !this.messageService.hasLoaded && !this.messageService.loading) {
       await this.loadFirst();
     }
   }
@@ -393,9 +501,13 @@ export class MessagePage implements OnInit, DoCheck, OnDestroy {
     this.actionError = '';
     try {
       if (this.restoreFailed) {
-        await this.messageService.init();
+        await this.messageService.init({ deferList: !!this.alarmEntry });
         if (this.destroyed) return;
         this.restoreFailed = false;
+        if (this.alarmEntry) {
+          this.openAlarmEntry();
+          return;
+        }
         if (this.currentLink) {
           await this.openMessageById(this.currentLink);
           return;
@@ -507,7 +619,7 @@ export class MessagePage implements OnInit, DoCheck, OnDestroy {
       if (!this.currentRequest(requestId, epoch)) return;
       if (!detail) {
         this.closeDetail();
-        this.actionError = '该消息已不可用，列表已更新';
+        this.showRemovalNotice();
         return;
       }
 
@@ -564,7 +676,7 @@ export class MessagePage implements OnInit, DoCheck, OnDestroy {
       if (!this.currentRequest(request, epoch) || this.detailItem !== item) return;
       if (!result) {
         this.closeDetail();
-        this.actionError = '该消息已不可用，列表已更新';
+        this.showRemovalNotice();
         return;
       }
       this.detailItem = { ...item, readAt: result.readAt, unread: false };
@@ -588,7 +700,8 @@ export class MessagePage implements OnInit, DoCheck, OnDestroy {
 
   async openInvitation(): Promise<void> {
     const item = this.detailItem;
-    if (this.openingInvitation || this.detailLoading || this.detailError || !item?.action || !this.visible || !this.foreground || this.destroyed) return;
+    if (this.openingInvitation || this.expiryUnconfirmed() || this.detailLoading || this.detailError ||
+        !item?.action || !this.visible || !this.foreground || this.destroyed) return;
     const request = this.detailRequestId, epoch = this.messageService.sessionEpoch;
     const active = { request, epoch };
     const started = Date.now();
@@ -609,13 +722,16 @@ export class MessagePage implements OnInit, DoCheck, OnDestroy {
         this.detailItem = current;
         return;
       }
-      if (current?.id !== item.id || current.action?.invitationId !== item.action.invitationId ||
-          !this.invitationFlow.stageDirected(item.action.invitationId)) {
+      if (current?.id !== item.id || current.action?.invitationId !== item.action.invitationId) {
         this.detailError = '该邀请已不可操作，请到“分享给我”查看当前状态';
         return;
       }
-      const opened = await this.router.navigateByUrl('/share-invitation');
-      if (!opened && this.currentRequest(request, epoch)) {
+      const outcome = await openDirectedInvitation(this.invitationFlow, item.action.invitationId,
+        () => this.router.navigateByUrl('/share-invitation'));
+      if (this.inviteRequest() !== active || !this.currentRequest(request, epoch) || this.detailItem !== item) return;
+      if (outcome === 'blocked') {
+        this.detailError = '该邀请已不可操作，请到“分享给我”查看当前状态';
+      } else if (outcome === 'cancelled') {
         this.detailError = '未能打开设备分享邀请，请重试';
       }
     } catch {
@@ -692,7 +808,7 @@ export class MessagePage implements OnInit, DoCheck, OnDestroy {
       if (this.destroyed || epoch !== this.messageService.sessionEpoch) return;
       if (this.detailItem?.id === message.id) this.closeDetail();
       if (!result) {
-        this.actionError = '该消息已不可用，列表已更新';
+        this.showRemovalNotice();
       }
     } catch {
       if (this.destroyed || epoch !== this.messageService.sessionEpoch) return;
@@ -713,6 +829,7 @@ export class MessagePage implements OnInit, DoCheck, OnDestroy {
 
   async selectCategory(category?: 'device_sharing' | 'device_alarm'): Promise<void> {
     if (this.messageService.loading || this.messageService.loadingMore || this.retryBusy) return;
+    this.alarmEntry = undefined;
     this.returnRow = undefined;
     const epoch = this.messageService.sessionEpoch;
     this.actionError = '';

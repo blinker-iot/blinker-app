@@ -6,6 +6,9 @@ import { DeviceV2EndpointKind, DeviceV2ValueType } from '../../core/protocol/dev
 import { LayouterService } from '../layouter.service';
 import { WidgetButtonComponent } from '../layouter2/widgets/widget-button/widget-button';
 import type { OriginalWidget } from './imported-document';
+import { pastedDraftEntry } from './original-draft';
+import { parseOriginalLayoutPaste } from './original-layout-paste';
+import { acceptsOriginalCommand, canUseOriginalControl, originalField } from './original-binding';
 import { OriginalTileComponent } from './original-tile';
 
 @Component({
@@ -15,7 +18,7 @@ import { OriginalTileComponent } from './original-tile';
     <button type="button" class="rename" (click)="editable['t1'] = '已开启'">更名</button>
     <button type="button" class="restyle" (click)="editable.lstyle = 3">更换样式</button>`,
 })
-class EditingHost {
+class EditingHostComponent {
   editable: OriginalWidget = {
     type: 'btn', key: 'lamp', x: 0, y: 1, cols: 4, rows: 2, lstyle: 0, mode: 1, t0: '照明',
   };
@@ -26,7 +29,7 @@ describe('imported original Blinker tiles', () => {
   beforeEach(async () => {
     vi.clearAllMocks();
     await TestBed.configureTestingModule({
-      imports: [OriginalTileComponent, EditingHost],
+      imports: [OriginalTileComponent, EditingHostComponent],
       providers: [
         { provide: LayouterService, useValue: { send: globalSend } },
         { provide: NativeService, useValue: { vibrate } },
@@ -45,7 +48,7 @@ describe('imported original Blinker tiles', () => {
     });
     const fixture = TestBed.createComponent(OriginalTileComponent);
     const command = vi.fn();
-    fixture.componentInstance.command.subscribe(command);
+    fixture.componentInstance.tileCommand.subscribe(command);
     function set(name: string, next: unknown) {
       fixture.componentRef.setInput(name, next);
       fixture.detectChanges();
@@ -55,6 +58,134 @@ describe('imported original Blinker tiles', () => {
     set('interactive', interactive);
     return { fixture, host: fixture.nativeElement as HTMLElement, command, widget, set };
   }
+
+  it.each([false, true])('does not invert an external State received during a press starting at %s', fromOn => {
+    vi.useFakeTimers();
+    try {
+      const t = render('btn', { mode: 1, lstyle: 1 }, fromOn, true);
+      const face = t.host.querySelector<HTMLButtonElement>('button.face')!;
+      face.dispatchEvent(new MouseEvent('pointerdown'));
+      t.set('value', !fromOn);
+      face.dispatchEvent(new MouseEvent('pointerup'));
+      face.click();
+      expect(t.command).not.toHaveBeenCalled();
+      vi.advanceTimersByTime(1500); t.fixture.detectChanges();
+      expect(face.getAttribute('aria-pressed')).toBe(String(!fromOn));
+      expect(t.host.querySelector('.toggle-glass-lens')).toBeNull();
+      face.click(); // A new keyboard activation has its own intent.
+      expect(t.command).toHaveBeenCalledExactlyOnceWith(fromOn);
+    } finally { vi.useRealTimers(); }
+  });
+
+  it.each([false, true])('never settles from a saved switch default when the live %s reading drops', initial => {
+    vi.useFakeTimers();
+    try {
+      const t = render('btn', {mode: 1, lstyle: 1, swi: initial ? 'off' : 'on'}, initial, true);
+      t.set('endpoint', {id: 3, key: 'lamp', role: 'property', valueType: 'boolean', readable: true, writable: true});
+      const face = () => t.host.querySelector<HTMLButtonElement>('button.face')!;
+      face().click();
+      t.set('awaiting', true);
+      t.set('value', undefined);
+      vi.advanceTimersByTime(860); t.fixture.detectChanges();
+      expect(t.host.querySelector('.toggle-glass-lens')).toBeNull();
+      expect(face().getAttribute('aria-pressed')).toBeNull();
+      expect(face().disabled).toBe(true);
+      t.set('awaiting', false);
+      face().click();
+      expect(t.command).toHaveBeenCalledExactlyOnceWith(!initial);
+      t.set('value', !initial);
+      expect(face().getAttribute('aria-pressed')).toBe(String(!initial));
+    } finally { vi.useRealTimers(); }
+  });
+
+  it('keeps the legacy green default for unstyled switches and honors an explicit accent', () => {
+    const t = render('btn', { mode: 1, lstyle: 1 }, true, true);
+    const accent = () => t.host.querySelector<HTMLElement>('widget-button')!.style.getPropertyValue('--widget-accent');
+    expect(accent()).toBe('');
+    t.set('widget', { ...t.widget, clr: '#00b000' });
+    expect(accent()).toBe('#00b000');
+    t.set('widget', t.widget);
+    expect(accent()).toBe('');
+  });
+
+  it('cancels touch previews, drops late updates on a route switch and never treats timers as State', () => {
+    vi.useFakeTimers();
+    try {
+      const t = render('btn', { mode: 1, lstyle: 1 }, false, true);
+      const lens = () => t.host.querySelector('.toggle-glass-lens');
+      const old = t.host.querySelector<HTMLButtonElement>('button.face')!;
+      old.dispatchEvent(new MouseEvent('pointerdown')); t.fixture.detectChanges();
+      expect(lens()).not.toBeNull();
+      expect(t.host.querySelector('widget-button.original-switch.toggle-on')).not.toBeNull();
+      expect(old.getAttribute('aria-pressed')).toBe('false');
+      expect(t.host.querySelector('.glass-sample')).toBeNull();
+      old.dispatchEvent(new MouseEvent('pointercancel')); t.fixture.detectChanges();
+      expect(lens()).toBeNull();
+      expect(t.host.querySelector('widget-button.toggle-on')).toBeNull();
+      expect(t.command).not.toHaveBeenCalled();
+      old.click();
+      t.set('awaiting', true); t.set('interactive', false);
+      expect(lens()).not.toBeNull();
+      t.set('controlScope', 'different device');
+      expect(lens()).toBeNull();
+      t.set('awaiting', false); t.set('interactive', true);
+      old.click();
+      vi.advanceTimersByTime(5000); t.fixture.detectChanges();
+      expect(t.command).toHaveBeenCalledExactlyOnceWith(true);
+      expect(t.host.querySelector('button.face')!.getAttribute('aria-pressed')).toBe('false');
+      expect(lens()).toBeNull();
+    } finally { vi.useRealTimers(); }
+  });
+
+  it('shows a read-only Dashboard slider with live data but never treats a pasted reading as current', () => {
+    const t = render('sli', { dir: 'x', t0: '测试', clr: '#389BEE', min: 0, max: 100, val: 77 }, undefined, true);
+    const field = { id: 1, key: 'lamp', role: 'property', valueType: 'integer', readable: true, writable: true,
+      notifies: true, manifestKind: DeviceV2EndpointKind.Property, manifestType: DeviceV2ValueType.SignedInteger } as const;
+    expect(originalField(t.widget, [field])).toBe(field);
+    expect(originalField(t.widget, [{ ...field, readable: false }])).toBeUndefined();
+    expect(originalField(t.widget, [field, field])).toBeUndefined();
+    expect(originalField(t.widget, [{ ...field, valueType: 'text' }])).toBeUndefined();
+    expect(canUseOriginalControl(t.widget, field)).toBe(false);
+    expect(acceptsOriginalCommand(t.widget, field, 50)).toBe(false);
+    t.set('endpoint', field);
+    const bar = () => t.host.querySelector<HTMLElement>('.dashboard-slider')!;
+    const progress = () => bar().style.getPropertyValue('--progress');
+    expect(bar().querySelector('.text')?.textContent).toBe('测试');
+    expect(bar().querySelector('.value')?.textContent).toBe('—');
+    expect(progress()).toBe('0%');
+    t.set('value', 25);
+    expect(progress()).toBe('25%');
+    expect(bar().querySelector('.activebar .value')?.textContent).toBe('25');
+    t.set('widget', { ...t.widget, dir: 'y', min: -25, max: 75 });
+    expect(bar().classList.contains('vertical')).toBe(true);
+    expect(progress()).toBe('50%');
+    t.set('value', 0);
+    expect(bar().querySelector('.value')?.textContent).toBe('0');
+    t.set('value', 135);
+    expect(progress()).toBe('100%');
+    expect(bar().querySelector('.value')?.textContent).toBe('135');
+    t.set('value', undefined);
+    expect(bar().querySelector('.value')?.textContent).toBe('—');
+    expect(progress()).toBe('0%');
+    expect(t.host.querySelector('input, button, widget-range')).toBeNull();
+    expect(t.fixture.componentInstance.enabled).toBe(false);
+    bar().click();
+    expect(t.command).not.toHaveBeenCalled();
+  });
+
+  it('provides contrast on plain boards without recoloring the original 2.0 document', () => {
+    const t = render('tex', { clr: '#FFF', bg: 2 });
+    const tile = t.fixture.componentInstance;
+    expect(tile.captionColor).toBe('var(--plain-caption-ink, #FFFFFF)');
+    expect(tile.textColor).toBe('#FFFFFF');
+    expect(t.widget['clr']).toBe('#FFF');
+    t.set('widget', { ...t.widget, clr: 0xf6f6f7 });
+    expect(tile.captionColor).toBe('var(--plain-caption-ink, #f6f6f7)');
+    t.set('widget', { ...t.widget, clr: '#155499' });
+    expect(tile.captionColor).toBe('#155499');
+    t.set('widget', { ...t.widget, clr: undefined });
+    expect(tile.captionColor).toBeUndefined();
+  });
 
   it('uses the original text and number widgets and refreshes the display without a command', () => {
     const t = render('tex', { t0: '<img src=x>', size: 900 });
@@ -71,6 +202,31 @@ describe('imported original Blinker tiles', () => {
     expect(t.host.querySelector('widget-number .value')?.textContent).toBe('0');
     t.set('value', 18.5);
     expect(t.host.querySelector('widget-number .value')?.textContent).toBe('18.5');
+    expect(t.command).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    [1.15, '1.15'], [0.29, '0.29'], [-1.1, '-1.1'], [Math.fround(23.4), '23.4'],
+    [32.375, '32.38'], [-32.375, '-32.38'], [999.999, '1000'],
+    [0, '0'], [-0.004, '0'], [1e-7, '0'],
+  ] as const)('rounds the displayed reading %s without changing its sample or unit', (value, expected) => {
+    const t = render('num', { lstyle: 1, t0: '温度', uni: '°C' }, value);
+    expect(t.host.querySelector('widget-number .value')?.textContent).toBe(expected);
+    expect(t.host.querySelector('widget-number .unit')?.textContent).toBe('°C');
+    expect(t.host.querySelector('fieldset')?.classList.contains('long-reading')).toBe(false);
+    expect(t.fixture.componentInstance.readingLength).toBe(expected.length);
+    expect(t.fixture.componentInstance.display.val).toBe(value);
+    expect(t.command).not.toHaveBeenCalled();
+  });
+
+  it('keeps a cleared unit and exact gauge position when rounding the caption', () => {
+    const t = render('num', { lstyle: 4, uni: '', min: 0, max: 100 }, 32.375);
+    t.set('endpoint', { id: 1, key: 'lamp', role: 'property', valueType: 'number', readable: true, unit: '°C' });
+    expect(t.host.querySelector('.gauge-value')?.textContent).toBe('32.38');
+    expect(t.host.querySelector('.gauge .amount')?.getAttribute('stroke-dasharray')).toBe('32.375 100');
+    expect(t.host.querySelector('widget-number .label2')?.textContent).toBe('');
+    t.set('value', undefined);
+    expect(t.host.querySelector('.gauge-value')?.textContent).toBe('—');
     expect(t.command).not.toHaveBeenCalled();
   });
 
@@ -102,12 +258,41 @@ describe('imported original Blinker tiles', () => {
     expect(t.command).not.toHaveBeenCalled();
   });
 
+  it('keeps the master ZIPSON button caption when converted to a switch, unless an on-label is set', () => {
+    // First button of Blinker master IeconfigPage.default. Switching modes
+    // in the original editor changed only mode, retaining the default t1.
+    const zipson = '{¨dashboard¨|{¨type¨¨btn¨¨ico¨¨fal fa-power-off¨¨mode¨É¨t0¨¨点我开关灯¨¨t1¨¨文本2¨¨bg¨É¨cols¨Ë¨rows¨Ë¨key¨¨btn-abc¨´x´Ï´y´Ê¨speech¨|÷¨lstyle¨É}÷}';
+    const { widget } = pastedDraftEntry(parseOriginalLayoutPaste(zipson).document.dashboard[0]);
+    const t = render('btn', { ...widget, mode: 1 }, false);
+    const caption = () => t.host.querySelector('widget-button .content')?.textContent;
+    const face = t.host.querySelector<HTMLButtonElement>('button.face')!;
+    expect(caption()).toBe('点我开关灯');
+    t.set('value', true);
+    expect(face.getAttribute('aria-pressed')).toBe('true');
+    expect(face.getAttribute('aria-label')).toBe('点我开关灯');
+    expect(caption()).toBe('点我开关灯');
+    expect(t.widget['t1']).toBe('文本2');
+    for (const source of [{ t1: ' 文本2 ' }, { t1: '文本 ２' }, { t1: undefined, tex1: '文本2' }, { t1: '' }]) {
+      t.set('widget', { ...t.widget, ...source });
+      expect(caption()).toBe('点我开关灯');
+    }
+    t.set('widget', { ...t.widget, t1: undefined, tex1: '通电' });
+    expect(caption()).toBe('通电');
+    t.set('widget', { ...t.widget, t1: '文本2号灯已开启' });
+    expect(caption()).toBe('文本2号灯已开启');
+    t.set('value', false);
+    expect(caption()).toBe('点我开关灯');
+    t.set('widget', { ...t.widget, type: 'tex', lstyle: 2 });
+    expect(t.host.querySelector('.subtitle')?.textContent).toBe('文本2');
+    expect(t.command).not.toHaveBeenCalled();
+  });
+
   it('updates the preview as the editor changes a widget in place', () => {
-    const fixture = TestBed.createComponent(EditingHost);
+    const fixture = TestBed.createComponent(EditingHostComponent);
     fixture.detectChanges();
     const root = fixture.nativeElement as HTMLElement;
     const command = vi.fn();
-    fixture.debugElement.query(By.directive(OriginalTileComponent)).componentInstance.command.subscribe(command);
+    fixture.debugElement.query(By.directive(OriginalTileComponent)).componentInstance.tileCommand.subscribe(command);
     expect(root.querySelector('widget-button .content')?.textContent).toBe('照明');
     root.querySelector<HTMLButtonElement>('.rename')!.click();
     fixture.detectChanges();
@@ -176,6 +361,43 @@ describe('imported original Blinker tiles', () => {
   const level = { id: 1, key: 'lamp', role: 'property', valueType: 'number', readable: true, writable: true,
     manifestKind: DeviceV2EndpointKind.Property, manifestType: DeviceV2ValueType.Float64,
     minimum: 0, maximum: 100, step: 1 };
+
+  it('labels both slider layers with the precise reading while only sending a bounded number', () => {
+    const t = render('ran', { lstyle: 3, t0: '调温', min: -5, max: 5, step: 2.5, uni: '°C' }, 5.875, true);
+    t.set('endpoint', { ...level, minimum: -5, maximum: 6, step: 2.5, unit: '°C' });
+    const input = t.host.querySelector<HTMLInputElement>('input[type=range]')!;
+    const check = (expected: string) => {
+      const values = t.host.querySelectorAll('widget-range .textbox span:last-child');
+      expect(Array.from(values, node => node.textContent)).toEqual([expected, expected]);
+      expect(input.getAttribute('aria-valuetext')).toBe(expected);
+      expect(input.getAttribute('aria-label')).toBe('调温');
+    };
+    expect(input.max).toBe('5');
+    expect(input.value).toBe('5');
+    check('5.875°C');
+    input.value = '0';
+    input.dispatchEvent(new Event('input'));
+    t.fixture.detectChanges();
+    check('0°C');
+    input.dispatchEvent(new Event('change'));
+    t.fixture.detectChanges();
+    expect(t.command).toHaveBeenCalledExactlyOnceWith(0);
+    check('5.875°C');
+    t.set('value', -2.5);
+    check('-2.5°C');
+  });
+
+  it('keeps legacy sliders unitless unless they declare a unit, including an explicit blank override', () => {
+    const t = render('ran', { min: 10, max: 40 }, 21.5);
+    t.set('endpoint', { ...level, unit: '°C' });
+    const value = () => t.host.querySelector('widget-range .textbox span:last-child')?.textContent;
+    expect(value()).toBe('21.5');
+    expect(t.host.querySelector('input[type=range]')?.getAttribute('aria-valuetext')).toBeNull();
+    t.set('widget', { ...t.widget, unit: '°F' });
+    expect(value()).toBe('21.5°F');
+    t.set('widget', { ...t.widget, unit: '°F', uni: '' });
+    expect(value()).toBe('21.5');
+  });
 
   it.each(['ran', 'inp'])('keeps the active %s draft through a new reading until a single explicit commit', type => {
     const t = render(type, { inputMode: 'number' }, 20, true);
@@ -340,6 +562,20 @@ describe('imported original Blinker tiles', () => {
     expect(t.command).not.toHaveBeenCalled();
   });
 
+  it('keeps the original slot keys, shows only exact matches and never sends commands from a chart', () => {
+    const t = render('cha', { series: [null, { key: 'temp', label: '温度' }], key2: 'humi', t2: '湿度' });
+    const lookup = (key: string) => key === 'temp' ? { points: [{ at: 2000, value: 23 }], unit: '°C', scope: 't' }
+      : key === 'humi' ? { points: [{ at: 3000, value: 61 }], unit: '%', scope: 'h' } : undefined;
+    t.set('chartLookup', lookup);
+    expect(t.host.textContent).toContain('23°C');
+    t.host.querySelectorAll<HTMLButtonElement>('.series button')[1].click();
+    t.fixture.detectChanges();
+    expect(t.host.textContent).toContain('61%');
+    t.set('widget', { ...t.widget, key1: ' temp ' });
+    expect(t.host.querySelector('svg')).toBeNull();
+    expect(t.command).not.toHaveBeenCalled();
+  });
+
   it('renders series labels for both chart formats without inventing history', () => {
     const t = render('cha', { series: [null, { key: 'temp', label: '温度', color: 'url(unsafe)' }] });
     expect(t.host.querySelector('.series')?.textContent).toContain('温度');
@@ -447,8 +683,11 @@ describe('imported original Blinker tiles', () => {
 
   it('uses exact digits for 64-bit counts in both data and text widgets', () => {
     const count = BigInt('18446744073709551615');
-    const t = render('num', { lstyle: 4, uni: '次' }, count);
+    const t = render('num', { lstyle: 4, uni: '次', val: '18446744073709551615' });
     expect(t.host.querySelector('.gauge-value')?.textContent).toBe('18446744073709551615');
+    t.set('value', count);
+    expect(t.host.querySelector('.gauge-value')?.textContent).toBe('18446744073709551615');
+    expect(t.host.querySelector('fieldset')?.classList.contains('long-reading')).toBe(true);
     expect(t.host.querySelector('.gauge .amount')?.getAttribute('stroke-dasharray')).toBe('100 100');
     t.set('value', BigInt('-9223372036854775808'));
     expect(t.host.querySelector('.gauge-value')?.textContent).toBe('-9223372036854775808');

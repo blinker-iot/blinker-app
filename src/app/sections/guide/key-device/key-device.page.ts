@@ -1,3 +1,4 @@
+import { prepareKeyDeviceGuide } from '../../../core/services/first-device-guide';
 import {
   ChangeDetectionStrategy,
   ChangeDetectorRef,
@@ -6,6 +7,7 @@ import {
 } from '@angular/core';
 import { ActivatedRoute, Router } from '@angular/router';
 import { takeLegacyKeyRequest } from '../../legacy-device-migration/legacy-key-request';
+import { legacyAccessRejection } from '../../legacy-device-migration/legacy-access-feedback';
 import { LegacyImportRecord, legacySource } from '../../../core/model/legacy-import.model';
 import { LegacyImportService } from '../../../core/services/legacy-import.service';
 import { FormsModule } from '@angular/forms';
@@ -92,6 +94,7 @@ void loop() {
   private idempotencyKey = '';
   private idempotencyName = '';
   private revealContext: DeviceKeyContext | null = null;
+  private confirmGuide?: () => void;
   private operationGeneration = 0;
   private observedSessionEpoch: number;
   private readonly authChangeSubscription: Subscription;
@@ -199,6 +202,8 @@ void loop() {
 
     this.clearSecretKey();
     this.revealContext = null;
+    this.confirmGuide = undefined;
+    const guide = !this.source && !this.isMigration ? prepareKeyDeviceGuide(this.dataService) : undefined;
     const operationGeneration = ++this.operationGeneration;
     const sessionEpoch = this.dataService.sessionEpoch;
     this.phase = 'creating';
@@ -218,6 +223,11 @@ void loop() {
         && (response.status === 200 || response.status === 201)) {
         this.legacyImports.confirmEnrollment(this.source, device.logicalDeviceId);
       }
+      if (guide && !this.source && !this.isMigration && device.state === 'active' && device.deviceType === 'diy'
+        && response.status === 201 && response.data.replayed === false) {
+        const { logicalDeviceId, tenantId } = device;
+        this.confirmGuide = () => guide(logicalDeviceId, tenantId);
+      }
       this.revealContext = {
         logicalDeviceId: device.logicalDeviceId,
         credentialVersion: device.credentialVersion,
@@ -225,6 +235,14 @@ void loop() {
       };
     } catch (error) {
       if (!this.isOperationActive(operationGeneration, sessionEpoch)) return;
+      const rejection = this.source && legacyAccessRejection(error);
+      if (rejection) {
+        this.phase = 'create-blocked';
+        this.createBlockedTitleKey = 'DEVICE_GUIDE.KEY_CREATE_BLOCKED_TITLE';
+        this.keyError = rejection;
+        this.cd.markForCheck();
+        return;
+      }
       this.phase = this.isTerminalV2Error(error)
         || (error instanceof GatewayHttpError && [405, 410].includes(error.httpStatus))
         ? 'create-blocked'
@@ -296,6 +314,8 @@ void loop() {
         this.finishError = this.translate.instant('DEVICE_GUIDE.BLE_REGISTRATION_REFRESH_FAILED');
         return;
       }
+      if (!this.source && !this.isMigration) this.confirmGuide?.();
+      this.confirmGuide = undefined;
       let opened = false;
       try {
         opened = await this.navController.navigateRoot(`/device/${encodeURIComponent(logicalDeviceId)}`);
@@ -372,6 +392,7 @@ void loop() {
     this.sourceLoading = false;
     this.clearSecretKey();
     this.revealContext = null;
+    this.confirmGuide = undefined;
     this.idempotencyKey = '';
     this.idempotencyName = '';
     this.keyError = '';

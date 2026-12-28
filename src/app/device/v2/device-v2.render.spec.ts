@@ -145,7 +145,7 @@ describe('embedded DeviceV2 asynchronous status rendering', () => {
     const fixture = TestBed.createComponent(EmbeddedDeviceHost);
     fixture.autoDetectChanges();
     const root: HTMLElement = fixture.nativeElement;
-    expect(linkedLayout).toHaveBeenCalledWith('test-device');
+    expect(linkedLayout).toHaveBeenCalledWith('test-device', expect.any(Function));
     await vi.waitFor(() => expect(root.querySelector('app-imported-layout [data-key="free-form-key"]')).toBeTruthy());
     expect(root.textContent).not.toContain('字段不兼容');
     const child: DeviceV2Page = fixture.debugElement.query(By.directive(DeviceV2Page)).componentInstance;

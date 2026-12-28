@@ -33,6 +33,7 @@ class ModalStub {
 
 @Component({ selector: 'deviceblock', template: '' })
 class PreviewStub {
+  @Input() settingsPreview = false;
   @Input() device?: BlinkerDevice;
   @Input() wide = false;
   @Input() bindings?: readonly HomeCardBinding[];
@@ -201,6 +202,7 @@ describe('home card settings nested draft (production template, explicit local d
     expect(fixture.nativeElement.querySelector('h2')?.textContent).toBe('客厅温控');
     expect(panel.fields().map(field => field.key)).toEqual(['temperature', 'power', 'level', 'text']);
     expect([...select('添加底部小块').options].map(option => option.textContent)).toEqual(['选择能力', '亮度', '提示']);
+    expect(preview().settingsPreview).toBe(true);
     expect(preview().device).toBe(data.device.dict['a']); expect(preview().bindings).toEqual(initial);
     expect(deviceCardMetrics(preview().device, states['a'].value, preview().bindings).map(metric => metric.display)).toEqual(['0', '关闭']);
     expect(Object.keys(ui)).toEqual(['watchState']); expect(ui.watchState).toHaveBeenCalledWith('a');

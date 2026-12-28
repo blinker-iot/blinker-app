@@ -1,16 +1,18 @@
-import { ChangeDetectionStrategy, Component, DoCheck, EventEmitter, Input, Output } from '@angular/core';
+import { ChangeDetectionStrategy, Component, DoCheck, OnDestroy, ViewChild, EventEmitter, Input, Output } from '@angular/core';
+import { OriginalSwitchMotion } from './original-switch-motion';
+import { OriginalHistoryComponent, type ChartLookup, type ChartSeries } from './original-history';
 import { NativeService } from '../../core/services/native.service';
 import { LayouterService } from '../layouter.service';
 import { WidgetButtonComponent } from '../layouter2/widgets/widget-button/widget-button';
 import { WidgetInputComponent } from '../layouter2/widgets/widget-input/widget-input';
-import { WidgetNumberComponent } from '../layouter2/widgets/widget-number/widget-number';
+import { WidgetNumberComponent, widgetNumberReading } from '../layouter2/widgets/widget-number/widget-number';
 import { WidgetRangeComponent } from '../layouter2/widgets/widget-range/widget-range';
 import { WidgetTextComponent } from '../layouter2/widgets/widget-text/widget-text';
 import { originalSkin, type OriginalWidget } from './imported-document';
 import type { DeviceUiEndpoint } from '../../core/device-v2/device-ui.port';
 import { acceptsOriginalCommand } from './original-binding';
 import { adjacentValue, originalRange } from './original-range';
-import { defaultColor, numeric, rgb, seriesColors, textSize, widgetValue } from './original-widget-values';
+import { defaultColor, numeric, rgb, seriesColors, textSize, displayWidgetValue as widgetValue } from './original-widget-values';
 
 const SPECIAL = new Map([
   ['map', ['地图', 'fal fa-map']], ['vid', ['视频', 'fal fa-video']],
@@ -36,6 +38,16 @@ function icon(value: unknown): string {
     ? name : 'fal fa-circle';
 }
 
+// A 2.0 heading may be white for the original photo. Pasting only the
+// components onto a plain board must not turn that label white on white.
+function captionInk(hex?: string): string | undefined {
+  if (!hex) return undefined;
+  const value = Number.parseInt(hex.slice(1), 16);
+  const r = value >> 16, g = (value >> 8) & 255, b = value & 255;
+  const luma = 0.299 * r + 0.587 * g + 0.114 * b;
+  return luma > 205 ? `var(--plain-caption-ink, ${hex})` : hex;
+}
+
 function imageSource(w: OriginalWidget, value: unknown): string {
   const index = numeric(value ?? w['img'] ?? 0);
   if (index === undefined || !Number.isInteger(index) || index < 0 || index >= 20 || !Array.isArray(w['list'])) return '';
@@ -56,18 +68,20 @@ const gaugeArcs: Record<number, string> = {
 
 function chartSeries(w: OriginalWidget) {
   const sources: unknown[] = Array.isArray(w['series']) ? w['series'] : [];
-  const result: { label: string; color: string }[] = [];
+  const result: ChartSeries[] = [];
   // Match by original slot, not by the index after filtering out empty keys.
   // Local drafts keep only three scalar overrides, never the imported series.
   for (let i = 0; i < Math.min(16, Math.max(3, sources.length)); i++) {
     const source = sources[i];
     const item = source && typeof source === 'object' && !Array.isArray(source)
       ? source as Record<string, unknown> : undefined;
-    const key = text((i < 3 ? w['key' + i] : undefined) ?? item?.['key']);
+    const raw = (i < 3 ? w['key' + i] : undefined) ?? item?.['key'];
+    const key = text(raw);
     if (!key) continue;
     const label = (i < 3 ? w['t' + i] : undefined) ?? item?.['label'];
     const color = (i < 3 ? w['clr' + (i || '')] : undefined) ?? item?.['color'];
-    result.push({ label: typeof label === 'string' ? text(label) : reading(label) || key, color: rgb(color) ?? seriesColors[i % 3] });
+    result.push({ key: key === raw ? key : '', label: typeof label === 'string' ? text(label) : reading(label) || key,
+      color: rgb(color) ?? seriesColors[i % 3] });
   }
   return result;
 }
@@ -79,7 +93,7 @@ function chartSeries(w: OriginalWidget) {
   standalone: true,
   changeDetection: ChangeDetectionStrategy.Eager,
   imports: [WidgetTextComponent, WidgetNumberComponent, WidgetButtonComponent,
-    WidgetRangeComponent, WidgetInputComponent],
+    WidgetRangeComponent, WidgetInputComponent, OriginalHistoryComponent],
   viewProviders: [
     { provide: LayouterService, useValue: Object.freeze({ send: () => {} }) },
     { provide: NativeService, useValue: Object.freeze({ vibrate: () => {} }) },
@@ -87,13 +101,38 @@ function chartSeries(w: OriginalWidget) {
   templateUrl: './original-tile.html',
   styleUrls: ['./original-tile.scss'],
 })
-export class OriginalTileComponent implements DoCheck {
+export class OriginalTileComponent implements DoCheck, OnDestroy {
+  readonly motion = new OriginalSwitchMotion();
+  private controlSizeObserver?: ResizeObserver;
+
+  // Preserve the legacy widget's entire optical coordinate system at small
+  // grid sizes. Its inner [widget] node is stable across state changes.
+  @ViewChild(WidgetButtonComponent)
+  set buttonView(view: WidgetButtonComponent | undefined) {
+    this.controlSizeObserver?.disconnect();
+    this.controlSizeObserver = undefined;
+    if (!view) return;
+    const element = view.button.nativeElement as HTMLElement;
+    const resize = () => {
+      const size = Math.min(element.clientWidth, element.clientHeight);
+      if (size > 0) element.style.setProperty('--widget-control-scale', String(Math.max(0.62, Math.min(1, size / 100))));
+    };
+    resize();
+    if (typeof ResizeObserver !== 'undefined') {
+      this.controlSizeObserver = new ResizeObserver(resize);
+      this.controlSizeObserver.observe(element);
+    }
+  }
+
+  @Input() awaiting = false;
   @Input({ required: true }) widget!: OriginalWidget;
   @Input() value: unknown;
   @Input() endpoint?: DeviceUiEndpoint;
+  @Input() chartLookup?: ChartLookup;
+  @Input() chartEditing = false;
   @Input() interactive = false;
   @Input() controlScope = '';
-  @Output() readonly command = new EventEmitter<unknown>();
+  @Output() readonly tileCommand = new EventEmitter<unknown>();
 
   readonly displayDevice = { data: { display: {} } };
   type = '';
@@ -102,6 +141,7 @@ export class OriginalTileComponent implements DoCheck {
   placeholderIcon = '';
   subtitle = '';
   textColor?: string;
+  captionColor?: string;
   captionUnits = 1;
   captionCols = 1;
   showTextIcon = false;
@@ -112,10 +152,11 @@ export class OriginalTileComponent implements DoCheck {
   gaugeArc = '';
   readingLength = 0;
   monitor = '';
-  series: { label: string; color: string }[] = [];
+  series: ChartSeries[] = [];
   tabs: { label: string; icon: string; selected: boolean }[] = [];
   on = false;
   toggle = false;
+  unknownSwitch = false;
   enabled = false;
   min = 0;
   max = 100;
@@ -134,7 +175,7 @@ export class OriginalTileComponent implements DoCheck {
     const w = this.widget;
     // The layout editor changes individual properties on the same widget.
     // Observe just the consumed scalars, never serialize a whole imported record.
-    const inputs = [this.value, this.interactive, this.controlScope, w?.type, w?.key, w?.lstyle, w?.cols, w?.['t0'],
+    const inputs = [this.value, this.interactive, this.awaiting, this.controlScope, w?.type, w?.key, w?.lstyle, w?.cols, w?.['t0'],
       w?.['t1'], w?.['tex'], w?.['text'], w?.['mode'], w?.['swi'], w?.['switch'],
       w?.['min'], w?.['max'], w?.['step'], w?.['clr'], w?.['col'], w?.['color'],
       w?.['val'], w?.['value'], w?.['ico'], w?.['icon'], w?.['align'], w?.['size'], w?.['uni'], w?.['unit'],
@@ -165,7 +206,10 @@ export class OriginalTileComponent implements DoCheck {
     this.image = image;
     this.showTextIcon = !!text(glyph);
     this.textColor = rgb(widgetValue(w, 'clr'));
-    this.monitor = this.type === 'deb' ? reading(this.value ?? w['val'] ?? w['value']) : '';
+    this.captionColor = this.type === 'tex' ? captionInk(this.textColor) : undefined;
+    this.monitor = this.type === 'deb'
+      ? typeof this.value === 'string' ? this.value.slice(0, 4096) : reading(this.value ?? w['val'] ?? w['value'])
+      : '';
     this.series = this.type === 'cha' ? chartSeries(w) : [];
     const mask = text(this.value ?? w?.['val']);
     this.tabs = this.type === 'tab' ? [0, 1, 2, 3, 4].flatMap(i => {
@@ -177,15 +221,23 @@ export class OriginalTileComponent implements DoCheck {
     const mode = numeric(w?.['mode']) ?? 0;
     this.toggle = mode === 1;
     const state = this.value ?? w?.['swi'] ?? w?.['switch'];
-    this.on = state === true || state === 'on' || state === 1;
+    // Template defaults belong to unbound previews. A missing live reading
+    // must never satisfy a pending write, in either direction.
+    this.unknownSwitch = this.type === 'btn' && this.toggle && field?.role === 'property' &&
+      (!field.readable || typeof this.value !== 'boolean');
+    this.on = !this.unknownSwitch && (state === true || state === 'on' || state === 1);
     if (this.type === 'tim' && typeof state === 'string' && /^[01]{3}$/.test(state)) this.on = state !== '000';
-    if (this.type === 'btn' && this.toggle && this.on) this.label = this.subtitle || this.label;
+    // Both button factories seed t1 with a placeholder. Layouter2 kept
+    // showing t0 when switched on. Only a custom on-label should replace it.
+    if (this.type === 'btn' && this.toggle && this.on) {
+      this.label = this.subtitle || this.label;
+    }
     const numericControl = this.type === 'ran' || this.numericInput;
     const range = originalRange(w, numericControl || this.type === 'num' ? field : undefined);
     this.min = range?.min ?? 0;
     this.max = range?.max ?? 100;
     this.step = range?.step ?? 1;
-    this.enabled = this.interactive === true && !!key && ['btn', 'ran', 'inp', 'col'].includes(this.type) &&
+    this.enabled = this.interactive === true && !this.unknownSwitch && !!key && ['btn', 'ran', 'inp', 'col'].includes(this.type) &&
       (!numericControl || !!range) && (this.type !== 'btn' || mode === 0 || this.toggle);
     // A new target must never receive a late click or an old text draft.
     // A cloud-to-BLE handoff can keep both the field and its enabled state.
@@ -194,8 +246,9 @@ export class OriginalTileComponent implements DoCheck {
     // bounds should update the existing preview instead of replacing it.
     // A focused native input may fire change while Angular removes it. Its
     // handler compares the captured binding to this one before touching state.
-    const id = this.enabled ? JSON.stringify([this.type, key, field?.id, field?.key, field?.manifestKind, field?.manifestType,
+    const identity = this.enabled || this.awaiting ? JSON.stringify([this.type, key, field?.id, field?.key, field?.manifestKind, field?.manifestType,
       mode, this.min, this.max, this.step, this.numericInput, this.controlScope]) : '';
+    const id = this.enabled ? identity : '';
     if (this.binding.id !== id) this.binding = { id };
     const clr = this.textColor ?? defaultColor(w);
     this.color = rgb(this.value) ?? rgb(w?.['val']) ?? clr;
@@ -206,10 +259,16 @@ export class OriginalTileComponent implements DoCheck {
       }
       this.brightness = Math.min(255, Math.max(0, numeric(channels[3] ?? w['brightness']) ?? 0));
     }
-    const v = numeric(this.value ?? w?.['val'] ?? w?.['value']);
-    // The codec returns 64-bit counters outside the safe JS integer range
-    // as bigint. Keep their exact digits in readouts, never in controls.
-    const readout = this.type === 'num' && typeof this.value === 'bigint' ? String(this.value) : v;
+    // The 2.6 Dashboard slider is display-only. A saved value is not a fresh
+    // reading, even if the same numeric field is writable on a newer device.
+    const slider = this.type === 'sli';
+    const sample = slider ? this.value : this.value ?? w?.['val'] ?? w?.['value'];
+    const v = numeric(sample);
+    // Counters can arrive as bigint or as integer text in a saved layout.
+    // Keep their exact digits in readouts, never in controls.
+    const exactCounter = typeof sample === 'bigint' || (typeof sample === 'string' && v !== undefined &&
+      Math.abs(v) > Number.MAX_SAFE_INTEGER && /^[+-]?\d+$/.test(sample.trim()));
+    const readout = (this.type === 'num' || slider) && exactCounter ? String(sample).trim() : v;
     const style = numeric(w?.lstyle) ?? 0;
     const maxStyle = this.type === 'tex' ? 6 : this.type === 'btn' ? 4 : 5;
     const missingReading = this.type === 'tex' && style === 6 && field?.readable &&
@@ -228,8 +287,10 @@ export class OriginalTileComponent implements DoCheck {
       swi: this.on ? 'on' : 'off', mode,
     };
     this.readingValue = this.display.val;
+    const movingSwitch = this.type === 'btn' && this.toggle && (this.display.lstyle === 1 || this.display.lstyle === 3);
+    this.motion.sync(movingSwitch && !this.unknownSwitch && identity ? identity + ':' + this.display.lstyle : '', this.on, this.awaiting);
     if (this.binding.draft !== undefined) this.display.val = this.binding.draft;
-    this.readingLength = this.type === 'num' ? String(this.readingValue).length : 0;
+    this.readingLength = this.type === 'num' ? String(widgetNumberReading(this.readingValue)).length : 0;
     this.gaugeArc = this.type === 'num' ? gaugeArcs[this.display.lstyle] ?? '' : '';
     if (this.type === 'tex') {
       this.captionCols = Math.min(8, Math.max(1, numeric(w.cols) ?? 1));
@@ -238,6 +299,14 @@ export class OriginalTileComponent implements DoCheck {
       this.captionUnits = Math.max(1, Array.from(this.display.t0)
         .reduce((width, char) => width + (/^[0-9a-z ]$/.test(char) ? .6 : 1), 0));
     }
+  }
+
+  // An actual reading can exceed the last selectable tick. Keep the knob
+  // bounded and the command numeric, but show the exact measurement.
+  get rangeReadout(): number | string {
+    if (!this.display.uni || this.binding.draft !== undefined) return this.display.val;
+    const sample = this.value ?? this.widget?.['val'] ?? this.widget?.['value'];
+    return typeof sample === 'bigint' || numeric(sample) !== undefined ? reading(sample) : this.display.val;
   }
 
   get rangePercent(): number {
@@ -249,8 +318,15 @@ export class OriginalTileComponent implements DoCheck {
     return this.display.val === '—' ? 0 : Math.min(100, Math.max(0, this.rangePercent));
   }
 
+  ngOnDestroy(): void {
+    this.controlSizeObserver?.disconnect();
+    this.motion.reset();
+  }
+
   press(): void {
-    if (this.enabled && this.type === 'btn') this.command.emit(this.toggle ? !this.on : null);
+    if (!this.enabled || this.awaiting || this.type !== 'btn') return;
+    if (!this.motion.allowClick()) return;
+    this.tileCommand.emit(this.toggle ? !this.on : null);
   }
 
   editNumber(): void {
@@ -277,7 +353,7 @@ export class OriginalTileComponent implements DoCheck {
     if (commit && this.endpoint && !acceptsOriginalCommand(this.widget, this.endpoint, value)) return;
     if (!commit && this.endpoint) this.binding.draft = value;
     if (!commit || !this.endpoint) this.display = { ...this.display, val: value };
-    if (commit) this.command.emit(value);
+    if (commit) this.tileCommand.emit(value);
   }
 
   adjust(direction: 1 | -1): void {
@@ -298,13 +374,13 @@ export class OriginalTileComponent implements DoCheck {
     event.preventDefault();
     event.stopPropagation();
     if (this.enabled && this.type === 'inp' && !this.numericInput && typeof draft === 'string' && draft.trim()) {
-      this.command.emit(draft);
+      this.tileCommand.emit(draft);
     }
   }
 
   chooseColor(hex: string): void {
     if (this.enabled && this.type === 'col' && /^#[a-f0-9]{6}$/i.test(hex)) {
-      this.command.emit(parseInt(hex.slice(1), 16));
+      this.tileCommand.emit(parseInt(hex.slice(1), 16));
     }
   }
 }

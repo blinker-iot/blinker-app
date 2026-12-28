@@ -2,9 +2,9 @@ import { of, Subject, throwError } from 'rxjs';
 import { HttpErrorResponse } from '@angular/common/http';
 import { GatewayHttpError } from '../model/response.model';
 import { previewKey } from './legacy-layout-preview';
-import { canUseLegacySource, hasLegacyLayout } from '../model/legacy-import.model';
+import { canStartLegacyCanvas, canUseLegacySource, hasLegacyLayout } from '../model/legacy-import.model';
 import { originalSkin, readOriginalDocument } from '../../device/imported-layout/imported-document';
-import { originalDraftKey, originalLinkedBlankDraftKey } from '../../device/imported-layout/original-draft';
+import { originalDraftKey, originalLinkedBlankDraftKey, originalPendingDraftKey, storeOriginalDraft } from '../../device/imported-layout/original-draft';
 import { API, isGatewayUrl } from '../../configs/api.config';
 import { LegacyImportService } from './legacy-import.service';
 
@@ -66,6 +66,137 @@ describe('legacy source inventory', () => {
     await expect(cold.service.detail(rows[0], true)).rejects.toMatchObject({ httpStatus: 503 });
     await expect(cold.service.enrollmentSource({ get: (key: keyof typeof source) => rows[0][key] } as any, 'key'))
       .rejects.toMatchObject({ httpStatus: 503 });
+  });
+
+  const garden = { ...source, logicalDeviceId: null, snapshot: { ...source.snapshot, layout: { format: 'none' } } };
+  const gardenDetail = () => of({ status: 200, data: garden });
+  const saveGarden = async (withDetail = true) => {
+    const h = harness(vi.fn().mockReturnValueOnce(page([garden])).mockImplementation(offline));
+    await h.service.load();
+    if (withDetail) {
+      h.get.mockReturnValueOnce(gardenDetail());
+      await h.service.detail(garden, true);
+    }
+    const key = originalPendingDraftKey(originalDraftKey(garden, h.data.auth)!);
+    const raw = storeOriginalDraft(key, { dashboard: [], config: {} }, [{ index: -1,
+      widget: { type: 'tex', key: 'temp', t0: '花园温度', x: 0, y: 0, cols: 4, rows: 1, lstyle: 0 } }],
+    { headerColor: 'transparent', headerStyle: 'dark', background: { img: 'assets/img/bg/1.jpg', isFull: true } });
+    return { ...h, key, raw };
+  };
+
+  it('reopens a saved pending blank canvas offline only for display and never copies the draft to the directory', async () => {
+    const { get, service, data, key, raw } = await saveGarden();
+    get.mockReturnValueOnce(page([{ ...garden, snapshot: { ...garden.snapshot, displayName: '新花园' } }]));
+    await service.load();
+    const cachedCards = localStorage.getItem(previewKey(data.auth, API.ACCOUNT.LEGACY_IMPORTS)! + 'cards:1')!;
+    expect(cachedCards).not.toMatch(/花园温度|dashboard|old-id/);
+    const cold = harness(vi.fn().mockImplementation(offline));
+    await expect(cold.service.load()).rejects.toThrow();
+    const preview = await cold.service.detail(garden, true);
+    expect(preview).toMatchObject({ previewOnly: true, logicalDeviceId: null, snapshot: { disabled: true, displayName: '新花园' } });
+    const doc = readOriginalDocument(preview.snapshot.layout);
+    expect(doc?.dashboard[0]['t0']).toBe('花园温度');
+    expect(originalSkin(doc).background.img).toBe('assets/img/bg/1.jpg');
+    expect(canStartLegacyCanvas(preview)).toBe(false);
+    expect(canUseLegacySource(preview, 'key')).toBe(false);
+    expect(canUseLegacySource(preview, 'ble')).toBe(false);
+    await expect(cold.service.detail(garden)).rejects.toThrow();
+    expect(localStorage.getItem(key)).toBe(raw);
+    cold.get.mockReturnValueOnce(gardenDetail());
+    await expect(cold.service.detail(garden, true)).resolves.toEqual(garden);
+  });
+
+  it('reopens a background-only pending draft offline after a confirmed blank detail without granting access', async () => {
+    const { service, data, key, get } = await saveGarden(false);
+    const skin = { headerColor: 'transparent' as const, headerStyle: 'light' as const,
+      background: { img: 'https://images.invalid/my-garden.jpg', isFull: true } };
+    const raw = storeOriginalDraft(key, { dashboard: [], config: {} }, [], skin);
+    expect(service.cachedLayout(garden)).toBeUndefined();
+    get.mockReturnValueOnce(gardenDetail());
+    await service.detail(garden, true);
+    const cold = harness(vi.fn().mockImplementation(offline));
+    await expect(cold.service.load()).rejects.toThrow();
+    const preview = await cold.service.detail(garden, true);
+    expect(preview).toMatchObject({ previewOnly: true, pendingCanvasPreview: true, logicalDeviceId: null,
+      snapshot: { disabled: true } });
+    expect(readOriginalDocument(preview.snapshot.layout)).toEqual({ dashboard: [], config: skin });
+    expect(canStartLegacyCanvas(preview)).toBe(false);
+    expect(canUseLegacySource(preview, 'key')).toBe(false);
+    expect(canUseLegacySource(preview, 'ble')).toBe(false);
+    await expect(cold.service.detail(garden)).rejects.toThrow();
+    expect(localStorage.getItem(previewKey(data.auth, API.ACCOUNT.LEGACY_IMPORTS)! + 'cards:1')).not.toContain('my-garden');
+    expect(localStorage.getItem(key)).toBe(raw);
+  });
+
+  it('does not infer a pending baseline from a directory card, empty or corrupt local content, or another account', async () => {
+    const { service, data, get, key, raw } = await saveGarden(false);
+    await expect(service.detail(garden, true)).rejects.toThrow();
+    get.mockReturnValueOnce(gardenDetail());
+    await service.detail(garden, true);
+    expect(service.cachedLayout(garden)?.previewOnly).toBe(true);
+    for (const value of ['', 'invalid', '{"identity":"[]","items":[]}']) {
+      localStorage.setItem(key, value);
+      expect(service.cachedLayout(garden)).toBeUndefined();
+    }
+    localStorage.setItem(key, raw!);
+    data.auth = { uuid: 'different', accessToken: 'other' };
+    data.authDataChanged.next();
+    expect(service.cachedLayout(garden)).toBeUndefined();
+    expect(localStorage.getItem(key)).toBe(raw);
+  });
+
+  it.each(['removed', 'disabled', 'linked', 'new layout', 'issues', 'denied'])(
+    'retires a saved pending canvas on %s until re-confirmed by a matching detail', async reason => {
+      const { service, get, key, raw } = await saveGarden();
+      expect(service.cachedLayout(garden)?.previewOnly).toBe(true);
+      const invalid = vi.fn();
+      service.displayInvalidated.subscribe(invalid);
+      if (reason === 'denied') {
+        get.mockReturnValueOnce(throwError(() => new HttpErrorResponse({ status: 403 })));
+        await expect(service.detail(garden, true)).rejects.toThrow();
+      } else {
+        const changed = reason === 'linked' ? { ...garden, logicalDeviceId: 'device_new' } :
+          { ...garden, snapshot: { ...garden.snapshot, disabled: reason === 'disabled',
+            issues: reason === 'issues' ? [{ code: 'INVALID_STRUCTURE', path: 'layout' }] : [],
+            layout: { format: reason === 'new layout' ? 'layouter' : 'none' } } };
+        get.mockReturnValueOnce(page(reason === 'removed' ? [] : [changed]));
+        await service.load();
+      }
+      expect(invalid).toHaveBeenCalled();
+      get.mockReturnValueOnce(page([garden]));
+      await service.load();
+      await expect(service.detail(garden, true)).rejects.toThrow();
+      expect(localStorage.getItem(key)).toBe(raw);
+      get.mockReturnValueOnce(gardenDetail());
+      await service.detail(garden, true);
+      expect(service.cachedLayout(garden)?.previewOnly).toBe(true);
+    });
+
+  it('withdraws a disputed pending preview across an incremental sync and ignores a late pre-conflict detail', async () => {
+    const { data, key, raw } = await saveGarden();
+    const late = new Subject<unknown>();
+    const get = vi.fn().mockReturnValueOnce(offline()).mockReturnValueOnce(late).mockImplementation(offline);
+    const post = vi.fn().mockReturnValue(of({ status: 200, data: { results: [{ sourceCollection: garden.sourceCollection,
+      sourceId: garden.sourceId, code: 'LEGACY_DEVICE_OWNERSHIP_CONFLICT' }] } }));
+    const service = new LegacyImportService({ get, post } as any, data as any);
+    await expect(service.load()).rejects.toThrow();
+    expect(service.cachedLayout(garden)?.previewOnly).toBe(true);
+    const invalid = vi.fn();
+    service.displayInvalidated.subscribe(invalid);
+    const reading = service.detail(garden, true);
+    await service.sync('fixture', 0);
+    expect(invalid).toHaveBeenCalledWith(expect.objectContaining({ sourceId: garden.sourceId }));
+    late.next({ status: 200, data: garden });
+    await expect(reading).rejects.toThrow();
+    expect(service.cachedLayout(garden)).toBeUndefined();
+    expect(await coldCards()).toEqual([]);
+    expect(localStorage.getItem(key)).toBe(raw);
+    get.mockReturnValueOnce(page([garden]));
+    await service.load();
+    await expect(service.detail(garden, true)).rejects.toThrow();
+    get.mockReturnValueOnce(gardenDetail());
+    await service.detail(garden, true);
+    expect(service.cachedLayout(garden)?.previewOnly).toBe(true);
   });
 
   it('fills only the missing card alongside eleven verified offline previews', async () => {
@@ -174,6 +305,58 @@ describe('legacy source inventory', () => {
       subA.unsubscribe();
       subB.unsubscribe();
     }
+  });
+
+  it('starts only the first linked read with a scoped display projection and never demotes a live editor on refresh', async () => {
+    const first = new Subject<unknown>(), refresh = new Subject<unknown>();
+    const { service, get } = harness(vi.fn().mockReturnValueOnce(of({ status: 200, data: full }))
+      .mockReturnValueOnce(page([summary])).mockReturnValueOnce(first)
+      .mockReturnValueOnce(page([summary])).mockReturnValueOnce(refresh));
+    await service.detail(source);
+    await service.load();
+    const update = vi.fn(), opening = vi.fn();
+    const sub = service.linkedLayout('device_a', opening).subscribe(update);
+    try {
+      expect(update).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+        previewOnly: true, logicalDeviceId: 'device_a', snapshot: expect.objectContaining({ disabled: true }),
+      }));
+      expect(JSON.stringify(update.mock.lastCall)).not.toMatch(/private-|sensitive|secret-value/);
+      expect(opening).not.toHaveBeenCalled();
+      first.next({ status: 200, data: full });
+      await vi.waitFor(() => expect(update).toHaveBeenLastCalledWith(full));
+      await service.load();
+      expect(update).toHaveBeenCalledTimes(2);
+      expect(update).toHaveBeenLastCalledWith(full);
+      expect(get).toHaveBeenCalledTimes(5);
+      refresh.next({ status: 200, data: full });
+      await vi.waitFor(() => expect(update).toHaveBeenCalledTimes(3));
+    } finally { sub.unsubscribe(); }
+  });
+
+  it('never borrows a display from another account, target or an ambiguous link on entry', async () => {
+    const seed = harness(vi.fn().mockReturnValue(of({ status: 200, data: full })));
+    await seed.service.detail(source);
+    const other = harness(vi.fn().mockReturnValueOnce(page([summary])).mockReturnValueOnce(new Subject()));
+    other.data.auth.uuid = 'other-owner';
+    await other.service.load();
+    const update = vi.fn(), opening = vi.fn();
+    const sub = other.service.linkedLayout('device_a', opening).subscribe(update);
+    expect(opening).toHaveBeenCalledExactlyOnceWith(summary);
+    expect(update).not.toHaveBeenCalled();
+    sub.unsubscribe();
+
+    const { service, get } = harness(vi.fn().mockReturnValueOnce(page([summary, { ...summary, sourceId: 'b'.repeat(24) }])));
+    await service.load();
+    const ambiguous = service.linkedLayout('device_a', opening).subscribe(update);
+    expect(update).toHaveBeenCalledExactlyOnceWith(undefined);
+    expect(get).toHaveBeenCalledOnce();
+    ambiguous.unsubscribe();
+    service.records.next([{ ...summary, logicalDeviceId: 'device_b' }]);
+    get.mockReturnValueOnce(new Subject());
+    const reassigned = service.linkedLayout('device_b', opening).subscribe(update);
+    expect(update).toHaveBeenCalledOnce();
+    expect(opening.mock.lastCall?.[0].logicalDeviceId).toBe('device_b');
+    reassigned.unsubscribe();
   });
 
   it('does not restart or grant an enrollment read over a concurrent list completion', async () => {
@@ -818,5 +1001,78 @@ describe('legacy source inventory', () => {
     const { service } = harness(vi.fn(() => of({ status: 200, data: { items: [source], nextCursor: 'repeat' } })));
     await expect(service.load()).rejects.toThrow('分页未完成');
     expect(service.records.value).toEqual([]);
+  });
+});
+
+
+describe('legacy interrupted continuation is session-only and single-use', () => {
+  const preview = () => ({ authorization: 'synthetic-continuation', items: [], issues: [],
+    nextPage: null, previewComplete: true, total: 2, expiresAt: Date.now() + 60_000 });
+  const receipt = (nextOffset: number | null = 1) => ({ results: [], nextOffset,
+    summary: { total: 2, processed: 1, saved: 1, failed: 0, incomplete: 0, complete: nextOffset === null },
+    expiresAt: Date.now() + 60_000 });
+  beforeEach(() => { localStorage.setItem('service-region', 'China'); vi.useFakeTimers(); vi.setSystemTime(new Date('2030-01-01T00:00:00Z')); });
+  afterEach(() => { vi.useRealTimers(); localStorage.clear(); vi.restoreAllMocks(); });
+
+  it('takes the same-session continuation once without modifying the formal inventory or reading HTTP', () => {
+    const f = harness(); const p = preview(), r = receipt();
+    const inventory = f.service.records.value;
+    const names = new Map([['devices/a', 'Lamp']]);
+    f.service.rememberInterrupted(p, r, names);
+    names.clear();
+    expect(f.service.takeInterrupted()).toEqual({ preview: p, receipt: r, names: new Map([['devices/a', 'Lamp']]) });
+    expect(f.service.takeInterrupted()).toBeUndefined();
+    expect(f.service.records.value).toBe(inventory);
+    expect(f.get).not.toHaveBeenCalled();
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('clears explicitly and replaces an earlier continuation instead of retaining two', () => {
+    const f = harness(); f.service.rememberInterrupted(preview());
+    const next = { ...preview(), authorization: 'second-synthetic' };
+    f.service.rememberInterrupted(next);
+    expect(vi.getTimerCount()).toBe(1);
+    expect(f.service.takeInterrupted()?.preview.authorization).toBe(next.authorization);
+    f.service.rememberInterrupted(preview()); f.service.clearInterrupted();
+    expect(f.service.takeInterrupted()).toBeUndefined();
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it.each(['epoch', 'account', 'logout', 'region'] as const)('rejects continuation after %s changes', change => {
+    const f = harness(); f.service.rememberInterrupted(preview());
+    if (change === 'epoch') f.data.sessionEpoch++;
+    if (change === 'account') f.data.auth = { accessToken: 'other-test', uuid: 'other-owner' };
+    if (change === 'logout') f.data.auth = { accessToken: '', uuid: '' };
+    if (change === 'region') localStorage.setItem('service-region', 'Global');
+    f.data.authDataChanged.next();
+    expect(f.service.takeInterrupted()).toBeUndefined();
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it.each(['expired', 'complete', 'empty-token'] as const)('does not remember %s work', mode => {
+    const f = harness(), p = preview();
+    if (mode === 'expired') p.expiresAt = Date.now();
+    if (mode === 'empty-token') p.authorization = '';
+    f.service.rememberInterrupted(p, mode === 'complete' ? receipt(null) : undefined);
+    expect(f.service.takeInterrupted()).toBeUndefined();
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('expires at the server deadline and caps longer retention at thirty minutes', () => {
+    const f = harness(); f.service.rememberInterrupted(preview());
+    vi.advanceTimersByTime(60_000);
+    expect(f.service.takeInterrupted()).toBeUndefined();
+    f.service.rememberInterrupted({ ...preview(), expiresAt: Date.now() + 60 * 60_000 });
+    vi.advanceTimersByTime(30 * 60_000);
+    expect(f.service.takeInterrupted()).toBeUndefined();
+  });
+
+  it('does not persist the authorization or restore it in another service instance', () => {
+    const f = harness();
+    const write = vi.spyOn(Storage.prototype, 'setItem');
+    f.service.rememberInterrupted(preview(), receipt());
+    expect(write).not.toHaveBeenCalled();
+    expect(harness().service.takeInterrupted()).toBeUndefined();
+    expect(f.service.takeInterrupted()?.preview.authorization).toBe('synthetic-continuation');
   });
 });

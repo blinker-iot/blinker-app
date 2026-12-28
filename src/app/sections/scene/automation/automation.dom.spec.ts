@@ -1,3 +1,4 @@
+import { HttpErrorResponse } from '@angular/common/http';
 import { Component } from '@angular/core';
 import { ComponentFixture, TestBed } from '@angular/core/testing';
 import { By } from '@angular/platform-browser';
@@ -510,6 +511,91 @@ describe('automation rendered form management flow (local API/cache/storage doub
       [true, 'target', false, { kind: 'boolean-edge', direction: 'falling' }],
     ]);
     expect(fixture.nativeElement.querySelectorAll('.rule-card')).toHaveLength(2);
+    expect(api.write).toHaveBeenCalledTimes(4);
+  });
+  it('DOM keeps opposite temperature rules independent across reentry, editing and disabling', async () => {
+    const pair = [
+      { name: '升温开启', direction: 'above', value: true, threshold: 30, trigger: '升至 30 或以上' },
+      { name: '降温关闭', direction: 'below', value: false, threshold: 28, trigger: '降至 28 或以下' },
+    ] as const;
+    for (const { name, direction, value, threshold } of pair) {
+      await click('新建自动化'); await input('ion-input', '名称', name);
+      await input('ion-select', '源属性', 'source:2'); await input('ion-select', '触发条件', direction);
+      await input('ion-input', '触发阈值', String(threshold)); await input('ion-input', '恢复幅度（回差）', '1');
+      await input('ion-select', '目标属性', 'target:1'); await input('ion-select', '目标值', value);
+      expect(fixture.nativeElement.querySelector('.threshold-warning')).toBeNull();
+      await click('保存自动化'); await click('启用'); await click('返回');
+    }
+    expect(api.write).toHaveBeenCalledTimes(4);
+    const [aboveId, belowId] = [api.write.mock.calls[0][0].ruleId, api.write.mock.calls[2][0].ruleId];
+    expect(aboveId).not.toBe(belowId);
+    const originalAbove = structuredClone(replies.get(aboveId)!.rule);
+    async function reenter() {
+      fixture.componentInstance.ionViewWillLeave(); fixture.detectChanges();
+      expect(fixture.nativeElement.querySelector('.rule-card')).toBeNull();
+      fixture.componentInstance.ionViewWillEnter(); await settled();
+      expect(fixture.nativeElement.querySelectorAll('.rule-card')).toHaveLength(2);
+    }
+    function card(name: string): HTMLElement {
+      return [...fixture.nativeElement.querySelectorAll('.rule-card')]
+        .find(node => node.querySelector('h3')?.textContent?.trim() === name)!;
+    }
+    await reenter();
+    for (const { name, direction, value, trigger, threshold } of pair) {
+      const ruleId = direction === 'above' ? aboveId : belowId;
+      expect(service.state().rules.find(rule => rule.ruleId === ruleId)).toMatchObject({
+        name, enabled: true, definitionRevision: 2, status: 'waiting-baseline',
+        source: { deviceId: 'source', key: 'temperature', valueType: 'float32' },
+        condition: { kind: 'numeric-threshold', direction, threshold, hysteresis: 1 },
+        target: { deviceId: 'target', key: 'power', value },
+      });
+      expect(card(name).querySelector('.rule-status')?.textContent).toContain('已启用');
+      expect(card(name).textContent).toContain(trigger);
+      expect(card(name).textContent).toContain(value ? '电源开关：开' : '电源开关：关');
+    }
+    card('降温关闭').querySelector('ion-button')!.click(); await settled();
+    expect(api.get).toHaveBeenLastCalledWith(belowId, expect.any(AbortSignal));
+    await click('编辑'); await input('ion-input', '恢复幅度（回差）', '2'); await click('保存修改');
+    expect(api.write.mock.calls[4][0]).toMatchObject({ ruleId: belowId, body: { expectedRevision: 2,
+      enabled: true, condition: { direction: 'below', threshold: 28, hysteresis: 2 }, target: { value: false } } });
+    await click('停用'); await reenter();
+    expect(api.write).toHaveBeenCalledTimes(6);
+    expect(api.write.mock.calls[5][0]).toMatchObject({ ruleId: belowId, body: { expectedRevision: 3, enabled: false } });
+    expect(service.state().rules.find(rule => rule.ruleId === belowId)).toMatchObject({
+      enabled: false, definitionRevision: 4, status: 'disabled', target: { value: false },
+      condition: { kind: 'numeric-threshold', direction: 'below', threshold: 28, hysteresis: 2 },
+    });
+    expect(service.state().rules.find(rule => rule.ruleId === aboveId)).toEqual(originalAbove);
+    expect(card('升温开启').querySelector('.rule-status')?.textContent).toContain('已启用');
+    expect(card('降温关闭').querySelector('.rule-status')?.textContent).toContain('未启用');
+  });
+  it('warns about overlapping opposite actions and keeps both definitions when activation is rejected', async () => {
+    for (const direction of ['above', 'below']) {
+      await click('新建自动化'); await input('ion-input', '名称', direction === 'above' ? '开启风扇' : '关闭风扇');
+      await input('ion-select', '源属性', 'source:2'); await input('ion-select', '触发条件', direction);
+      await input('ion-input', '触发阈值', '30'); await input('ion-input', '恢复幅度（回差）', '1');
+      await input('ion-select', '目标属性', 'target:1');
+      const warning = () => fixture.nativeElement.querySelector('.threshold-warning')?.textContent;
+      expect(warning()).toBeUndefined(); // Same target value.
+      if (direction === 'above') {
+        await click('保存自动化'); await click('启用'); await click('返回');
+      } else {
+        await input('ion-select', '目标值', false);
+        expect(warning()).toContain('开启风扇');
+        expect(warning()).toContain('下降阈值需小于 30');
+        await input('ion-input', '触发阈值', '31'); expect(warning()).toContain('小于 30');
+        await input('ion-input', '触发阈值', '28'); expect(warning()).toBeUndefined();
+        await input('ion-input', '触发阈值', '30'); await click('保存自动化');
+      }
+    }
+    const before = structuredClone(service.state().rules);
+    api.write.mockRejectedValueOnce(new HttpErrorResponse({ status: 409, error: { errorCode: 'AUTOMATION_TARGET_CONFLICT' } }));
+    await click('启用');
+    expect(fixture.nativeElement.querySelector('[role=alert]')?.textContent).toContain('可能同时触发');
+    expect(service.state().rules).toEqual(before);
+    expect(service.state().detail?.rule).toMatchObject({ name: '关闭风扇', enabled: false });
+    expect(await client.pending()).toEqual([]);
+    expect(fixture.nativeElement.querySelector('.pending')).toBeNull();
     expect(api.write).toHaveBeenCalledTimes(4);
   });
   it('DOM keeps the opposite rule visible when a pending create has no detail yet', async () => {

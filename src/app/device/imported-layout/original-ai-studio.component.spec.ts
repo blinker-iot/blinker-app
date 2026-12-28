@@ -8,9 +8,11 @@ import type { DeviceUiEndpoint } from '../../core/device-v2/device-ui.port';
 import { DeviceV2EndpointKind as Kind, DeviceV2ValueType as Type } from '../../core/protocol/device-v2/types';
 import { bindAuthSessionScope, captureAuthSessionScope } from '../../core/services/auth-session-scope';
 import { DataService } from '../../core/services/data.service';
+import { componentRequest, InterfaceGenerationService } from '../../sections/device/device-uic/interface-generation.service';
 import { readOriginalDocument } from './imported-document';
 import type { DraftEntry } from './original-draft';
 import { OriginalAiStudioComponent } from './original-ai-studio.component';
+import { loaded } from './original-picture.testing';
 
 const sw: DeviceUiEndpoint = { id: 4, key: 'private-relay', role: 'property', valueType: 'boolean',
   manifestType: Type.Boolean, manifestKind: Kind.Property, readable: true, writable: true, notifies: true, value: true };
@@ -44,6 +46,45 @@ describe('original layout generation from visible capabilities', () => {
     return { page, fixture, http, data, copyText, set, adopt };
   }
   afterEach(() => TestBed.resetTestingModule());
+
+  it('uses a readable AI canvas until its own image or the embedded editor background is ready', async () => {
+    const { fixture, set, adopt, page } = await mount(false);
+    const root = fixture.nativeElement as HTMLElement;
+    const picture = () => root.querySelector<HTMLImageElement>('.preview-background img');
+    const expectBackground = (shown: boolean) => {
+      expect(root.querySelector('.canvas')!.classList.contains('image-ready')).toBe(shown);
+      const board = root.querySelector<HTMLElement>('app-original-board')!;
+      expect(board.style.getPropertyValue('--plain-caption-ink')).toBe(shown ? '' : '#333');
+    };
+    const skin = { headerColor: 'transparent', headerStyle: 'dark', background: { img: 'assets/img/bg/1.jpg', isFull: false } };
+    set('skin', skin);
+    const first = picture()!;
+    expectBackground(false);
+    loaded(first);
+    fixture.detectChanges();
+    expectBackground(true);
+    const remote = { ...skin, background: { img: 'https://images.example.invalid/expired.jpg', isFull: true } };
+    set('skin', remote);
+    expectBackground(false);
+    const expired = picture()!;
+    expect(expired).not.toBe(first);
+    expired.dispatchEvent(new Event('load')); // no decoded pixels
+    fixture.detectChanges();
+    expectBackground(false);
+    expired.dispatchEvent(new Event('error'));
+    fixture.detectChanges();
+    expectBackground(false);
+    expect(page.skin).toEqual(remote);
+    set('offerApply', true);
+    expect(picture()).toBeNull();
+    expectBackground(false);
+    set('parentImageReady', true);
+    expectBackground(true);
+    set('parentImageReady', false);
+    expectBackground(false);
+    expect(picture()).toBeNull();
+    expect(adopt).not.toHaveBeenCalled();
+  });
 
   function background(t: Awaited<ReturnType<typeof mount>>, paused: boolean) {
     t.fixture.componentRef.setInput('backgrounded', paused);
@@ -320,6 +361,35 @@ describe('original layout generation from visible capabilities', () => {
     expect(t.adopt).not.toHaveBeenCalled();
   });
 
+  it('uses matching local aliases only after anonymous generation and preserves explicit titles', async () => {
+    const t = await mount();
+    const alias = { key: sw.key, kind: Kind.Property, type: Type.Boolean, displayName: '插座一号' };
+    const temp = { key: num.key, kind: Kind.Property, type: Type.Float32, displayName: '工作台温度' };
+    const long = { key: txt.key, kind: Kind.Property, type: Type.Text, displayName: '测'.repeat(22) };
+    const labels = () => t.page.entries.map(entry => entry.widget['t0']);
+    const initial = labels();
+    t.set('capabilityNames', [{ ...alias, kind: Kind.Action }, { ...temp, type: Type.Boolean }, long]);
+    expect(labels()).toEqual(initial);
+    t.set('capabilityNames', [alias, temp, long]);
+    expect(labels()).toEqual(['插座一号', '工作台温度', initial[2]]);
+    expect(t.fixture.nativeElement.textContent).toContain('插座一号');
+    const pending = t.page.generate();
+    const request = t.http.expectOne(API.INTERFACE_GENERATE);
+    expect(JSON.stringify(request.request.body)).not.toMatch(/插座一号|工作台温度|测测测|private-relay|private-note/);
+    const widgets = proposed.data.widgets.map(w => w.id === 'original-1'
+      ? { ...w, title: request.request.body.widgets[0].title } : w);
+    request.flush(JSON.stringify({ type: 'complete', data: { summary: '', widgets } }));
+    await pending;
+    t.fixture.detectChanges();
+    expect(labels()).toEqual(['室温', '插座一号']);
+    const preview = t.page.entries;
+    t.set('capabilityNames', [{ ...alias, displayName: '插座二号' }]);
+    expect(t.page.entries).toBe(preview);
+    t.page.reset();
+    expect(labels()).toEqual(['插座二号', initial[1], initial[2]]);
+    t.http.expectNone(API.INTERFACE_GENERATE);
+  });
+
   it('uses the component route once and binds the final validated proposal against local fields', async () => {
     const t = await mount();
     t.set('offerApply', true);
@@ -387,6 +457,8 @@ describe('original layout generation from visible capabilities', () => {
     expect(dom.querySelectorAll('input[type="range"]')).toHaveLength(1);
     const control = dom.querySelector<HTMLInputElement>('input[type="range"]')!;
     expect([control.min, control.max, control.step]).toEqual(['-5', '5', '2.5']);
+    expect(dom.querySelector('widget-range .textbox span:last-child')?.textContent).toBe('2.5°C');
+    expect(control.getAttribute('aria-valuetext')).toBe('2.5°C');
     expect(dom.querySelector('widget-number')?.textContent).toContain('17');
     t.page.adopt();
     await t.page.copy();
@@ -394,7 +466,7 @@ describe('original layout generation from visible capabilities', () => {
     const copied = readOriginalDocument({ format: 'layouter', data: t.copyText.mock.calls[0][0] })!.dashboard;
     for (const widgets of [adopted, copied]) {
       expect(widgets).toMatchObject([
-        { key: slider.key, type: 'ran', t0: '调温', min: -5, max: 5, step: 2.5 },
+        { key: slider.key, type: 'ran', t0: '调温', min: -5, max: 5, step: 2.5, uni: '°C' },
         { key: fixed.key, type: 'num', t0: '固定值', uni: '°C' },
       ]);
     }
@@ -462,14 +534,84 @@ describe('original layout generation from visible capabilities', () => {
     t.http.expectNone(API.INTERFACE_GENERATE);
   });
 
+  it.each([45, 64])('generates %i original Chinese readouts beyond the previous 4 KiB limit', async count => {
+    const t = await mount();
+    const endpoints = Array.from({ length: count }, (_, i) => ({ ...num, key: 'private-sensor-' + i, id: i + 1 }));
+    t.set('endpoints', endpoints);
+    t.page.prompt = count === 45 ? '🌱'.repeat(600) : '温度优先'.repeat(300);
+    expect(t.page.prompt.length).toBe(1200);
+    const pending = t.page.generate();
+    const request = t.http.expectOne(API.INTERFACE_GENERATE);
+    const wire = JSON.stringify(request.request.body);
+    expect(new TextEncoder().encode(wire).length).toBeGreaterThan(4096);
+    expect(wire).not.toContain('private-sensor-');
+    expect(request.request.body.widgets).toHaveLength(count);
+    const widgets = endpoints.map((_, i) => ({
+      id: 'original-' + (i + 1), title: '温室土壤湿度 ' + (i + 1), width: 4, emphasized: false,
+    })).reverse();
+    request.flush(JSON.stringify({ type: 'complete', data: { summary: '', widgets } }));
+    await pending;
+    expect(t.page.generated).toBe(true);
+    expect(t.page.entries.map(entry => entry.widget.key)).toEqual(endpoints.map(e => e.key).reverse());
+    expect(t.page.entries[0].widget).toMatchObject({ type: 'num', t0: '温室土壤湿度 ' + count, uni: '°C' });
+    t.http.expectNone(API.INTERFACE_GENERATE);
+  });
+
+  it('counts serialized UTF-8 bytes at the inclusive 32 KiB limit and keeps the last preview', async () => {
+    const t = await mount();
+    t.set('endpoints', Array.from({ length: 64 }, (_, i) => ({ ...num, key: 'sensor-' + i, id: i + 1 })));
+    t.page.prompt = '灯光';
+    // JSON escapes each control character as six bytes. Exercise the full
+    // body limit without exceeding either the 64-byte title or prompt limit.
+    const source = t.page['source'];
+    expect(source).toHaveLength(64);
+    for (const tile of source) tile.title = '\u0001'.repeat(64);
+    const byteLength = () => new TextEncoder().encode(JSON.stringify(componentRequest(t.page.prompt, source, 'natural'))).length;
+    const padding = 32768 - byteLength();
+    t.page.prompt += '\u0001'.repeat(Math.floor(padding / 6)) + 'x'.repeat(padding % 6);
+    expect(t.page.prompt.length + 1).toBeLessThanOrEqual(1200);
+    expect(byteLength()).toBe(32768);
+    const pending = t.page.generate();
+    const request = t.http.expectOne(API.INTERFACE_GENERATE);
+    expect(new TextEncoder().encode(JSON.stringify(request.request.body)).length).toBe(32768);
+    const widgets = source.map(({ id }, i) => ({ id, title: '温度' + i, width: 4, emphasized: false }));
+    request.flush(JSON.stringify({ type: 'complete', data: { summary: '', widgets } }));
+    await pending;
+    expect(t.page.generated).toBe(true);
+    const previous = t.page.entries;
+    t.page.prompt += 'x';
+    expect(byteLength()).toBe(32769);
+    await t.page.generate();
+    t.http.expectNone(API.INTERFACE_GENERATE);
+    expect(t.page.entries).toBe(previous);
+    expect(t.page.message).toContain('超出上限');
+  });
+
+  it.each([400, 413])('keeps the previous proposal if a deployment rejects the request with %i', async httpStatus => {
+    const t = await mount();
+    await generateOnce(t);
+    const previous = t.page.entries;
+    const send = vi.spyOn(TestBed.inject(InterfaceGenerationService), 'generate').mockRejectedValueOnce({
+      httpStatus, code: httpStatus === 400 ? 'INVALID_REQUEST' : 'REQUEST_TOO_LARGE',
+    });
+    await t.page.generate();
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(t.page.entries).toBe(previous);
+    expect(t.page.message).toContain('缩短描述');
+    expect(t.page.message).toContain('上一次生成的布局');
+    expect(t.page.message).not.toMatch(/权限|额度|INVALID_REQUEST|REQUEST_TOO_LARGE/);
+  });
+
   it('keeps the basic preview on oversized requests and invalid proposals', async () => {
     const t = await mount();
     t.set('endpoints', Array.from({ length: 45 }, (_, i) => ({ ...num, key: 'x' + i, id: i + 1 })));
-    t.page.prompt = '🌱'.repeat(600);
+    t.page.prompt = '🌱'.repeat(600) + '中';
+    expect(t.page.prompt.length).toBe(1201);
     await t.page.generate();
     t.http.expectNone(API.INTERFACE_GENERATE);
     expect(t.page.message).toContain('超出上限');
     t.set('endpoints', [sw]);
+    t.page.prompt = '';
     const pending = t.page.generate();
     t.http.expectOne(API.INTERFACE_GENERATE).flush(JSON.stringify(proposed));
     await pending;

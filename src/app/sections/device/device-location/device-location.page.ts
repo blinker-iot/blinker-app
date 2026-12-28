@@ -117,7 +117,8 @@ export class DeviceLocationPage implements OnDestroy {
       : this.editing && !this.viewingSaved ? this.draftPoint : this.record?.location ?? null;
   }
   get reported() { return this.locationWatch.snapshot; }
-  get mapVisible(): boolean { return this.locationSource !== 'network' && this.present && (!!this.point || this.editing); }
+  get showDeviceMap(): boolean { return this.route.snapshot.data?.['showDeviceMap'] === true; }
+  get mapVisible(): boolean { return this.showDeviceMap && this.locationSource !== 'network' && this.present && (!!this.point || this.editing); }
   get installationPreview(): 'saved' | 'draft' | 'empty' | null {
     // Only the current owner's successful location read can authorize a preview.
     if (this.locationSource !== 'installation' || !this.fresh || !this.record || this.busy || !this.canQuery) return null;
@@ -238,7 +239,7 @@ export class DeviceLocationPage implements OnDestroy {
     this.editing = true; this.viewingSaved = false; this.removalRecord = undefined; this.notice = ''; this.locationError = '';
     this.useRecord(this.record);
     this.mark();
-    // Opening the editor is a map preview, never consent to phone positioning.
+    // Phone positioning is always a separate action.
   }
   cancelEditing(): void {
     if (this.busy) return;
@@ -263,12 +264,13 @@ export class DeviceLocationPage implements OnDestroy {
       if (this.canQuery && this.editing && this.positionController === controller && !controller.signal.aborted) this.setPoint(point);
     } catch (error) {
       if (this.canQuery && this.positionController === controller && !controller.signal.aborted) {
-        this.locationError = error instanceof PhoneLocationError ? error.message : '暂时无法定位，可在地图上选点。';
+        this.locationError = error instanceof PhoneLocationError && error.kind !== 'pending'
+          ? error.message : '暂时无法定位，请手动输入经纬度或稍后重试。';
       }
     } finally {
       if (this.positionController === controller) {
         this.positionController = undefined; this.locating = false;
-        if (!this.visibility.active.value) this.locationError = '定位未完成，可点选地图或重新定位。';
+        if (!this.visibility.active.value) this.locationError = '定位未完成，请手动输入经纬度或重新定位。';
         this.mark();
       }
     }

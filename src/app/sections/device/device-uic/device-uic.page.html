@@ -44,6 +44,7 @@
       }
     } @else if (selected === 'custom') {
       <app-custom-panel-editor [device]="device" [cards]="panelCards" [ready]="customReady" [record]="customRecord" [consoleRevision]="consoleRevision"
+          [generationAuthSettled]="generationAuthSettled() ? generationAuthSettled : null"
           [active]="generationActive" [manifestFingerprint]="snapshot?.manifestAccepted ? snapshot?.manifestFingerprint || '' : ''"
           (busy)="saving = $event" (generatingChange)="generationChanged($event)">
         @if (creditScope; as scope) { <app-generation-credits [scope]="scope" /> }
@@ -60,14 +61,22 @@
       @if (showingOriginal || originalOpened) {
         <section [hidden]="!showingOriginal">
         <app-original-ai-studio #studio [endpoints]="originalEndpoints" [deviceName]="device.config.customName || device.deviceName || ''" [scopeKey]="originalScope"
+          [capabilityNames]="device.displayMetadata?.logicalDeviceId === (device.id || device.deviceName) ? device.displayMetadata?.capabilities : undefined"
           [active]="generationActive && canEdit && !device.config.disabled && !snapshot?.accessInvalidated"
               [backgrounded]="originalBackgrounded && canEdit && !device.config.disabled && !snapshot?.accessInvalidated"
               [offline]="originalOffline" [skin]="originalPreviewSkin"
           [allowAi]="!device.config.isShared && !device.config.isPreview"
-          [attr.inert]="originalCheck ? '' : null" (closed)="chooseOriginal(false)" />
+          [attr.inert]="originalCheck && !originalConsoleNeedsRead ? '' : null" (closed)="chooseOriginal(false)" />
         @if (studio.entries.length && !device.config.isShared && !device.config.isPreview) {
           <section class="original-apply" aria-label="应用旧版布局">
-            @if (originalCheck; as check) {
+            @if (originalConsoleNeedsRead) {
+              @if (loading) {
+                <p role="status">正在读取设备面板，核对后即可确认布局。</p>
+              } @else {
+                <p role="status">预览已保留。应用前请重新读取设备面板，核对当前组件和编辑权限。</p>
+                <button type="button" class="reread" [disabled]="studio.busy" (click)="refreshCapabilities()">重新读取</button>
+              }
+            } @else if (originalCheck; as check) {
               @if (check.application; as application) {
                 <p>{{ application.replacing ? '将替换本机旧版布局中的组件，保留背景。' : '将为这台设备保存本机旧版布局。' }}新版布局不受影响。</p>
                 <button type="button" class="confirm" [disabled]="!canApplyOriginal || studio.busy || studio.entries !== check.entries"
@@ -75,7 +84,7 @@
               } @else {
                 <p role="status">正在核对已有布局…</p>
               }
-              <button type="button" class="cancel" (click)="cancelOriginalApply()">取消</button>
+              <button type="button" class="cancel" (click)="dismissOriginalApply()">取消</button>
             } @else if (device.config.panelMode === 'custom') {
               <p>当前使用自定义 HTML。请先在设备页切回组件模式，再应用旧版布局。</p>
             } @else if (canApplyOriginal) {
@@ -119,7 +128,8 @@
             }
 
             @if (selected === 'ai') {
-              <button class="generate-button" type="button" [disabled]="!generationActive || generating || saving || waitingForLegacyPanel" (click)="generate()"><i [class]="generating ? 'fa-light fa-spinner-third spinning' : 'fa-light fa-wand-magic-sparkles'" aria-hidden="true"></i>{{ generating ? '正在生成…' : generated ? '重新生成' : '生成界面' }}</button>
+              <button class="generate-button" type="button" [disabled]="!generationActive || generating || saving || waitingForLegacyPanel || !generationAuthSettled()" (click)="generate()"><i [class]="generating ? 'fa-light fa-spinner-third spinning' : 'fa-light fa-wand-magic-sparkles'" aria-hidden="true"></i>{{ generating ? '正在生成…' : generated ? '重新生成' : '生成界面' }}</button>
+              @if (!generating && !generationAuthSettled()) { <p class="generate-requirement" role="status">正在更新登录状态，请稍后再生成。</p> }
 
               @if (creditScope; as scope) { <app-generation-credits [scope]="scope" /> }
               @if (waitingForLegacyPanel && loading) {
@@ -192,7 +202,7 @@
       <footer class="apply-bar">
 
         @if (generated && isV2 && !generating) {
-          <button class="apply-button" type="button" [disabled]="saving || !adjustment.trim()" (click)="generate(true)">AI 微调</button>
+          <button class="apply-button" type="button" [disabled]="saving || !adjustment.trim() || !generationAuthSettled()" (click)="generate(true)">AI 微调</button>
         }
 
         <button type="button" class="apply-button" [disabled]="!canApply || (selected === 'automatic' && !isV2)" (click)="apply()">{{ saving ? '正在保存…' : '应用这个界面' }} <i class="fa-light fa-arrow-right" aria-hidden="true"></i></button>

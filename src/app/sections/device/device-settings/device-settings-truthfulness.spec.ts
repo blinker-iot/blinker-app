@@ -17,7 +17,8 @@ describe('Device settings truthfulness', () => {
   it('describes manual geographic position separately from account regions', () => {
     const entry = page().deviceMenuItems.find(item => item.id === 'location')!;
     expect(entry.title).toBe('地理位置');
-    expect(entry.description).toBe('在地图上查看或调整设备位置');
+    expect(entry.description).toBe('设置安装位置，查看设备定位和网络参考');
+    expect(entry.description).not.toContain('地图');
     expect(entry.description).not.toContain('更新设备所在位置');
     expect(entry.route).toBe('/device-manager/device_a/location');
   });

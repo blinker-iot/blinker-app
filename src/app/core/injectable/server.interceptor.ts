@@ -152,24 +152,31 @@ export class ServerInterceptor implements HttpInterceptor {
     const source = this.interceptOwned(request, next);
     return defer(() => {
       const started = performance.now();
-      let status: number | null = null;
-      let outcome: 'response' | 'error' | 'cancelled' = 'cancelled';
+      let recorded = false;
+      const record = (outcome: 'response' | 'error' | 'cancelled', status: number | null = null) => {
+        if (recorded) return;
+        recorded = true;
+        const durationMs = performance.now() - started;
+        if (history !== feedbackHistoryVersion()) return;
+        try {
+          if (outcome === 'error' && status !== null && isGatewayUrl(request.url)) recordFeedbackFailure(status);
+          recordFeedbackHttpEvent({ url: request.url, method: request.method, status, durationMs, outcome });
+        } catch { /* Diagnostics must not change the request's result. */ }
+      };
       return source.pipe(
         tap({
-          next: result => { if (result instanceof HttpResponse) { status = result.status; outcome = 'response'; } },
+          // Record before forwarding: a subscriber may synchronously render a
+          // large response, and that work is not HTTP response latency.
+          next: result => { if (result instanceof HttpResponse) record('response', result.status); },
           error: error => {
-            outcome = 'error';
+            let status: number | null = null;
             try {
               status = error instanceof GatewayHttpError ? error.httpStatus : typeof error?.status === 'number' ? error.status : null;
             } catch { status = null; }
+            record('error', status);
           },
         }),
-        finalize(() => {
-          if (history !== feedbackHistoryVersion()) return;
-          if (outcome === 'error' && status !== null && isGatewayUrl(request.url)) recordFeedbackFailure(status);
-          recordFeedbackHttpEvent({ url: request.url, method: request.method, status,
-            durationMs: performance.now() - started, outcome });
-        }),
+        finalize(() => record('cancelled')),
       );
     });
   }
@@ -302,7 +309,7 @@ export class ServerInterceptor implements HttpInterceptor {
             prepared.context.get(GATEWAY_NO_AUTH_REPLAY) && prepared.context.get(GATEWAY_PRESERVE_CONFLICT)) {
           return throwError(() => error);
         }
-        return throwError(() => this.normalizeError(error));
+        return throwError(() => this.normalizeError(error, prepared));
       }),
       // A successful initial response or replay can also outlive logout or an
       // account switch. Ordinary token rotation leaves the session epoch intact.
@@ -654,7 +661,7 @@ export class ServerInterceptor implements HttpInterceptor {
     return throwError(() => this.sessionChangedError());
   }
 
-  private normalizeError(error: unknown): GatewayHttpError {
+  private normalizeError(error: unknown, request?: HttpRequest<unknown>): GatewayHttpError {
     if (error instanceof GatewayHttpError) return error;
     if (error instanceof TimeoutError) {
       return new GatewayHttpError({
@@ -677,8 +684,12 @@ export class ServerInterceptor implements HttpInterceptor {
     }
     const body = this.isRecord(payload) ? payload : {};
     const responseText = typeof error.error === 'string' ? error.error.trim() : '';
+    const codePost = request?.method === 'POST' &&
+      (request.url === API.AUTH.EMAIL_CODE || request.url === API.AUTH.PHONE_CODE);
     const codeValue = body['errorCode'] ?? body['code'];
     const messageValue = body['errorMessage'] ?? body['message'];
+    const smsInstallationLimit = codePost && request.url === API.AUTH.PHONE_CODE && error.status === 429
+      && codeValue === 'COMMON_RATE_LIMITED' && body['scope'] === 'sms_install_day';
     const normalized: NormalizedHttpError = {
       httpStatus: error.status,
       code: codeValue === null || codeValue === undefined || codeValue === ''
@@ -691,9 +702,10 @@ export class ServerInterceptor implements HttpInterceptor {
         error.headers?.get('X-Request-ID') ||
         (typeof body['requestId'] === 'string' ? body['requestId'] : undefined),
       data: body['data'],
-      retryAfterSeconds: this.parseRetryAfter(
-        error.headers?.get('Retry-After'),
-      ),
+      smsInstallationLimit,
+      retryAfterSeconds: codePost
+        ? this.parseCodeDelay(error.headers?.getAll('Retry-After'), smsInstallationLimit ? 86400 : 3600)
+        : this.parseRetryAfter(error.headers?.get('Retry-After')),
     };
     return new GatewayHttpError(normalized);
   }
@@ -762,6 +774,13 @@ export class ServerInterceptor implements HttpInterceptor {
 
   private isRecord(value: unknown): value is Record<string, unknown> {
     return value !== null && typeof value === 'object' && !Array.isArray(value);
+  }
+
+  // The code endpoints expose one decimal delay in seconds, never a date or a list.
+  private parseCodeDelay(values: string[] | null | undefined, maximum: number): number | undefined {
+    if (values?.length !== 1 || !/^[1-9]\d{0,4}$/.test(values[0])) return undefined;
+    const seconds = Number(values[0]);
+    return seconds <= maximum ? seconds : undefined;
   }
 
   private parseRetryAfter(value: string | null | undefined): number | undefined {

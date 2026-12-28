@@ -1,4 +1,5 @@
 import { Routes, RouterStateSnapshot } from '@angular/router';
+import { waitForAuthRestore } from './core/injectable/auth-restore.guard';
 import { deploymentGuard } from './core/injectable/deployment.guard';
 import { LayouterGuard } from './device/layouter2/layouter.guard';
 import { asHomeTabId } from './home/home-tab-state';
@@ -56,9 +57,14 @@ export const routes: Routes = [
     ],
   },
   { path: 'login', loadComponent: () => import('./sections/login/login').then(m => m.LoginPage) },
-  { path: 'view/gis', loadComponent: () => import('./sections/gis/gis.page').then(m => m.GisPage) },
-  { path: 'legacy-device-migration', loadComponent: () => import('./sections/legacy-device-migration/legacy-device-migration.page').then(m => m.LegacyDeviceMigrationPage) },
+  // Temporarily hide the standalone map product, including saved deep links.
+  // Device location settings and their data remain available independently.
+  { path: 'view/gis', redirectTo: '/home/device', pathMatch: 'full' },
+  { path: 'legacy-device-migration', loadComponent: () => import('./sections/legacy-device-migration/legacy-device-migration.page').then(m => m.LegacyDeviceMigrationPage),
+    canActivate: [waitForAuthRestore],
+    canDeactivate: [(component: { canDeactivate(): Promise<boolean> | boolean }) => component.canDeactivate()] },
   { path: 'legacy-device-migration/:collection/:sourceId', loadComponent: () => import('./sections/legacy-device-migration/legacy-device-migration.page').then(m => m.LegacyDeviceMigrationPage),
+    canActivate: [waitForAuthRestore],
     canDeactivate: [(component: { canDeactivate(): Promise<boolean> | boolean }) => component.canDeactivate()] },
   { path: 'settings', loadComponent: () => import('./sections/settings/settings.page').then(m => m.SettingsPage) },
   {
@@ -91,10 +97,12 @@ export const routes: Routes = [
   {
     path: 'guide/ble',
     canMatch: [deploymentGuard('directAccess')],
+    canActivate: [waitForAuthRestore],
     loadComponent: () => import('./sections/guide/ble-device/ble-device.page').then(m => m.BleDeviceGuidePage),
   },
   {
     path: 'guide/key',
+    canActivate: [waitForAuthRestore],
     loadComponent: () => import('./sections/guide/key-device/key-device.page').then(m => m.KeyDeviceGuidePage),
   },
   {
@@ -112,6 +120,7 @@ export const routes: Routes = [
   {
     path: 'device/:id/gateway-enrollment',
     canMatch: [deploymentGuard('directAccess')],
+    canActivate: [waitForAuthRestore],
     loadComponent: () => import('./sections/device/edge-gateway-enrollment/edge-gateway-enrollment.page')
       .then(m => m.EdgeGatewayEnrollmentPage),
   },
@@ -190,6 +199,8 @@ export const routes: Routes = [
   },
   {
     path: 'device-manager/:id/location',
+    // Keep coordinates and telemetry available while the map UI is suspended.
+    data: { showDeviceMap: false },
     loadComponent: () => import('./sections/device/device-location/device-location.page').then(m => m.DeviceLocationPage),
   },
   {

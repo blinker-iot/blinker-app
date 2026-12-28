@@ -1,0 +1,101 @@
+diff --git a/android/src/main/java/com/wifiprov/capacitor/SoftApWorkerProtocol.java b/android/src/main/java/com/wifiprov/capacitor/SoftApWorkerProtocol.java
+index d6818564eb99f8115a574713ef8a287c6b5163fe..4edea204f32535f728b5e2d53edc10374ce6d7a7 100644
+--- a/android/src/main/java/com/wifiprov/capacitor/SoftApWorkerProtocol.java
++++ b/android/src/main/java/com/wifiprov/capacitor/SoftApWorkerProtocol.java
+@@ -99,7 +99,8 @@ public final class SoftApWorkerProtocol {
+             case "provision":
+             case "provisionBlinkerWifi":
+                 only(data, "ssid", "password");
+-                text(data, "ssid", true, 32);
++                if (isBlinkerWifiProvision(method)) blinkerTargetSsid(data);
++                else text(data, "ssid", true, 32);
+                 text(data, "password", false, 64);
+                 break;
+             case "provisionBlinkerWifiOnly":
+@@ -109,7 +110,7 @@ public final class SoftApWorkerProtocol {
+                 Object accessEpoch = data.opt("accessEpoch");
+                 if (!(accessEpoch instanceof Integer || accessEpoch instanceof Long)
+                     || ((Number) accessEpoch).longValue() <= 0 || ((Number) accessEpoch).longValue() > 0xffffffffL) throw invalidRequest();
+-                text(data, "ssid", true, 32);
++                blinkerTargetSsid(data);
+                 text(data, "password", false, 64);
+                 break;
+             case INITIAL_CLOUD_SUBMIT:
+@@ -254,6 +255,12 @@ public final class SoftApWorkerProtocol {
+         }
+     }
+ 
++    private static void blinkerTargetSsid(JSONObject data) {
++        // The board accepts a nonempty byte string, including 1–32 ASCII spaces.
++        String ssid = text(data, "ssid", false, 32);
++        if (ssid.isEmpty() || (ssid.trim().isEmpty() && !ssid.matches(" +"))) throw invalidRequest();
++    }
++
+     private static String text(JSONObject data, String key, boolean required, int maxBytes) {
+         if (!data.has(key)) {
+             if (required) throw invalidRequest();
+diff --git a/android/src/main/java/com/wifiprov/capacitor/WiFiProvPlugin.java b/android/src/main/java/com/wifiprov/capacitor/WiFiProvPlugin.java
+index 42c75abc8ad3d77ba1b0e8e29e4b9a3933836519..5acbb16125ea28376a752272d75726524e755aed 100644
+--- a/android/src/main/java/com/wifiprov/capacitor/WiFiProvPlugin.java
++++ b/android/src/main/java/com/wifiprov/capacitor/WiFiProvPlugin.java
+@@ -258,6 +258,7 @@ public class WiFiProvPlugin extends Plugin {
+         result.put("softApSystemConnectedConfigInfoRead", Build.VERSION.SDK_INT >= Build.VERSION_CODES.S);
+         result.put("softApSystemConnectedFirstInstall", Build.VERSION.SDK_INT >= Build.VERSION_CODES.S);
+         result.put("softApSystemConnectedWifiReconfigure", Build.VERSION.SDK_INT >= Build.VERSION_CODES.S);
++        result.put("softApSystemConnectedSpaceOnlySsid", Build.VERSION.SDK_INT >= Build.VERSION_CODES.S);
+         result.put("softApInitialCloudWifiOnly", initialCloudEnabled());
+         result.put("customEndpoints", true);
+         JSArray customEndpointCapabilities = new JSArray();
+diff --git a/src/definitions.ts b/src/definitions.ts
+index d6c235660856eef778c7f5605af5e54307f10453..4096740254c380dcb00630eda4081dd74dcc8cd5 100644
+--- a/src/definitions.ts
++++ b/src/definitions.ts
+@@ -31,6 +31,8 @@ export interface PlatformCapabilities {
+   softApSystemConnectedFirstInstall?: boolean;
+   /** Separate Android existing-root, Security1/PoP, one-shot WiFi-only owner. */
+   softApSystemConnectedWifiReconfigure?: boolean;
++  /** Dedicated Blinker first-install and Wi-Fi-only writes preserve targets of 1–32 ASCII spaces. */
++  softApSystemConnectedSpaceOnlySsid?: boolean;
+   /** Candidate-only Android build opt-in, not authorization to create an owner. */
+   softApInitialCloudWifiOnly?: boolean;
+   customEndpoints: boolean;
+diff --git a/test/bridge-host/WiFiProvPluginBridgeTest.java b/test/bridge-host/WiFiProvPluginBridgeTest.java
+index 4275b638d01cd0105056f96df4196fe0cd0cb008..cc71822213454116815572eebdc0135c34991bc6 100644
+--- a/test/bridge-host/WiFiProvPluginBridgeTest.java
++++ b/test/bridge-host/WiFiProvPluginBridgeTest.java
+@@ -1153,6 +1153,7 @@ public class WiFiProvPluginBridgeTest {
+             assertEquals(api >= 31, capabilities.result.opt("softApSystemConnectedConfigInfoRead"));
+             assertEquals(api >= 31, capabilities.result.opt("softApSystemConnectedFirstInstall"));
+             assertEquals(api >= 31, capabilities.result.opt("softApSystemConnectedWifiReconfigure"));
++            assertEquals(api >= 31, capabilities.result.opt("softApSystemConnectedSpaceOnlySsid"));
+             assertEquals(api >= 29, capabilities.result.opt("softApProvisioning"));
+         }
+         assertTrue(SoftApWorkerClient.acquired.isEmpty()); mainNetworkUntouched();
+diff --git a/test/worker-host/SoftApWorkerProtocolTest.java b/test/worker-host/SoftApWorkerProtocolTest.java
+index aa7eb15a147ba8b181389521ee476b80a4ddb4f5..9a709ccfa1cf7d05d37cdf0a97db7a37e4017d08 100644
+--- a/test/worker-host/SoftApWorkerProtocolTest.java
++++ b/test/worker-host/SoftApWorkerProtocolTest.java
+@@ -48,6 +48,23 @@ public class SoftApWorkerProtocolTest {
+         assertTrue(error.getMessage().startsWith("WIFIPROV_WORKER_"));
+     }
+ 
++    @Test public void onlyTypedBlinkerWifiWritesAllowNonemptySpaceOnlyTargetNames() {
++        for (String ssid : new String[] { " ", " ".repeat(32), "  fixture " }) {
++            JSONObject first = object("ssid", ssid, "password", "  fixture  ");
++            valid("provisionBlinkerWifi", first);
++            valid("provisionBlinkerWifiOnly", new JSONObject(first.toString())
++                .put("deviceInstanceIdHex", "01".repeat(16)).put("accessEpoch", 7));
++            assertEquals(ssid, first.getString("ssid"));
++        }
++        for (String ssid : new String[] { "", " ".repeat(33), " \t", "a\0b" }) {
++            invalid("provisionBlinkerWifi", object("ssid", ssid));
++            invalid("provisionBlinkerWifiOnly", object("ssid", ssid, "deviceInstanceIdHex", "01".repeat(16), "accessEpoch", 7));
++        }
++        invalid("provisionBlinkerWifi", new JSONObject());
++        invalid("provision", object("ssid", "   "));
++        invalid("createDevice", create().put("name", "   "));
++    }
++
+     @Test public void sessionMustBeCanonicalAndCannotBeAnEmptyPlaceholder() {
+         SoftApWorkerProtocol.validateSession(SESSION);
+         for (String session : new String[] { null, "", "1-1-1-1-1", "00000000-0000-0000-0000-000000000000",

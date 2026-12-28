@@ -4,6 +4,8 @@ import type { DeviceUiEndpoint } from '../../core/device-v2/device-ui.port';
 import { DeviceV2EndpointKind, DeviceV2ValueType } from '../../core/protocol/device-v2/types';
 import { readOriginalDocument, type OriginalWidget } from './imported-document';
 import { entriesOf, restoreOriginalDraft, storeOriginalDraft } from './original-draft';
+import { originalAiArrangement, originalAiDraft, originalAiTiles } from './original-ai-layout';
+import { originalAiExport } from './original-ai-export';
 import { originalStyles } from './original-editor-styles';
 import { OriginalTileComponent } from './original-tile';
 import { OriginalWidgetEditorComponent } from './original-widget-editor.component';
@@ -74,6 +76,31 @@ describe('layouter2 component settings', () => {
       }
     },
   );
+
+  it('edits the Dashboard slider direction in place without rotating the layout or enabling commands', async () => {
+    const doc = readOriginalDocument({ format: 'dashboard', data: [
+      { type: 'sli', key: 'num-abc', dir: 'y', tex: '测试', x: 4, y: 2, cols: 2, rows: 4, lstyle: 1, min: 0, max: 100 },
+    ] })!;
+    const t = render('sli', { ...doc.dashboard[0], t0: undefined });
+    expect(t.tiles()).toHaveLength(1);
+    expect(t.root.querySelector('.dashboard-slider.vertical')).not.toBeNull();
+    expect(t.root.querySelector('.dashboard-slider .text')?.textContent).toBe('测试');
+    await t.fixture.whenStable();
+    expect(t.root.querySelector<HTMLInputElement>('[name=title]')?.value).toBe('测试');
+    expect(t.root.querySelector('[data-field=dir] [aria-pressed=true]')?.textContent).toContain('纵向');
+    t.click('[data-field=dir] button:first-child');
+    expect(t.root.querySelector('.dashboard-slider.vertical')).toBeNull();
+    expect(t.tiles()[0].enabled).toBe(false);
+    t.input('[name=title]', '风扇');
+    expect(t.root.querySelector('.dashboard-slider .text')?.textContent).toBe('风扇');
+    const key = 'test-dashboard-sli-direction';
+    try {
+      const raw = storeOriginalDraft(key, doc, [{ index: 0, widget: t.widget }])!;
+      const restored = restoreOriginalDraft(raw, doc)![0].widget;
+      expect(restored).toMatchObject({ type: 'sli', dir: 'x', t0: '风扇', x: 4, y: 2, cols: 2, rows: 4, lstyle: 1 });
+      expect(doc.dashboard[0]['dir']).toBe('y');
+    } finally { localStorage.removeItem(key); }
+  });
 
   it('previews typed dimensions, reopens them and restores the preset only on explicit selection', () => {
     const doc = readOriginalDocument({ format: 'layouter', data: { dashboard: [{
@@ -253,6 +280,56 @@ describe('layouter2 component settings', () => {
   }
 
   const temperature: DeviceUiEndpoint = { ...offset, writable: false, unit: '°C', step: undefined };
+
+  it('follows the bound sensor unit after adopting an AI reading and keeps a later explicit override', async () => {
+    const humidity = { ...temperature, id: 2, key: 'humidity', minimum: 0, maximum: 100, unit: '%', value: 63.8 };
+    const sensors = [temperature, humidity];
+    const preview = originalAiArrangement(sensors, originalAiTiles(sensors));
+    const view = render('num', originalAiDraft(preview, sensors)[0].widget, sensors);
+    expect(view.tiles()[1].display).toMatchObject({ val: -15, uni: '°C' });
+    await bind(view, humidity.key);
+    expect(view.tiles()[1].display).toMatchObject({ val: 63.8, uni: '%', min: 0, max: 100 });
+    expect(view.root.querySelector<HTMLInputElement>('[name=uni]')!.value).toBe('%');
+    const portable = readOriginalDocument({ format: 'layouter', data: originalAiExport(preview) });
+    expect(portable?.dashboard[0]).toMatchObject({ key: temperature.key, uni: '°C' });
+    const key = 'editor-ai-unit', doc = { dashboard: [], config: {} };
+    const reopen = (widget: OriginalWidget) => {
+      const saved = storeOriginalDraft(key, doc, [{ index: -1, widget }])!;
+      return render('num', restoreOriginalDraft(saved, doc)![0].widget, sensors);
+    };
+    try {
+      const restored = reopen(view.widget);
+      expect(restored.tiles()[1].display).toMatchObject({ val: 63.8, uni: '%' });
+      await bind(restored, temperature.key);
+      expect(restored.tiles()[1].display.uni).toBe('°C');
+      for (const unit of ['自定义', '']) {
+        restored.input('[name=uni]', unit);
+        const edited = reopen(restored.widget);
+        await bind(edited, humidity.key);
+        expect(edited.tiles()[1].display.uni).toBe(unit);
+      }
+    } finally { localStorage.removeItem(key); }
+  });
+
+  it('edits the AI text input placeholder without changing input type and reopens the same preview', async () => {
+    const message: DeviceUiEndpoint = { ...offset, valueType: 'text', manifestType: DeviceV2ValueType.Text,
+      key: 'message', readable: false, value: undefined, maxLength: 24 };
+    const entries = originalAiArrangement([message], originalAiTiles([message]));
+    const view = render('inp', entries[0].widget, [message]);
+    await view.fixture.whenStable();
+    const placeholder = (root: HTMLElement) => root.querySelector<HTMLInputElement>('widget-input input')!.placeholder;
+    expect(placeholder(view.root)).toBe(entries[0].widget['t0']);
+    view.input('[aria-label="提示文字"]', '发送给显示屏');
+    expect(placeholder(view.root)).toBe('发送给显示屏');
+    expect(view.widget).toMatchObject({ inputMode: 'text', key: 'message' });
+    const key = 'editor-ai-placeholder', doc = { dashboard: [], config: {} };
+    try {
+      const saved = storeOriginalDraft(key, doc, [{ index: -1, widget: view.widget }])!;
+      const restored = render('inp', restoreOriginalDraft(saved, doc)![0].widget, [message]);
+      expect(placeholder(restored.root)).toBe('发送给显示屏');
+      expect(restored.root.querySelector('[name=min]')).toBeNull();
+    } finally { localStorage.removeItem(key); }
+  });
 
   it('shows implicit sensor bounds and units without persisting an edit, including during decimal input', async () => {
     const view = render('num', { key: temperature.key }, [temperature]);

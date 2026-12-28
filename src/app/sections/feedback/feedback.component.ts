@@ -29,7 +29,8 @@ import {
 } from './feedback.service';
 import { validateFeedbackDiagnosticSnapshot } from './feedback-diagnostics-contract.js';
 import type { FeedbackDiagnosticSnapshot } from './feedback-diagnostics';
-import { previewWithDisplay, readFeedbackDisplay, type DisplayReading } from './feedback-display';
+import { SNAPSHOT_BUDGET_MS, previewWithDisplay, readFeedbackSupport, type DisplayReading } from './feedback-display';
+import { latestGeneration } from './feedback-generation';
 import { DataService } from 'src/app/core/services/data.service';
 type FeedbackTypeId = 'device' | 'account' | 'feature' | 'other';
 
@@ -132,6 +133,9 @@ export class FeedbackPage implements OnInit, OnDestroy {
   diagnosticsSnapshot: FeedbackDiagnosticSnapshot | null = null;
   // Keep fallback measurements out of saved drafts and the feedback body.
   private localScreen?: DisplayReading;
+  private localGeneration?: ReturnType<typeof latestGeneration>;
+  get generationPreview() { return this.localGeneration ?? latestGeneration(this.diagnosticsSnapshot); }
+  get generationLocalOnly() { return !!this.localGeneration; }
   get screenPreview() { return this.diagnosticsSnapshot?.viewport.screen ?? this.localScreen?.screen; }
   get screenLimitation() { return this.localScreen?.limitation; }
   diagnosticsPreview = '';
@@ -145,6 +149,7 @@ export class FeedbackPage implements OnInit, OnDestroy {
   private diagnosticsCollection?: Promise<void>;
   holdPreviewHeight = false;
   private captureGeneration = 0;
+  private capabilityCheck?: AbortController;
   private destroyed = false;
   isSubmitting = false;
   isDone = false;
@@ -194,6 +199,7 @@ export class FeedbackPage implements OnInit, OnDestroy {
 
   ngOnDestroy(): void {
     this.destroyed = true;
+    this.capabilityCheck?.abort();
     if (!this.isDone && !this.isSubmitting) {
       this.saveDraft();
     }
@@ -357,7 +363,10 @@ export class FeedbackPage implements OnInit, OnDestroy {
     if (!this.includeDiagnostics) {
       this.holdPreviewHeight = false;
       this.localScreen = undefined;
+      this.localGeneration = undefined;
       ++this.captureGeneration;
+      this.capabilityCheck?.abort();
+      this.capabilityCheck = undefined;
       this.diagnosticsCollection = undefined;
       this.diagnosticsLoading = false;
       this.diagnosticsSnapshot = null;
@@ -371,6 +380,7 @@ export class FeedbackPage implements OnInit, OnDestroy {
   refreshDiagnostics(mode: 'initial' | 'manual' = 'initial', section?: HTMLElement): Promise<void> {
     if (this.destroyed || !this.isCurrentSession() || !this.includeDiagnostics || this.formLocked || this.diagnosticsCollection) return this.diagnosticsCollection ?? Promise.resolve();
     const generation = ++this.captureGeneration;
+    const check = this.capabilityCheck = typeof AbortController === 'function' ? new AbortController() : undefined;
     // Keep the scroll range stable while removing the previous attachment immediately.
     if (mode === 'manual' && section && this.diagnosticsSnapshot) {
       section.style.setProperty('--preview-height', `${section.offsetHeight}px`);
@@ -379,40 +389,53 @@ export class FeedbackPage implements OnInit, OnDestroy {
     this.recordAction('FEEDBACK_SNAPSHOT_REFRESHED');
     this.diagnosticsLoading = true;
     this.localScreen = undefined;
+    this.localGeneration = undefined;
     if (this.diagnosticsSnapshot) {
       this.diagnosticsSnapshot = null;
       this.diagnosticsPreview = '';
       this.saveDraft();
     }
     let timer: ReturnType<typeof setTimeout> | undefined;
+    const current = () => generation === this.captureGeneration && !this.destroyed &&
+      this.isCurrentSession() && this.includeDiagnostics;
     const operation = (async () => {
       try {
         // The native metadata timer is independent of UI stability. Retire it in
         // the same outer zone, then publish the preview on the Angular side.
-        const [snapshot, display] = await this.zone.runOutsideAngular(() => Promise.all([
+        const [snapshot, support] = await this.zone.runOutsideAngular(() => Promise.all([
           Promise.race([
-            Promise.resolve().then(() => this.diagnostics.collect()),
-            new Promise<null>(resolve => { timer = setTimeout(() => resolve(null), 500); }),
+            Promise.resolve().then(() => this.diagnostics.collect()).catch(() => null),
+            new Promise<null>(resolve => { timer = setTimeout(() => resolve(null), SNAPSHOT_BUDGET_MS); }),
           ]).finally(() => clearTimeout(timer)),
-          readFeedbackDisplay(mode),
+          readFeedbackSupport(mode, screen => {
+            if (!current()) return;
+            this.zone.run(() => {
+              this.localScreen = { screen, include: false };
+              this.changes.markForCheck();
+            });
+          }, check?.signal),
         ]));
-        if (generation !== this.captureGeneration || this.destroyed || !this.isCurrentSession() || !this.includeDiagnostics) return;
+        if (!current()) return;
+        this.localScreen = support.display && { ...support.display, include: false };
         if (!snapshot) { this.diagnosticsNotice = '日志暂不可用，仍可提交文字反馈。'; return; }
-        const owned = previewWithDisplay(validateFeedbackDiagnosticSnapshot(snapshot), display);
-        this.localScreen = display?.include ? undefined : display;
+        const validated = validateFeedbackDiagnosticSnapshot(snapshot);
+        const owned = previewWithDisplay(validated, support.display, support.aiGeneration);
         const freeze = (value: unknown): void => { if (value && typeof value === 'object') { Object.values(value).forEach(freeze); Object.freeze(value); } };
         const preview = this.diagnostics.render(owned);
         freeze(owned);
+        if (!latestGeneration(owned)) this.localGeneration = latestGeneration(validated);
         this.diagnosticsSnapshot = owned;
+        if (owned.viewport.screen) this.localScreen = undefined;
         this.diagnosticsPreview = preview;
         this.diagnosticsNotice = '本次反馈将附带下方的脱敏日志。新错误不会自动加入。';
         this.saveDraft();
       } catch {
-        if (generation === this.captureGeneration && !this.destroyed && this.isCurrentSession() && this.includeDiagnostics) {
+        if (current()) {
           this.diagnosticsNotice = '日志暂不可用，仍可提交文字反馈。';
         }
       } finally {
         if (generation === this.captureGeneration) {
+          this.capabilityCheck = undefined;
           this.holdPreviewHeight = false;
           this.diagnosticsCollection = undefined;
           this.diagnosticsLoading = false;

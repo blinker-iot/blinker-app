@@ -18,6 +18,7 @@ import {
 
 import { CommonModule } from '@angular/common';
 import { Platform, NavController } from '@ionic/angular/standalone';
+import { OriginalSwitchOpticsComponent } from './device/imported-layout/original-switch-optics';
 import { IonApp, IonRouterOutlet } from '@ionic/angular/standalone';
 import { UserService } from 'src/app/core/services/user.service';
 import { ViewService } from './core/services/view.service';
@@ -46,6 +47,7 @@ import { MessageService } from './sections/message/message.service';
   imports: [
     CommonModule,
     IonApp,
+    OriginalSwitchOpticsComponent,
     IonRouterOutlet,
     BTipComponent,
     BToastComponent,
@@ -146,12 +148,11 @@ export class AppComponent implements OnInit, AfterViewInit {
 
     const launch = Capacitor.isNativePlatform() ? await App.getLaunchUrl().catch(() => undefined) : undefined;
     const consoleToken = parseConsoleLink(launch?.url);
-    const invitationCode = parseShareInvitation(launch?.url);
+    const invitationLink = launch?.url?.startsWith('diandeng://share/') && !!parseShareInvitation(launch.url);
 
     if (consoleToken) await this.navCtrl.navigateRoot('/s/' + consoleToken);
-    else if (invitationCode) await this.navCtrl.navigateRoot('/share-invitation/' + invitationCode);
 
-    this.checkLoginStatus(!!consoleToken || !!invitationCode || /^\/(s|share-invitation)\/[A-Za-z0-9_-]{43}$/.test(window.location.pathname)
+    this.checkLoginStatus(!!consoleToken || invitationLink || /^\/(s|share-invitation)\/[A-Za-z0-9_-]{43}$/.test(window.location.pathname)
       || ['/share-manager', '/share-invitation', '/login'].includes(window.location.pathname));
 
     this.authService.init();
@@ -165,7 +166,9 @@ export class AppComponent implements OnInit, AfterViewInit {
     if (Capacitor.isNativePlatform()) {
       console.log('init native service');
 
-      this.viewService.init(); // 适配手机样式
+      // Android returns the original launch URI on every read. The console
+      // already opened above. ViewService owns all other native link dispatch.
+      this.viewService.init(consoleToken ? {} : launch);
       this.networkService.init();
       this.updateService.init();
       if (this.nativeUpdater && Capacitor.isPluginAvailable('CapacitorUpdater')) {

@@ -22,6 +22,7 @@ export function applyThemeToDocument(theme: AppTheme, target = document): void {
   const isDark = theme === 'dark';
   const root = target.documentElement;
   const body = target.body;
+  root.style.setProperty('--app-status-bar-background', isDark ? '#071b2e' : '#f7f9fc');
 
   root.classList.toggle('dark', isDark);
   root.classList.toggle('light', !isDark);

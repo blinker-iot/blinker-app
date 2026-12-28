@@ -1,6 +1,7 @@
 import { HTTP_INTERCEPTORS, HttpBackend, provideHttpClient, withInterceptorsFromDi } from '@angular/common/http';
 import { HttpTestingController, provideHttpClientTesting } from '@angular/common/http/testing';
 import { ComponentFixture, TestBed } from '@angular/core/testing';
+import { collectFeedbackDiagnosticSnapshot, resetFeedbackHistory } from '../../feedback/feedback-diagnostics';
 import { AlertController, NavController } from '@ionic/angular';
 import { provideIonicAngular } from '@ionic/angular/standalone';
 import { BehaviorSubject, Subject } from 'rxjs';
@@ -106,12 +107,29 @@ describe('QA5 custom editor generation owner and cancellation production templat
     };
   }
 
+  it('distinguishes a streamed failure from cancellation without a duplicate on teardown', async () => {
+    resetFeedbackHistory();
+    const t = render();
+    t.generate().flush(JSON.stringify({ type: 'error', code: 'INTERFACE_AI_ACCESS_DENIED', message: 'private' }));
+    t.detect();
+    const next = t.generate();
+    t.f.componentInstance.cancel();
+    expect(next.cancelled).toBe(true);
+    const events = (await collectFeedbackDiagnosticSnapshot())!.events.filter(e => e.kind === 'ai');
+    expect(events.map(e => e.code)).toEqual(['AI_CUSTOM_ACCESS_DENIED', 'AI_CUSTOM_CANCELLED']);
+    expect(JSON.stringify(events)).not.toContain('private');
+    resetFeedbackHistory();
+  });
+
   function complete(html: string) {
     return JSON.stringify({ type: 'complete', mode: 'custom', data: { html } });
   }
 
   it.each([
     ['unknown-before', '{"type":"unexpected"}\n' + complete('<html>new</html>')],
+    ['unknown-stage', '{"type":"stage","mode":"custom","stage":"generate"}\n' + complete('<html>new</html>')],
+    ['missing-stage', '{"type":"stage","mode":"custom"}\n' + complete('<html>new</html>')],
+    ['duplicate-stage', '{"type":"stage","stage":"html"}\n'.repeat(2) + complete('<html>new</html>')],
     ['unknown-after', complete('<html>new</html>') + '\n{"type":"unexpected"}'],
     ['stage-after', complete('<html>new</html>') + '\n{"type":"stage","mode":"custom","stage":"html"}'],
     ['duplicate-complete', complete('<html>new</html>') + '\n' + complete('<html>other</html>')],
@@ -130,7 +148,24 @@ describe('QA5 custom editor generation owner and cancellation production templat
     http.expectNone(API.INTERFACE_WORKFLOW);
   });
 
-  it('accepts stages followed by one final custom completion', () => {
+  it('retains the last generated draft after a duplicated stage and accepts a fresh request', () => {
+    const t = render(), editor = t.f.componentInstance;
+    const stage = '{"type":"stage","mode":"custom","stage":"html","progress":1}\n';
+    t.generate().flush(complete('<html>draft-A</html>')); t.detect();
+    editor.prompt = '保留开关';
+    t.generate().flush(stage + stage + complete('<html>discard</html>')); t.detect();
+    expect(editor.error).toContain('未通过校验');
+    expect(t.preview()).toContain('draft-A');
+    expect(editor.prompt).toBe('保留开关');
+    http.expectNone(API.INTERFACE_WORKFLOW);
+    const retry = t.generate();
+    expect(retry.request.body.html).toContain('draft-A');
+    retry.flush(stage + complete('<html>draft-B</html>')); t.detect();
+    expect(t.preview()).toContain('draft-B');
+    expect(editor.error).toBe('');
+  });
+
+  it('accepts a single stage followed by one final custom completion', () => {
     const t = render();
     t.generate().flush('{"type":"stage","mode":"custom","stage":"html"}\n'
       + complete('<html>new-final</html>') + '\n'); t.detect();
@@ -247,13 +282,17 @@ describe('QA5 custom editor generation owner and cancellation production templat
 
   it.each([
     ['{"type":"stage","mode":"custom","stage":"html"}\n', '未完整返回'],
-    ['{"type":"complete","mode":"custom","data":', '未通过校验'],
+    ['{"type":"complete","mode":"custom","data":', '未完整返回'],
+    ['{"type":"complete","mode":"custom","data":\n', '未通过校验'],
+    ['{"type":"error","mode":"component","code":"INTERFACE_AI_ACCESS_DENIED"}', '未通过校验'],
+    ['{"type":"stage","mode":"custom","errorCode":"INTERFACE_AI_ACCESS_DENIED"}', '未通过校验'],
   ])('keeps the draft on an interrupted stream %s without suggesting a retry', (body, expected) => {
     const t = render(), good = t.preview();
     t.f.componentInstance.prompt = '保留我的输入';
     t.generate().flush(body);
     t.detect();
     expect(t.f.componentInstance.error).toContain(expected);
+    expect(t.f.componentInstance.error).not.toContain('权限');
     expect(t.f.componentInstance.error).toContain('请勿重复生成');
     expect(t.f.componentInstance.error).not.toContain('重试');
     expect(t.f.componentInstance.prompt).toBe('保留我的输入');
@@ -426,6 +465,22 @@ describe('QA5 custom editor generation owner and cancellation production templat
     pending.flush(complete('<main>same-session-result</main>')); t.detect();
     expect(t.preview()).toContain('same-session-result');
     expect(t.f.nativeElement.querySelector('.generation-summary')?.textContent).toContain('界面已生成');
+    http.expectNone(API.INTERFACE_WORKFLOW);
+  });
+
+  it('keeps a custom result during token persistence and does not issue another request on settlement', () => {
+    const t = render(), pending = t.generate();
+    t.setInput('generationAuthSettled', null);
+    expect(pending.cancelled).toBe(false);
+    pending.flush(complete('<main>retained-result</main>')); t.detect();
+    expect(t.preview()).toContain('retained-result');
+    const button = t.f.nativeElement.querySelector('.generate-button') as HTMLButtonElement;
+    expect(button.disabled).toBe(true);
+    t.f.componentInstance.generate();
+    t.setInput('generationAuthSettled', () => true);
+    expect(button.disabled).toBe(false);
+    expect(t.preview()).toContain('retained-result');
+    expect(t.busy.mock.calls).toEqual([[true], [false]]);
     http.expectNone(API.INTERFACE_WORKFLOW);
   });
 

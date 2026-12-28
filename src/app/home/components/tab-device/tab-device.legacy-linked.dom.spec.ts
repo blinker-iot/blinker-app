@@ -7,8 +7,9 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { DeviceUiPort } from '../../../core/device-v2/device-ui.port';
 import { DeviceblockListComponent } from '../deviceblock-list/deviceblock-list';
 import type { LegacyImportRecord } from '../../../core/model/legacy-import.model';
-import { GatewayHttpError } from '../../../core/model/response.model';
+import { GatewayHttpError, type DeviceKeyLogicalDevice } from '../../../core/model/response.model';
 import { DataService } from '../../../core/services/data.service';
+import { homeCardStyle, saveHomeCardStyle } from '../../../core/services/home-card-style';
 import { ImageService } from '../../../core/services/image.service';
 import { LegacyImportService } from '../../../core/services/legacy-import.service';
 import { UserService } from '../../../core/services/user.service';
@@ -30,7 +31,7 @@ vi.mock('pulltorefreshjs', () => ({ default: { init: vi.fn(), destroyAll: vi.fn(
     </deviceblock-zone>
   `,
 })
-class CardLists {
+class CardListsComponent {
   readonly editor = inject(DeviceCardEditor);
   readonly data = inject(DataService);
   room = -1;
@@ -42,7 +43,7 @@ const linked: LegacyImportRecord = {
 };
 const illustration = 'img/legacy-import/devices/ownlight2.png';
 
-async function render(deviceCount = 2, grouped = false) {
+async function render(deviceCount = 2, grouped = false, first: Partial<DeviceKeyLogicalDevice> = {}) {
   const records = new BehaviorSubject<LegacyImportRecord[]>([]);
   // Exercise the same default image as first registration and catalog restoration.
   const inventory = new DataService();
@@ -54,6 +55,7 @@ async function render(deviceCount = 2, grouped = false) {
     name: i ? '同名台灯' : '已改名的灯', tenantId: 'tenant', deviceType: 'diy',
     cloudEnabled: !grouped || i !== 1, cloudReachable: false, state: 'active', createdAt: 1, updatedAt: 2,
     credentialVersion: null, locator: null,
+    ...(i === 0 ? first : {}),
   })));
   const a = inventory.device.dict['device-a'];
   a.config.card = { layout: 'standard', metrics: [{ key: 'temperature' }] };
@@ -81,7 +83,7 @@ async function render(deviceCount = 2, grouped = false) {
     setItem: (key: string, value: string) => { storage.set(key, value); },
     removeItem: (key: string) => { storage.delete(key); },
   });
-  await TestBed.configureTestingModule({ imports: [CardLists], providers: [
+  await TestBed.configureTestingModule({ imports: [CardListsComponent], providers: [
     provideRouter([]), DeviceCardEditor, LegacyCardIndex,
     { provide: LegacyImportService, useValue: { records, load, enrollmentCover: () => undefined } },
     { provide: UserService, useValue: { getAllInfo: reload } },
@@ -91,7 +93,7 @@ async function render(deviceCount = 2, grouped = false) {
   ] }).compileComponents();
   const navigate = vi.spyOn(TestBed.inject(Router), 'navigate').mockResolvedValue(true);
   if (grouped) vi.spyOn(TestBed.inject(Router), 'url', 'get').mockReturnValue('/home/device');
-  const fixture = TestBed.createComponent(CardLists);
+  const fixture = TestBed.createComponent(CardListsComponent);
   const root: HTMLElement = fixture.nativeElement;
   const card = (id = 'device-a') => root.querySelector<HTMLElement>(`[data-id="${id}"] article.device-card`)!;
   const settle = async () => { fixture.detectChanges(); await fixture.whenStable(); };
@@ -122,12 +124,60 @@ async function render(deviceCount = 2, grouped = false) {
     root.querySelector('.room-slide-current')!.dispatchEvent(end);
     await settle();
   };
-  return { root, card, data, a, records, settle, navigate, control, editor: fixture.componentInstance.editor,
+  return { root, card, data, a, inventory, records, settle, navigate, control, editor: fixture.componentInstance.editor,
     count, zone, load, reload, swipe };
 }
 
 describe('registered imports in the home device list', () => {
   afterEach(() => { TestBed.resetTestingModule(); vi.unstubAllGlobals(); vi.restoreAllMocks(); });
+
+  it('keeps ordinary, registered and pending source routes while hiding all readings on 2.0', async () => {
+    const f = await render();
+    const before = homeCardStyle();
+    const pending = { ...linked, sourceId: '2'.repeat(24), logicalDeviceId: undefined };
+    try {
+      f.records.next([linked, pending]);
+      saveHomeCardStyle('classic'); await f.settle();
+      expect(f.count()).toBe('共 3 个设备');
+      expect(f.root.querySelectorAll('app-legacy-device-face')).toHaveLength(3);
+      expect(f.root.querySelector('.device-metric,.device-extension,.device-metrics,.device-control')).toBeNull();
+      expect(f.card().querySelector('img.device-art')?.getAttribute('src')).toBe(illustration);
+      expect(f.card('device-b').querySelector('img.device-art')?.getAttribute('src')).toContain('diyarduino.png');
+      expect(f.root.querySelector('a.source')?.getAttribute('href')).toContain(pending.sourceId);
+      expect(f.root.querySelector('a.source .device-type')).toBeNull();
+      f.card().click(); f.card('device-b').click();
+      expect(f.navigate.mock.calls.map(([path]) => path)).toEqual([['/device', 'device-a'], ['/device', 'device-b']]);
+      expect(f.control).not.toHaveBeenCalled();
+      saveHomeCardStyle('modern'); await f.settle();
+      expect(f.card().querySelector('.linked-reading')?.textContent).toContain('23');
+      expect(f.card('device-b').querySelector('.device-extension')?.textContent).toContain('23');
+      expect(f.root.querySelector('a.source .device-type')).not.toBeNull();
+    } finally { saveHomeCardStyle(before); }
+  });
+
+  it('keeps grouped BLE navigation and room sorting without opening 3.0 card settings on 2.0', async () => {
+    const f = await render(2, true);
+    const before = homeCardStyle();
+    try {
+      saveHomeCardStyle('classic');
+      f.records.next([{ ...linked, logicalDeviceId: 'device-b' }]); await f.settle();
+      expect(f.count()).toBe('共 1 个设备');
+      expect(f.card().querySelector('img.device-art')?.getAttribute('src')).toBe(illustration);
+      expect(f.card().querySelector('.device-metric,.device-extension,.device-metrics')).toBeNull();
+      f.root.querySelector<HTMLButtonElement>('button.registered-ble')!.click();
+      expect(f.navigate).toHaveBeenCalledExactlyOnceWith(['/device', 'device-b']);
+      await f.swipe(f.card(), 240, 80);
+      expect(f.card().querySelector('.device-metric,.device-extension,.device-metrics')).toBeNull();
+      expect(f.root.querySelector('button.registered-ble')).toBeNull();
+      f.card().dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true }));
+      await f.settle();
+      expect(f.editor.editing()).toBe(true);
+      f.card().click(); await f.settle();
+      expect(f.editor.settingsId()).toBeFalsy();
+      expect(f.card().querySelector('.device-metric,[role="button"]')).toBeNull();
+      expect(f.control).not.toHaveBeenCalled();
+    } finally { saveHomeCardStyle(before); }
+  });
 
   it('places unconnected imported sources after the ordinary cards without reordering either list', async () => {
     const f = await render();
@@ -167,6 +217,89 @@ describe('registered imports in the home device list', () => {
     expect(links()).toEqual([linked, first, second].map(path));
     expect(f.count()).toBe('共 4 个设备');
     expect(f.records.value).toEqual([first, other, second, linked]);
+    expect(f.control).not.toHaveBeenCalled();
+  });
+
+  it('keeps a newly keyed import last until first contact, without duplicating it or saving the display order', async () => {
+    const f = await render(2, false, { credentialVersion: 1, cloudReachable: false, cloudLastSeenAt: null,
+      manifestRevision: null, manifestFingerprint: null, manifestUpdatedAt: null });
+    const ids = () => Array.from(f.root.querySelectorAll('.room-slide-current .device-card-item'),
+      node => node.getAttribute('data-id'));
+    const original = ['device-a', 'device-b'];
+    const waiting = ['device-b', 'device-a'];
+    expect(ids()).toEqual(original);
+    f.records.next([linked]); await f.settle();
+    expect(ids()).toEqual(waiting);
+    expect(f.root.querySelector('a.source')).toBeNull();
+    expect(f.count()).toBe('共 2 个设备');
+    expect(f.data.device.list).toEqual(original);
+    f.editor.begin(undefined, [...original], 'device-a'); await f.settle();
+    expect(ids()).toEqual(original);
+    f.editor.cancel(); await f.settle();
+    expect(ids()).toEqual(waiting);
+
+    // Live presence updates the nested state before the next inventory response.
+    f.inventory.updateDeviceV2Presence('device-a', true, 100); await f.settle();
+    expect(ids()).toEqual(original);
+    f.inventory.updateDeviceV2Presence('device-a', false, 200); await f.settle();
+    expect(ids()).toEqual(original);
+    expect(f.count()).toBe('共 2 个设备');
+    expect(f.control).not.toHaveBeenCalled();
+  });
+
+  it('does not infer first contact from incomplete inventory, unknown presence, a shared card or a known manifest', async () => {
+    const f = await render(2, false, { credentialVersion: 1, cloudReachable: false,
+      manifestRevision: null, manifestFingerprint: null, manifestUpdatedAt: null });
+    const first = () => f.root.querySelector('.room-slide-current .device-card-item')?.getAttribute('data-id');
+    f.records.next([linked]); await f.settle();
+    expect(f.a.data.cloudLastSeenAt).toBeNull(); // Missing in raw inventory, not evidence of no history.
+    expect(first()).toBe('device-a');
+    f.a.cloudLastSeenAt = null;
+    f.inventory.updateDeviceV2Presence('device-a', null, null); await f.settle();
+    expect(first()).toBe('device-a');
+    f.a.config.isShared = true;
+    f.inventory.updateDeviceV2Presence('device-a', false, null); await f.settle();
+    expect(first()).toBe('device-a');
+    f.a.config.isShared = false;
+    f.a.manifestRevision = 0;
+    f.data.deviceDataLoader.next(true); await f.settle();
+    expect(first()).toBe('device-a');
+    f.a.manifestRevision = null;
+    f.data.deviceDataLoader.next(true); await f.settle();
+    expect(first()).toBe('device-b');
+  });
+
+  it('keeps a disabled registration as one source-only card on All and restores the ordinary card when enabled', async () => {
+    const f = await render();
+    const pending = { ...linked, sourceId: '8'.repeat(24), logicalDeviceId: null };
+    const other = { ...linked, sourceId: '9'.repeat(24), logicalDeviceId: 'device-b' };
+    const sources = () => Array.from(f.root.querySelectorAll<HTMLAnchorElement>('.room-slide-current a.source'));
+    const path = (record: LegacyImportRecord) => '/legacy-device-migration/devices/' + record.sourceId;
+    f.records.next([pending, linked, other]); await f.settle();
+    expect(sources().map(link => link.getAttribute('href'))).toEqual([path(pending)]);
+    expect(f.count()).toBe('共 3 个设备');
+
+    f.a.config.disabled = true;
+    f.data.deviceDataLoader.next(true); await f.settle();
+    expect(f.card()).toBeNull();
+    expect(sources().map(link => link.getAttribute('href'))).toEqual([path(linked) + '?view=source', path(pending)]);
+    expect(sources()[0].textContent).toContain('已禁用');
+    expect(sources()[0].querySelector('button')).toBeNull();
+    expect(f.count()).toBe('共 3 个设备');
+    expect(linked.snapshot.disabled).toBeUndefined();
+    expect(f.records.value).toEqual([pending, linked, other]);
+
+    // The room only contains A. Neither A's source nor B's ordinary card belongs there.
+    await f.swipe(sources()[0], 240, 80);
+    expect(sources()).toHaveLength(0);
+    expect(f.count()).toBe('共 0 个设备');
+    await f.swipe(f.root.querySelector<HTMLElement>('.room-slide-current')!, 80, 240);
+    expect(f.count()).toBe('共 3 个设备');
+    f.a.config.disabled = false;
+    f.data.deviceDataLoader.next(true); await f.settle();
+    expect(f.card().textContent).toContain(f.a.name);
+    expect(sources().map(link => link.getAttribute('href'))).toEqual([path(pending)]);
+    expect(f.count()).toBe('共 3 个设备');
     expect(f.control).not.toHaveBeenCalled();
   });
 

@@ -112,17 +112,17 @@
             </div>
           </article>
         } @empty {
-          <div class="design-empty">
+          <div class="design-empty" role="status">
             <span><i class="fa-light fa-radar"></i></span>
-            <strong>{{ isScanning ? '正在发现设备…' : devices.length ? '没有符合筛选条件的设备' : '还没有扫描结果' }}</strong>
+            <strong>{{ scanEmptyTitle }}</strong>
             <p>请确认外设已开启广播并靠近手机</p>
           </div>
         }
 
       </section>
       <div class="scan-bottom-action">
-        <button type="button" [class.stop]="isScanning" (click)="toggleScan()">
-          <i [class]="isScanning ? 'fa-solid fa-stop' : 'fa-light fa-radar'"></i>{{ isScanning ? '停止扫描' : isWeb ? '选择 BLE 设备' : '开始扫描' }}
+        <button type="button" [class.stop]="isScanning" [disabled]="scanState === 'stopping'" (click)="toggleScan()">
+          <i [class]="isScanning ? 'fa-solid fa-stop' : 'fa-light fa-radar'"></i>{{ scanButtonLabel }}
         </button>
       </div>
     }

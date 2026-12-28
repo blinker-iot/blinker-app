@@ -100,6 +100,7 @@
         <details class="workflow-details"><summary>为什么需要回差？</summary><p>避免数值在阈值附近波动时反复触发。回到回差边界后才可再次触发；请按该属性的实际单位填写，不会自动猜测。</p></details>
         @let selected = conditionValue;
         @if (rangeError; as message) { <p class="workflow-feedback warning" role="status">{{ message }}</p> }
+        @else if (thresholdHint; as hint) { <p class="workflow-feedback warning threshold-warning" role="status">{{ hint }}</p> }
         @else if (selected) { <p class="hint">{{ conditionText(selected) }}</p> }
         @else { <p class="hint">请填写有效阈值和正回差，两个边界须能区分。</p> }
       }

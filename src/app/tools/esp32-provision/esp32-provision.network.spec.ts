@@ -4,7 +4,7 @@ import { BehaviorSubject } from 'rxjs';
 import { WiFiProv } from 'capacitor-wifiprov';
 import { Esp32ProvisionPage } from './esp32-provision.page';
 
-vi.mock('capacitor-wifiprov', () => ({ WiFiProv: { provision: vi.fn() } }));
+vi.mock('capacitor-wifiprov', () => ({ WiFiProv: { provision: vi.fn(), scanWifiNetworks: vi.fn() } }));
 
 const pages: Esp32ProvisionPage[] = [];
 const network = { ssid: 'fixture-network', rssi: -42, security: 1 };
@@ -116,6 +116,82 @@ describe('AR-4 network selection and exact WiFi input boundary', () => {
     expect(WiFiProv.provision).not.toHaveBeenCalled();
   });
 
+  it.each(['restart', 'leave'] as const)('keeps a same-name open network blocked through %s and manual fallback', async action => {
+    const { page } = setup();
+    vi.spyOn(page as any, 'preparePage').mockResolvedValue(undefined);
+    const identity = vi.spyOn(page as any, 'installBlinkerIdentity').mockResolvedValue(undefined);
+    page.editTargetSsid(network.ssid);
+    page.editTargetPassword('fixture-exact');
+    page.toggleRemember();
+    page.passwordVisible = true;
+    const open = { ...network, security: 0 };
+    page.networks = [open, network];
+    expect(page.canProvision).toBe(false);
+    setItemSpy.mockClear();
+    if (action === 'leave') {
+      page.ionViewWillLeave();
+      await page.ionViewWillEnter();
+    } else await page.startOver();
+    expect(page.phase).toBe('idle');
+    expect(page.passwordVisible).toBe(false);
+    page.selectedDevice = { name: 'next-device', connected: true, transport: 'ble', security: 1, capabilities: [] };
+    page.phase = 'ready';
+    if (action === 'leave') vi.mocked(WiFiProv.scanWifiNetworks).mockRejectedValueOnce({ code: 'WIFIPROV_SCAN_FAILED' });
+    else vi.mocked(WiFiProv.scanWifiNetworks).mockResolvedValueOnce({ networks: [] });
+    await page.scanWifiNetworks();
+    expect(page.networks).toEqual([]);
+    expect(page.networkScanMessage).toContain('手动输入');
+    expect(page.targetChoiceNotice).toContain('重新选择');
+    expect(page.canProvision).toBe(false);
+    await page.provision();
+    expect(identity).not.toHaveBeenCalled();
+    page.networks = [open, network];
+    page.selectNetwork(network);
+    expect(page.canProvision).toBe(true);
+    expect(page.password).toBe('fixture-exact');
+    expect(page.rememberNetwork).toBe(true);
+    page.selectNetwork(open);
+    expect(page.password).toBe('');
+    expect(setItemSpy).not.toHaveBeenCalled();
+    expect(removeItemSpy).not.toHaveBeenCalled();
+    expect(WiFiProv.provision).not.toHaveBeenCalled();
+  });
+
+  it.each(['unnamed', 'named'] as const)('only carries a password-first draft to the next device if bound (%s)', async mode => {
+    const { page } = setup();
+    vi.spyOn(page as any, 'preparePage').mockResolvedValue(undefined);
+    page.ssid = '';
+    page.editTargetPassword('fixture-first');
+    page.passwordVisible = true;
+    page.toggleRemember();
+    expect(page.rememberNetwork).toBe(false);
+    if (mode === 'named') {
+      page.editTargetSsid('A');
+      page.editTargetSsid('A ');
+      expect(page.password).toBe('fixture-first');
+    }
+    await page.startOver();
+    expect(page.passwordVisible).toBe(false);
+    expect(page.password).toBe(mode === 'named' ? 'fixture-first' : '');
+    page.selectedDevice = { name: 'next-device', connected: true, transport: 'ble', security: 1, capabilities: [] };
+    page.phase = 'ready';
+    page.editTargetSsid(mode === 'named' ? 'A' : 'B');
+    expect(page.password).toBe('');
+    expect(setItemSpy).not.toHaveBeenCalled();
+    expect(removeItemSpy).not.toHaveBeenCalled();
+    expect(WiFiProv.provision).not.toHaveBeenCalled();
+  });
+
+  it('allows opting out of a legacy remembered record with an empty name', () => {
+    const { page } = setup();
+    page.ssid = '';
+    page.rememberNetwork = true;
+    page.toggleRemember();
+    expect(page.rememberNetwork).toBe(false);
+    expect(removeItemSpy).toHaveBeenCalledExactlyOnceWith('wifiProvNetwork');
+    expect(setItemSpy).not.toHaveBeenCalled();
+  });
+
   it('requires an explicit choice to replace an existing Wi-Fi record with the new pair', () => {
     const { page } = setup();
     page.toggleRemember();
@@ -187,6 +263,36 @@ describe('AR-4 network selection and exact WiFi input boundary', () => {
     expect(open).not.toHaveBeenCalled(); expect(user.getAllInfo).not.toHaveBeenCalled();
     expect(page.phase).toBe('error'); // Explicit device failure; never infer Cloud success.
   });
+
+  it.each(['same', 'changed', 'opt-out'] as const)(
+    'preserves an SDK-approved UTF-8 target at the native boundary only for the same opted-in draft (%s)', async scenario => {
+      const { page } = setup();
+      const input = '密'.repeat(21) + ' ';
+      page.editTargetPassword(input);
+      page.rememberNetwork = true;
+      const original = page.ssid;
+      // Exercise the generic SDK handoff independently of Blinker GetInfo.
+      vi.spyOn(page as any, 'installBlinkerIdentity').mockImplementation(async () => {
+        Object.assign(page, {
+          confirmedIdentityContext: { logicalDeviceId: 'device_11111111-1111-4111-8111-111111111111',
+            credentialVersion: 1, locator: 'AgICAgICAgICAgICAgICAg' },
+          allocation: { deviceInstanceId: new Uint8Array(16).fill(1) },
+        });
+        if (scenario === 'changed') page.ssid = 'replacement';
+        if (scenario === 'opt-out') page.rememberNetwork = false;
+      });
+      expect(page.canProvision).toBe(true);
+      await page.provision();
+      const calls = vi.mocked(WiFiProv.provision).mock.calls;
+      expect(calls.length).toBe(1);
+      expect(calls[0][0].ssid === original && calls[0][0].password === input).toBe(true);
+      const writes = setItemSpy.mock.calls.filter(([key]) => key === 'wifiProvNetwork');
+      expect(writes.length).toBe(scenario === 'same' ? 1 : 0);
+      if (scenario === 'same') {
+        const saved = JSON.parse(writes[0][1]);
+        expect(saved.ssid === original && saved.password === input && saved.remember === true).toBe(true);
+      }
+    });
 
   it('does not send WiFi when identity work returns without confirmed completion context', async () => {
     const { page } = setup();

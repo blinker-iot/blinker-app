@@ -1,7 +1,7 @@
 import { isRegionSnapshot, RegionSnapshot } from '../model/region.model';
 import { HttpClient, HttpContext, HttpErrorResponse, HttpResponse } from '@angular/common/http';
 import { Injectable } from '@angular/core';
-import { BehaviorSubject, firstValueFrom, map, NEVER, switchMap, takeUntil, timeout } from 'rxjs';
+import { BehaviorSubject, firstValueFrom, map, NEVER, switchMap, takeUntil, timeout, TimeoutError } from 'rxjs';
 import { completeDirectory, receivedDirectory } from '../device-v2/sharing/received-directory';
 import { INVENTORY_RECOVERY } from '../injectable/server.interceptor';
 import { API } from 'src/app/configs/api.config';
@@ -26,9 +26,28 @@ interface SessionFence {
   epoch: number;
 }
 
+interface InventoryActivity extends SessionFence {
+  authority: string;
+  pending?: () => boolean;
+  appliedAt?: number;
+  recovering?: boolean;
+  gap?: { source: 'regions' | 'received' | 'both' | 'startup'; retryable: boolean; cause: unknown };
+}
+
+function transientReadError(error: unknown): boolean {
+  if (error instanceof HttpErrorResponse) {
+    return !error.headers.has('Retry-After') && [0, 408, 502, 503, 504].includes(error.status);
+  }
+  if (error instanceof GatewayHttpError) {
+    return error.retryAfterSeconds == null && [0, 408, 502, 503, 504].includes(error.httpStatus);
+  }
+  return error instanceof TimeoutError;
+}
+
 @Injectable({ providedIn: 'root' })
 export class UserService {
   private inventoryRequest = 0;
+  private lastInventory?: InventoryActivity;
   get avatarUploadConfigured(): boolean {
     return API.USER.UPLOAD_AVATAR.trim().length > 0;
   }
@@ -48,19 +67,80 @@ export class UserService {
   ) {}
 
   async getAllInfo(mode: 'interactive' | 'startup' = 'interactive'): Promise<boolean> {
-    const request = ++this.inventoryRequest;
+    return this.loadInventory(mode);
+  }
+
+  // A device can be added on another phone while this WebView stays alive.
+  // Never supersede a manual pull, startup or a post-enrollment refresh.
+  async refreshInventoryOnReturn(current: () => boolean): Promise<boolean> {
+    const last = this.lastInventory;
+    if (!current() || !this.dataService.auth?.uuid || !this.dataService.auth.accessToken) return false;
+    if (last && last.epoch === this.dataService.sessionEpoch && last.authority === API.BASE_URL) {
+      if (last.pending?.()) return false;
+      if (last.appliedAt !== undefined) {
+        const age = Date.now() - last.appliedAt;
+        if (age >= 0 && age < 30_000) return false;
+      }
+    }
+    // Leaving home invalidated the startup timer's visit. Let this return
+    // consume its one longer recovery before a normal read replaces the gap.
+    const gap = this.inventoryGap;
+    if (gap?.source === 'startup' && gap.retryable) return this.recoverInventoryGap(gap.cause, current);
+    return this.loadInventory('interactive', current);
+  }
+
+  get inventoryGap() {
+    const last = this.lastInventory;
+    if (!last?.gap || !this.sessionMatches(last) || last.authority !== API.BASE_URL) return;
+    const cause = last.gap.source === 'startup'
+      ? this.dataService.userLoadError.value ?? this.dataService.deviceLoadError.value
+      : this.dataService.configLoadError.value;
+    return last.gap.cause === cause ? last.gap : undefined;
+  }
+
+  // A fresh ownership snapshot must accompany any restored grants. Reuse the
+  // quiet, fenced directory read, never carry forward an old grant while waiting.
+  async recoverInventoryGap(cause: unknown, current: () => boolean): Promise<boolean> {
+    const gap = this.inventoryGap;
+    if (!gap?.retryable || gap.cause !== cause || this.lastInventory?.pending?.() ||
+      !this.dataService.auth?.uuid || !this.dataService.auth.accessToken ||
+      !current()) return false;
+    if (gap.source !== 'startup' && (this.dataService.deviceLoadError.value || this.dataService.userLoadError.value)) return false;
+    return this.loadInventory(gap.source === 'startup' ? 'startup' : 'interactive', current, true);
+  }
+
+  private async loadInventory(mode: 'interactive' | 'startup', current?: () => boolean,
+    recovering = false): Promise<boolean> {
     const session = this.captureSession();
     if (!session) return false;
+    const activity: InventoryActivity = {
+      ...session, authority: API.BASE_URL, pending: current ?? (() => true), recovering,
+    };
+    this.lastInventory = activity;
+    try {
+      const loaded = await this.fetchInventory(++this.inventoryRequest, activity, mode, current);
+      if (loaded && !this.dataService.deviceLoadError.value && !this.dataService.configLoadError.value) {
+        activity.appliedAt = Date.now();
+      }
+      return loaded;
+    } finally {
+      activity.pending = undefined;
+    }
+  }
+
+  private async fetchInventory(request: number, session: InventoryActivity,
+    mode: 'interactive' | 'startup', current?: () => boolean): Promise<boolean> {
     const receivedAtStart = this.dataService.share?.received;
-    const authority = API.BASE_URL;
-    this.dataService.userLoadError.next(null);
-    this.dataService.deviceLoadError.next(null);
-    this.dataService.configLoadError.next(null);
+    const authority = session.authority;
+    if (!current) this.resetInventoryErrors();
 
     // Restored cards are usable while startup runs in the background. A cold
     // WebView can spend more than 8s on its first preflight and 401 alone.
-    // Do not extend an empty home or a user's pull-to-refresh gesture.
-    const attemptMs = mode === 'startup' && this.dataService.device?.list?.length ? 15_000 : 8_000;
+    // Keep the first empty-home attempt and manual reload at eight seconds.
+    // The single quiet recovery leaves the reload button available, so it can
+    // use the same grace as a startup with restored cards.
+    const backgroundStartup = mode === 'startup' && (session.recovering || this.dataService.device?.list?.length);
+    const attemptMs = backgroundStartup ? 15_000 : 8_000;
     const read = <T>(url: string, decode?: (response: HttpResponse<T>) => T) =>
       this.readInventory<T>(url, session, request, attemptMs, decode);
     const [userResult, deviceResult, receivedResult, regionResult] = await Promise.allSettled([
@@ -71,6 +151,13 @@ export class UserService {
       read<AilyResponse<RegionSnapshot>>(API.ACCOUNT.REGIONS),
     ]);
     if (!this.sessionMatches(session) || request !== this.inventoryRequest || API.BASE_URL !== authority) return false;
+    if (current) {
+      // A quiet refresh must not change the logged-in identity, dismiss a
+      // different page's spinner or overwrite a card being edited.
+      if (!current() || (userResult.status === 'fulfilled'
+        && userResult.value?.data?.id !== this.dataService.auth?.uuid)) return false;
+      this.resetInventoryErrors();
+    }
 
     const deletedAccountError =
       userResult.status === 'rejected' &&
@@ -85,8 +172,22 @@ export class UserService {
           : null;
     if (deletedAccountError) {
       this.dataService.userLoadError.next(deletedAccountError);
-      await this.noticeService.hideLoading();
+      if (!current) await this.noticeService.hideLoading();
       return false;
+    }
+
+    // A cold WebView can time out on the whole first batch. Offer one quiet
+    // retry only if every failure is transient. Never retry a partial grant,
+    // an authorization error or a response asking the client to wait.
+    if (mode === 'startup' && !current && !session.recovering &&
+        (userResult.status === 'rejected' || deviceResult.status === 'rejected') &&
+        (userResult.status === 'rejected' || userResult.value?.data?.id === this.dataService.auth?.uuid) &&
+        (regionResult.status === 'rejected' || isRegionSnapshot(regionResult.value?.data)) &&
+        [userResult, deviceResult, receivedResult, regionResult].every(
+          result => result.status === 'fulfilled' || transientReadError(result.reason))) {
+      const cause = userResult.status === 'rejected' ? userResult.reason
+        : deviceResult.status === 'rejected' ? deviceResult.reason : undefined;
+      if (cause) session.gap = { source: 'startup', cause, retryable: true };
     }
 
     if (userResult.status === 'rejected' || !userResult.value?.data?.id) {
@@ -95,15 +196,24 @@ export class UserService {
           ? userResult.reason
           : new Error('The current-user response is incomplete.'),
       );
-      await this.noticeService.hideLoading();
+      if (!current) await this.noticeService.hideLoading();
       return false;
     }
 
+    const configFailure = (source: 'regions' | 'received', cause: unknown) => {
+      const prior = session.gap;
+      if (prior?.source !== 'startup') session.gap = {
+        source: prior ? 'both' : source, cause,
+        retryable: !session.recovering && !this.dataService.deviceLoadError.value &&
+          (!prior || prior.retryable) && transientReadError(cause),
+      };
+      this.dataService.configLoadError.next(cause);
+    };
     const applyRegions = () => {
       if (regionResult.status === 'fulfilled' && isRegionSnapshot(regionResult.value?.data)) {
         this.dataService.loadRegions(regionResult.value.data);
       } else {
-        this.dataService.configLoadError.next(regionResult.status === 'rejected'
+        configFailure('regions', regionResult.status === 'rejected'
           ? regionResult.reason : new Error('The region response is invalid.'));
       }
     };
@@ -128,7 +238,7 @@ export class UserService {
       }
       applyRegions();
       this.dataService.initCompleted.next(true);
-      await this.noticeService.hideLoading();
+      if (!current) await this.noticeService.hideLoading();
       return true;
     }
 
@@ -137,8 +247,7 @@ export class UserService {
       && Array.isArray(receivedResult.value?.data?.devices)) {
       received = receivedResult.value.data.devices;
     } else {
-      this.dataService.configLoadError.next(
-        receivedResult.status === 'rejected'
+      configFailure('received', receivedResult.status === 'rejected'
           ? receivedResult.reason
           : new Error('The received-share response is invalid.'),
       );
@@ -153,19 +262,26 @@ export class UserService {
     }
     this.dataService.loadGatewayData(userResult.value.data, devices, received, receivedResult.status === 'fulfilled');
     applyRegions();
-    await this.noticeService.hideLoading();
+    if (!current) await this.noticeService.hideLoading();
     return true;
   }
 
+  private resetInventoryErrors(): void {
+    this.dataService.userLoadError.next(null);
+    this.dataService.deviceLoadError.next(null);
+    this.dataService.configLoadError.next(null);
+  }
+
   private readInventory<T>(
-    url: string, session: SessionFence, request: number, attemptMs: number,
+    url: string, session: InventoryActivity, request: number, attemptMs: number,
     decode?: (response: HttpResponse<T>) => T,
   ): Promise<T> {
     const budget = new BehaviorSubject(attemptMs);
     const context = new HttpContext().set(INVENTORY_RECOVERY, {
       renewing: () => budget.next(30_000),
       beginRetry: () => {
-        if (request !== this.inventoryRequest || !this.sessionMatches(session)) return false;
+        if (request !== this.inventoryRequest || !this.sessionMatches(session)
+          || API.BASE_URL !== session.authority || !session.pending?.()) return false;
         budget.next(attemptMs);
         return true;
       },

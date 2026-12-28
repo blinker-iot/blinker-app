@@ -6,9 +6,10 @@ import type { DataService } from '../../../core/services/data.service';
 import { LegacyDeviceThemeService } from '../../../core/services/legacy-device-theme.service';
 import type { LegacyImportService } from '../../../core/services/legacy-import.service';
 import { originalSkin, readOriginalDocument } from '../../../device/imported-layout/imported-document';
+import { originalAiArrangement, originalAiTiles } from '../../../device/imported-layout/original-ai-layout';
 import { originalDraftKey, restoreOriginalDraft, restoreOriginalSkin, storeOriginalDraft,
   type DraftEntry, type NativeOriginalContext } from '../../../device/imported-layout/original-draft';
-import { OriginalLayoutApplyService } from './original-layout-apply.service';
+import { OriginalLayoutApplyService, OriginalLayoutDraftError } from './original-layout-apply.service';
 import { markOriginalEditing } from './original-layout-editing';
 
 describe('OriginalLayoutApplyService', () => {
@@ -48,6 +49,19 @@ describe('OriginalLayoutApplyService', () => {
     expect(restoreOriginalDraft(localStorage.getItem(key)!, empty)?.[0].widget.key).toBe('power');
     expect(localStorage.getItem(key + ':blank:' + id)).toBeNull();
     expect(JSON.stringify(device.config)).toBe(config);
+  });
+
+  it('lets the settings-page AI readout inherit the current unit without changing its portable preview', async () => {
+    const { service, device, data } = setup();
+    const sensor: DeviceUiEndpoint = { ...fields[0], key: 'temperature', writable: false, valueType: 'number',
+      value: 23.5, unit: '°C' };
+    const proposal = originalAiArrangement([sensor], originalAiTiles([sensor]));
+    expect((await service.prepare(device))!.confirm(proposal, [sensor])).toBe(true);
+    const saved = localStorage.getItem(originalDraftKey(native, data.auth)!)!;
+    const widget = restoreOriginalDraft(saved, empty)![0].widget;
+    expect(widget).toMatchObject({ key: sensor.key, type: 'num' });
+    expect(widget['uni']).toBeUndefined();
+    expect(proposal[0].widget['uni']).toBe('°C');
   });
 
   it('uses a separate blank imported board, and preserves the original and native keys', async () => {
@@ -138,7 +152,7 @@ describe('OriginalLayoutApplyService', () => {
   it('keeps a damaged draft, a read-only preview and a failed theme change untouched', async () => {
     const f = pendingBoard();
     localStorage.setItem(f.pending, 'malformed');
-    expect(await f.service.prepare(f.device)).toBeUndefined();
+    await expect(f.service.prepare(f.device)).rejects.toBeInstanceOf(OriginalLayoutDraftError);
     expect(localStorage.getItem(f.pending)).toBe('malformed');
     localStorage.setItem(f.pending, f.before);
     f.record.previewOnly = true;
@@ -149,6 +163,56 @@ describe('OriginalLayoutApplyService', () => {
     expect(localStorage.getItem(f.target)).toBeNull();
     expect(localStorage.getItem(f.pending)).toBe(f.before);
     expect(f.themes.read(f.record)).toBe('modern');
+  });
+
+  it('does not silently reset a local background when the synced source moved a component', async () => {
+    const tile = { type: 'tex', key: 'caption', x: 0, y: 0, cols: 2, rows: 1 };
+    const layout = { format: 'layouter', data: { dashboard: [tile] } };
+    const record = { ...linked, snapshot: { ...linked.snapshot, layout } };
+    const { service, device, data, themes } = setup([record]);
+    const doc = readOriginalDocument(layout)!;
+    const key = originalDraftKey(record, data.auth)!;
+    const skin = { ...originalSkin(doc), background: { img: 'assets/img/bg/3.jpg', isFull: true } };
+    const before = storeOriginalDraft(key, doc, entries, skin)!;
+    const save = vi.spyOn(themes, 'save');
+    tile.x = 1;
+    await expect(service.prepare(device)).rejects.toBeInstanceOf(OriginalLayoutDraftError);
+    expect(localStorage.getItem(key)).toBe(before);
+    expect(save).not.toHaveBeenCalled();
+    tile.x = 0;
+    const current = await service.prepare(device);
+    expect(current?.skin).toEqual(skin);
+    expect(current!.confirm(entries, fields)).toBe(true);
+    expect(restoreOriginalSkin(localStorage.getItem(key)!, doc)).toEqual(skin);
+  });
+
+  it.each(['malformed', 'empty', 'bad skin'])('protects the current native draft (%s)', async mode => {
+    const { service, device, data, themes } = setup();
+    const key = originalDraftKey(native, data.auth)!;
+    const draft = storeOriginalDraft(key, empty, entries)!;
+    const raw = mode === 'bad skin' ? JSON.stringify({ ...JSON.parse(draft), skin: { headerStyle: 'dark' } })
+      : mode === 'empty' ? '' : 'malformed';
+    localStorage.setItem(key, raw);
+    const save = vi.spyOn(themes, 'saveNative');
+    await expect(service.prepare(device)).rejects.toBeInstanceOf(OriginalLayoutDraftError);
+    expect(localStorage.getItem(key)).toBe(raw);
+    expect(save).not.toHaveBeenCalled();
+  });
+
+  it('still inherits a valid background from the source for drafts saved before skin support', async () => {
+    const layout = { format: 'layouter', data: { dashboard: [], config: {
+      background: { img: 'assets/img/bg/4.jpg', isFull: true }, headerStyle: 'dark' } } };
+    const record = { ...linked, snapshot: { ...linked.snapshot, layout } };
+    const { service, device, data } = setup([record]);
+    const doc = readOriginalDocument(layout)!;
+    const key = originalDraftKey(record, data.auth)!;
+    const before = storeOriginalDraft(key, doc, entries)!;
+    expect(JSON.parse(before)).not.toHaveProperty('skin');
+    const current = await service.prepare(device);
+    expect(current?.skin.background.img).toBe('assets/img/bg/4.jpg');
+    expect(localStorage.getItem(key)).toBe(before);
+    expect(current!.confirm(entries, fields)).toBe(true);
+    expect(restoreOriginalSkin(localStorage.getItem(key)!, doc)).toEqual(originalSkin(doc));
   });
 
   it('retains the linked background and refuses a changed draft or an active editor', async () => {
@@ -164,13 +228,14 @@ describe('OriginalLayoutApplyService', () => {
     expect(apply!.confirm(entries, fields)).toBe(true);
     expect(restoreOriginalSkin(localStorage.getItem(key)!, doc)).toEqual(skin);
     const stale = await service.prepare(device);
-    localStorage.setItem(key, 'changed-elsewhere');
+    const saved = storeOriginalDraft(key, doc, [], skin)!;
     expect(stale!.confirm(entries, fields)).toBe(false);
+    expect(localStorage.getItem(key)).toBe(saved);
     const pending = await service.prepare(device);
     markOriginalEditing(native, id);
     expect(pending!.confirm(entries, fields)).toBe(false);
     expect(await service.prepare(device)).toBeUndefined();
-    expect(localStorage.getItem(key)).toBe('changed-elsewhere');
+    expect(localStorage.getItem(key)).toBe(saved);
   });
 
   it('does not write on a session change, ambiguous link, stale inventory, incompatible capability or shared device', async () => {

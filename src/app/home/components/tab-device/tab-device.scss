@@ -222,6 +222,11 @@ ion-popover.device-add-popover {
   margin: 0 calc(-7px - var(--room-slide-inset));
   display: flex;
 
+  &.classic {
+    --room-slide-inset: 10px;
+    margin: 0 -18px;
+  }
+
   deviceblock-zone {
     flex: 1;
   }

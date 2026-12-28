@@ -59,11 +59,7 @@
 >
 </widget-chart>
 } @if (widget.type=='map') {
-<widget-map
-  [widget]="widget"
-  [lstyle]="effectiveLstyle"
-  [device]="device"
-></widget-map>
+<span class="map-placeholder">地图 · 暂不支持预览</span>
 } @if (widget.type=='tab') {
 <widget-tab
   [widget]="widget"

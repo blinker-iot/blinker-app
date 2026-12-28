@@ -16,7 +16,6 @@
   widget-debug,
   widget-joystick,
   widget-chart,
-  widget-map,
   widget-tab,
   widget-input,
   widget-video,
@@ -32,8 +31,12 @@
     display: block;
   }
 
-  widget-map {
-    border-radius: inherit;
+  .map-placeholder {
+    display: grid;
+    place-items: center;
+    height: 100%;
+    text-align: center;
+    color: var(--blinker-text-secondary, currentColor);
   }
 
   ::ng-deep {

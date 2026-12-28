@@ -1,5 +1,6 @@
 import { BehaviorSubject, Subject } from 'rxjs';
 import { describe, expect, it, vi } from 'vitest';
+import { homeCardStyle, saveHomeCardStyle } from '../../../core/services/home-card-style';
 import { Deviceblock } from './deviceblock';
 import type { DeviceUiConnectivitySnapshot } from '../../../core/device-v2/device-ui.port';
 
@@ -17,6 +18,25 @@ describe('device card presence evidence', () => {
     const set = (value: Partial<DeviceUiConnectivitySnapshot>) => connectivity.next({ ...connectivity.value, ...value });
     return { card, set, state };
   };
+
+  it('switches ordinary cards locally without inventing an assignment or changing an imported illustration', () => {
+    const before = homeCardStyle(), h = harness();
+    try {
+      saveHomeCardStyle('modern');
+      expect(h.card.cardFace).toBeUndefined();
+      const connectivity = h.card.status;
+      expect(saveHomeCardStyle('classic')).toBe(true);
+      expect(h.card.cardFace?.image).toContain('diyarduino.png');
+      expect(h.card.linkedArtwork).toBeUndefined();
+      expect(h.card.linkedPower).toBeUndefined();
+      expect(h.card.status).toBe(connectivity);
+      const art = { name: '灯', image: 'img/legacy-import/devices/ownlight2.png' };
+      h.card.linkedArtwork = art;
+      expect(h.card.cardFace).toBe(art);
+      saveHomeCardStyle('modern');
+      expect(h.card.cardFace).toBe(art);
+    } finally { saveHomeCardStyle(before); }
+  });
 
   it.each(['scanning', 'connecting', 'retrying'] as const)('%s alone cannot manufacture blue BLE or hide Cloud', phase => {
     const h = harness(); h.set({ bleState: phase });

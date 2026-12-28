@@ -28,6 +28,7 @@ public final class AndroidBleScanner {
         default boolean enqueue(String address, ScanResult value) { return true; }
         void result(ScanResult result);
         void ended(String error, long retryAfterMs);
+        default void ended(String error, long retryAfterMs, long elapsedMs) { ended(error, retryAfterMs); }
     }
     private static AndroidBleScanner instance;
     public static synchronized AndroidBleScanner get(Context context) {
@@ -45,7 +46,24 @@ public final class AndroidBleScanner {
         budget = new ScanBudget(new AndroidScanBudgetStore(context), SystemClock.elapsedRealtime());
     }
 
-    public void start(String id, List<String> services, int durationMs, Listener listener) {
+    // Start before posting to include main-looper queue time. Never use wall time.
+    static Listener timed(Listener target, java.util.function.LongSupplier clock) {
+        final long started = clock.getAsLong();
+        return new Listener() {
+            private boolean terminal;
+            public void started() { target.started(); }
+            public boolean enqueue(String address, ScanResult value) { return target.enqueue(address, value); }
+            public void result(ScanResult value) { target.result(value); }
+            public void ended(String error, long retryAfterMs) {
+                if (terminal) return;
+                terminal = true;
+                target.ended(error, retryAfterMs, Math.max(0, clock.getAsLong() - started));
+            }
+        };
+    }
+
+    public void start(String id, List<String> services, int durationMs, Listener target) {
+        Listener listener = timed(target, SystemClock::elapsedRealtime);
         main.post(() -> {
             if (!foreground) { listener.ended("BLE_SCAN_BACKGROUND", 0); return; }
             if (active != null) { listener.ended("BLE_SCAN_BUSY", 0); return; }

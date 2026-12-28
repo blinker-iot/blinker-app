@@ -96,6 +96,9 @@ export function recordFeedbackFailure(status: number): void {
   if (code) legacy(code);
 }
 export function recordFeedbackAction(code: string): void { if (CODES['feedback'].includes(code)) event('feedback', code); }
+export function recordGenerationOutcome(version: number, code: string): void {
+  if (version === historyVersion && CODES['ai'].includes(code)) event('ai', code, { route: 'ai' });
+}
 function feedbackEndpoint(path: string): string {
   // Classify route positions, never the identifier, request parameters or body.
   const [, api, version, group, resource, operation] = path.split('/', 6);
@@ -137,10 +140,10 @@ export function recordFeedbackHttpEvent(input: { url: string; method: string; st
     });
   } catch { /* No raw URL or exception is retained. */ }
 }
-async function metadata(): Promise<{ version?: string; build?: string } | null> {
+async function metadata(timeoutMs = 500): Promise<{ version?: string; build?: string } | null> {
   if (!Capacitor.isNativePlatform()) return null;
   let timer: ReturnType<typeof setTimeout>;
-  try { return await Promise.race([App.getInfo(), new Promise<null>(resolve => { timer = setTimeout(() => resolve(null), 500); })]); }
+  try { return await Promise.race([App.getInfo(), new Promise<null>(resolve => { timer = setTimeout(() => resolve(null), timeoutMs); })]); }
   finally { clearTimeout(timer); }
 }
 function environment(info: { version?: string; build?: string } | null) {
@@ -155,7 +158,9 @@ export async function collectFeedbackDiagnosticSnapshot(): Promise<FeedbackDiagn
   try {
     const version = historyVersion;
     let info = null;
-    try { info = await metadata(); } catch { /* Missing metadata does not prevent a safe snapshot. */ }
+    // Match the native display budget and leave time to produce a sanitized
+    // snapshot before the page's 500 ms deadline, even if App.getInfo stalls.
+    try { info = await metadata(320); } catch { /* Missing metadata does not prevent a safe snapshot. */ }
     if (version !== historyVersion) return null;
     const env = environment(info);
     const ua = typeof navigator === 'undefined' ? '' : navigator.userAgent;

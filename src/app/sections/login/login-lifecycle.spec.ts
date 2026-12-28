@@ -1,7 +1,7 @@
 import '@angular/compiler';
 import { Capacitor } from '@capacitor/core';
 import { Wechat } from 'capacitor-wechat';
-import { BehaviorSubject } from 'rxjs';
+import { BehaviorSubject, Subject } from 'rxjs';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { LoginPage } from './login';
 import { setServiceRegion } from '../../configs/service-region.config';
@@ -21,7 +21,7 @@ function setup() {
   vi.spyOn(Capacitor, 'isPluginAvailable').mockReturnValue(true);
   vi.mocked(Wechat.isInstalled).mockResolvedValue({ value: true });
   const active = new BehaviorSubject(true);
-  const data = { sessionEpoch: 14, takeSessionExpiryNotice: vi.fn(() => false) };
+  const data = { sessionEpoch: 14, authDataChanged: new Subject<void>(), takeSessionExpiryNotice: vi.fn(() => false) };
   // Mirror the AuthService contract: a successful commit advances exactly
   // one session epoch. No browser navigation, real credentials or HTTP.
   const commit = async () => { data.sessionEpoch++; return true; };
@@ -49,6 +49,26 @@ function setup() {
 afterEach(() => { vi.restoreAllMocks(); vi.clearAllMocks(); });
 
 describe('LoginPage session and cached-page boundaries', () => {
+  it('observes confirmed expiry only while visible, with one subscription per visit', () => {
+    const { page, data, active } = setup();
+    page.ionViewWillEnter();
+    data.takeSessionExpiryNotice.mockClear();
+    data.authDataChanged.next();
+    expect(data.takeSessionExpiryNotice).toHaveBeenCalledOnce();
+    page.ionViewWillLeave();
+    expect(data.authDataChanged.observed).toBe(false);
+    data.takeSessionExpiryNotice.mockClear().mockReturnValueOnce(true);
+    data.authDataChanged.next();
+    active.next(false);
+    active.next(true);
+    expect(data.takeSessionExpiryNotice).not.toHaveBeenCalled();
+    page.ionViewWillEnter();
+    expect(page.loginStatus).toBe('ACCOUNT.SESSION_ENDED');
+    expect(data.takeSessionExpiryNotice).toHaveBeenCalledOnce();
+    page.ngOnDestroy();
+    expect(data.authDataChanged.observed).toBe(false);
+  });
+
   it.each(['email', 'wechat'])('resumes a committed %s login once without resubmitting while backgrounded', async method => {
     const f = setup(), pending = deferred<boolean>(), sent = deferred<void>();
     const submit = method === 'email' ? f.auth.loginWithEmailCode : f.auth.loginWithWechat;

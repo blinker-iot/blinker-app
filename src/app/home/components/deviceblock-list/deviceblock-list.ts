@@ -20,6 +20,7 @@ import {
 } from '@angular/router';
 import Sortable from 'sortablejs';
 import { DataService } from 'src/app/core/services/data.service';
+import { homeCardStyle } from 'src/app/core/services/home-card-style';
 import { DeviceRegistrationDirectoryService, type RegistrationAlternate } from 'src/app/core/services/device-registration-directory.service';
 import { registrationDirectoryEnabled } from 'src/app/configs/android-lab';
 import { DeviceUiPort } from 'src/app/core/device-v2/device-ui.port';
@@ -130,8 +131,29 @@ export class DeviceblockListComponent implements AfterViewInit, OnDestroy {
   };
 
   get deviceDataList(): string[] {
-    const ids = this.unprojectedList;
-    return this.directory && !this.editing ? this.directory.project(ids) : ids;
+    const ordered = this.unprojectedList;
+    if (this.editing) return ordered;
+    const ids = this.directory?.project(ordered) ?? ordered;
+    if (this.roomName !== undefined || ids.length < 2) return ids;
+    const imports = this.legacyCards?.artwork();
+    if (!imports?.size) return ids;
+
+    // Getting a cloud key replaces the source card before a board connects.
+    // Keep this a display-only partition, after grouping and saved ordering.
+    const waiting = new Set<string>();
+    for (const id of ids) {
+      if (!imports.get(id)) continue;
+      const card = this.deviceDataDict[id];
+      // Check the raw inventory too: DataService normalizes omitted fields
+      // to null in data. A cache restore or unknown presence is inconclusive.
+      if (card?.config?.isShared === false && !card.config.isPreview && card.cloudEnabled === true
+        && Number.isSafeInteger(card.credentialVersion) && card.credentialVersion > 0
+        && card.cloudReachable === false && card.cloudLastSeenAt === null
+        && card.manifestRevision === null && card.manifestFingerprint === null && card.manifestUpdatedAt === null
+        && card.data?.cloudReachable === false && card.data.cloudLastSeenAt === null
+        && !this.deviceUi.isOnline(id) && !this.directory?.alternate(id)) waiting.add(id);
+    }
+    return waiting.size ? [...ids.filter(id => !waiting.has(id)), ...waiting] : ids;
   }
 
   private get unprojectedList(): string[] {
@@ -265,7 +287,10 @@ export class DeviceblockListComponent implements AfterViewInit, OnDestroy {
     this.setParentGesturesEnabled(true);
   }
 
+  get classicHome(): boolean { return homeCardStyle() === 'classic'; }
+
   cardWidthOverride(deviceId: string): boolean | undefined {
+    if (this.classicHome) return false;
     const layout = this.cardEditor.layoutOverride(deviceId);
 
     return layout === undefined ? undefined : layout === 'wide';
@@ -281,12 +306,12 @@ export class DeviceblockListComponent implements AfterViewInit, OnDestroy {
   }
 
   control(deviceId: string, intent: HomeCardControlIntent): void {
-    if (this.controlsEnabled && Date.now() >= this.suppressNavigationUntil) void this.cardControls.control(deviceId, intent);
+    if (!this.classicHome && this.controlsEnabled && Date.now() >= this.suppressNavigationUntil) void this.cardControls.control(deviceId, intent);
   }
 
   controlInteraction(active: boolean): void {
     this.cancelPress();
-    this.controlGesture = active && this.controlsEnabled;
+    this.controlGesture = active && !this.classicHome && this.controlsEnabled;
     this.syncInteraction();
   }
 
@@ -302,7 +327,9 @@ export class DeviceblockListComponent implements AfterViewInit, OnDestroy {
   }
 
   configureCard(deviceId: string, key?: string): void {
-    if (!this.isSorting && this.interactiveEditor && Date.now() >= this.suppressEditorClickUntil) this.cardEditor.openSettings(deviceId, key);
+    if (this.isSorting || !this.interactiveEditor || Date.now() < this.suppressEditorClickUntil) return;
+    if (this.classicHome) this.cardEditor.select(deviceId);
+    else this.cardEditor.openSettings(deviceId, key);
   }
 
   onPress(deviceId: string, event: PointerEvent): void {

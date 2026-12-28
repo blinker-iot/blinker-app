@@ -2,6 +2,7 @@ import { ChangeDetectionStrategy, ChangeDetectorRef, Component, EventEmitter, In
 import { FormsModule } from '@angular/forms';
 import { DEVICE_CONSOLE_HOST } from '../../core/device-v2/console-host';
 import type { DeviceUiEndpoint } from '../../core/device-v2/device-ui.port';
+import type { CapabilityDisplayMetadata } from '../../core/device-v2/display-metadata';
 import { getAuthSessionBinding, isAuthSessionScopeCurrent } from '../../core/services/auth-session-scope';
 import { DataService } from '../../core/services/data.service';
 import { GenerationCreditsComponent, generationCreditScope } from '../../sections/device/device-uic/generation-credits.component';
@@ -12,20 +13,26 @@ import { originalAiExport, ORIGINAL_COPY_MAX_ROWS } from './original-ai-export';
 import { originalAiArrangement, originalAiTiles } from './original-ai-layout';
 import type { DraftEntry } from './original-draft';
 import { OriginalBoardComponent, cell, type Cell } from './original-board';
+import { OriginalBackdropDirective } from './original-backdrop.directive';
 import { checkedOriginalSkin, isOriginalImagePath, originalSkin, type OriginalSkin } from './imported-document';
+
+// Keep the anonymous component request aligned with the gateway's default.
+// Deployments can impose a lower limit, so a local match never implies acceptance.
+const maxComponentRequestBytes = 32 * 1024;
 
 const interrupted = '已停止等待，保留当前预览。已发出的请求仍可能消耗额度。';
 
 @Component({
   selector: 'app-original-ai-studio',
   standalone: true,
-  imports: [FormsModule, OriginalBoardComponent, GenerationCreditsComponent],
+  imports: [FormsModule, OriginalBoardComponent, OriginalBackdropDirective, GenerationCreditsComponent],
   templateUrl: './original-ai-studio.component.html',
   styleUrls: ['./original-ai-studio.component.scss'],
   changeDetection: ChangeDetectionStrategy.OnPush,
 })
 export class OriginalAiStudioComponent implements OnChanges, OnDestroy {
   @Input({ required: true }) endpoints: readonly DeviceUiEndpoint[] = [];
+  @Input() capabilityNames?: readonly CapabilityDisplayMetadata[];
   @Input({ required: true }) scopeKey = '';
   @Input() active = true;
   @Input() backgrounded = false;
@@ -33,6 +40,11 @@ export class OriginalAiStudioComponent implements OnChanges, OnDestroy {
   @Input() replacementWarning = '';
   @Input() allowAi = true;
   @Input() skin: OriginalSkin = originalSkin();
+  @Input() parentImageReady = false;
+  @ViewChild(OriginalBackdropDirective) private backdrop?: OriginalBackdropDirective;
+  protected get imageReady(): boolean {
+    return this.offerApply ? this.parentImageReady : !!this.backdrop?.visibleFor(this.skin.background.img);
+  }
   @Input() offline = false;
   @Input() deviceName = '';
   @Output() readonly accept = new EventEmitter<DraftEntry[]>();
@@ -52,6 +64,7 @@ export class OriginalAiStudioComponent implements OnChanges, OnDestroy {
   copyMessage = '';
   private source: InterfaceTile[] = [];
   private basic: DraftEntry[] = [];
+  private basicNames?: readonly CapabilityDisplayMetadata[];
   cells: Cell[] = [];
   readonly copyMaxRows = ORIGINAL_COPY_MAX_ROWS;
   layoutRows = 0;
@@ -132,13 +145,27 @@ export class OriginalAiStudioComponent implements OnChanges, OnDestroy {
       try {
         this.source = originalAiTiles(this.endpoints);
         if (this.source.length) {
-          this.basic = originalAiArrangement(this.endpoints, this.source);
+          this.basicNames = this.capabilityNames;
+          this.basic = originalAiArrangement(this.endpoints, this.source, this.basicNames);
           this.entries = resume?.proposal ?? this.basic;
           this.prompt = resume?.prompt ?? '';
           this.message = resume?.message ?? '';
         }
       } catch {
         this.message = '旧版布局一次最多生成 64 个组件，请先隐藏不需要的功能。';
+      }
+    }
+    // Display metadata can arrive after the manifest. Keep an existing
+    // generation intact; Reset should still use the current device names.
+    if (owner && this.basic.length && this.basicNames !== this.capabilityNames) {
+      const generated = this.generated;
+      this.basicNames = this.capabilityNames;
+      const updated = originalAiArrangement(this.endpoints, this.source, this.basicNames);
+      const renamed = updated.some(({ widget }, index) => widget['t0'] !== this.basic[index]?.widget['t0']);
+      if (renamed) this.basic = updated;
+      if (renamed && !generated) {
+        this.clearCopy();
+        this.entries = this.basic;
       }
     }
     if (owner) this.values = new Map(this.endpoints.filter(f => f.readable).map(f => [f.key, f.value]));
@@ -151,6 +178,7 @@ export class OriginalAiStudioComponent implements OnChanges, OnDestroy {
     this.clearCopy();
     this.owner = this.prompt = this.message = '';
     this.source = [];
+    this.basicNames = undefined;
     this.entries = this.basic = [];
     this.values.clear();
   }
@@ -181,7 +209,8 @@ export class OriginalAiStudioComponent implements OnChanges, OnDestroy {
     this.confirmingReplacement = undefined;
     this.clearCopy();
     const prompt = this.prompt.trim() || '保留所有组件，开关和操作放在前面，相关读数排在一起，使用简短的中文标题。';
-    if (prompt.length > 1200 || new TextEncoder().encode(JSON.stringify(componentRequest(prompt, this.source, 'natural'))).length > 4096) {
+    if (prompt.length > 1200 ||
+      new TextEncoder().encode(JSON.stringify(componentRequest(prompt, this.source, 'natural'))).length > maxComponentRequestBytes) {
       this.message = '组件和描述超出上限，请缩短描述或减少可见功能。当前预览已保留。';
       return;
     }
@@ -191,10 +220,18 @@ export class OriginalAiStudioComponent implements OnChanges, OnDestroy {
     try {
       const result = await this.service.generate(prompt, this.source, 'natural', { signal: controller.signal });
       if (this.request !== controller || this.owner !== this.identity()) return;
-      this.entries = originalAiArrangement(this.endpoints, result.tiles);
+      this.entries = originalAiArrangement(this.endpoints, result.tiles, this.capabilityNames);
     } catch (error) {
       if (this.request === controller && this.owner === this.identity()) {
-        this.message = interfaceGenerationErrorMessage(error) + (this.generated ? '当前显示上一次生成的布局。' : '');
+        const failure = error as { httpStatus?: number; status?: number; code?: string } | undefined;
+        const status = failure?.httpStatus ?? failure?.status;
+        // The gateway uses INVALID_REQUEST both for a configured body limit
+        // and for invalid component fields. Don't assume a particular cause.
+        const message = status === 413 ? '生成请求过大，请缩短描述或减少可见功能。'
+          : status === 400 && failure?.code === 'INVALID_REQUEST'
+            ? '生成请求未通过校验，请检查组件或缩短描述。'
+            : interfaceGenerationErrorMessage(error);
+        this.message = message + (this.generated ? '当前显示上一次生成的布局。' : '');
       }
     } finally {
       if (this.request === controller) {

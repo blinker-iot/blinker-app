@@ -314,6 +314,7 @@ export interface NormalizedHttpError {
   requestId?: string;
   data?: unknown;
   retryAfterSeconds?: number;
+  smsInstallationLimit?: boolean;
 }
 
 export class GatewayHttpError extends Error implements NormalizedHttpError {
@@ -322,6 +323,7 @@ export class GatewayHttpError extends Error implements NormalizedHttpError {
   readonly requestId?: string;
   readonly data?: unknown;
   readonly retryAfterSeconds?: number;
+  readonly smsInstallationLimit?: boolean;
 
   constructor(error: NormalizedHttpError) {
     super(error.message);
@@ -332,5 +334,6 @@ export class GatewayHttpError extends Error implements NormalizedHttpError {
     this.requestId = error.requestId;
     this.data = error.data;
     this.retryAfterSeconds = error.retryAfterSeconds;
+    this.smsInstallationLimit = error.smsInstallationLimit;
   }
 }

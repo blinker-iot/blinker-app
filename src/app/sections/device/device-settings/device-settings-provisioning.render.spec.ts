@@ -10,6 +10,9 @@ import { BDeviceImgComponent } from '../../../core/components/b-device-img/b-dev
 import { TASK_BLE_CARRIER_PROFILE } from '../../../core/device-v2/tasks/task-carrier-context';
 import { AppVisibilityService } from '../../../core/services/app-visibility.service';
 import { DataService } from '../../../core/services/data.service';
+import { LegacyImportService } from '../../../core/services/legacy-import.service';
+import { LegacyDeviceThemeService } from '../../../core/services/legacy-device-theme.service';
+import type { LegacyImportRecord } from '../../../core/model/legacy-import.model';
 import { DevicePanelService } from '../../../core/services/device-panel.service';
 import { DeviceService } from '../../../core/services/device.service';
 import { DeviceShortcutService } from '../../../core/services/device-shortcut.service';
@@ -50,6 +53,8 @@ async function render(initial: Availability = 'available', shared = false, devic
   });
   const request = vi.fn().mockResolvedValue('accepted'), query = vi.fn().mockResolvedValue('ready');
   const nav = vi.fn(), alert = vi.fn();
+  const records = new BehaviorSubject<LegacyImportRecord[]>([]);
+  const themes = { read: vi.fn().mockReturnValue('legacy'), readNative: vi.fn().mockReturnValue('modern') };
   const route = new BehaviorSubject(convertToParamMap({ id }));
   const data = {
     auth: { uuid: 'owner' }, sessionEpoch: 1, authDataChanged: new Subject<void>(), room: { list: [], dict: {} },
@@ -60,6 +65,8 @@ async function render(initial: Availability = 'available', shared = false, devic
     provideRouter([]), provideIonicAngular({ animated: false }), provideTranslateService(),
     { provide: ActivatedRoute, useValue: { paramMap: route } },
     { provide: DataService, useValue: data }, { provide: AppVisibilityService, useValue: { active } },
+    { provide: LegacyImportService, useValue: { records } },
+    { provide: LegacyDeviceThemeService, useValue: themes },
     { provide: DeviceV2BleService, useValue: {
       watchProvisioningSwitch: watch, connectProvisioningSwitch: connect,
       requestProvisioningSwitch: request, queryProvisioningSwitch: query,
@@ -87,7 +94,8 @@ async function render(initial: Availability = 'available', shared = false, devic
   // once more with the measured insets. Drain both reads before tearing down.
   await fixture.whenStable();
   for (let frame = 0; frame < 3; frame++) await new Promise(requestAnimationFrame);
-  return { device, active, state, data, watch, connect, request, query, nav, alert, route, fixture, button, text, click, settle };
+  return { device, active, state, data, watch, connect, request, query, nav, alert, route, fixture, button, text, click, settle,
+    root, records, themes };
 }
 
 describe('first Bluetooth administration on an existing QA card', () => {
@@ -180,6 +188,44 @@ describe('first Bluetooth administration on an existing QA card', () => {
 
 describe('authorized network mode in device settings', () => {
   afterEach(() => { TestBed.resetTestingModule(); environment.deployment = deployment; });
+
+  it('uses the active native or unique original source theme without replacing controls or granting owner access', async () => {
+    const { data, device, fixture, root, records, themes, nav } = await render();
+    const source: LegacyImportRecord = { sourceCollection: 'devices', sourceId: 'a'.repeat(24),
+      logicalDeviceId: id, snapshot: { displayName: '旧灯' } };
+    const classic = () => root.classList.contains('original-settings');
+    const refresh = () => { data.deviceDataLoader.next(true); fixture.detectChanges(); };
+    const names = () => Array.from(root.querySelectorAll('.menu-row .menu-title'), e => e.textContent);
+    const current = names();
+    expect(current).toContain('设备共享');
+    expect(classic()).toBe(false);
+    themes.readNative.mockReturnValue('legacy');
+    Object.assign(data.auth, { accessToken: 'fixture' });
+    refresh();
+    expect(classic()).toBe(true);
+    expect(root.querySelector('.device-name-row h1')?.textContent).toContain('设备名称');
+    expect(root.querySelector('.change-icon')?.textContent).toContain('修改设备图片');
+    expect(names()).toEqual(current);
+    themes.readNative.mockReturnValue('modern');
+    fixture.componentInstance.ionViewWillEnter();
+    fixture.detectChanges();
+    expect(classic()).toBe(false);
+    records.next([source]);
+    fixture.detectChanges();
+    expect(themes.read).toHaveBeenCalledWith(source);
+    expect(classic()).toBe(true);
+    expect(names()).toEqual(current);
+    records.next([source, { ...source, sourceId: 'b'.repeat(24) }]);
+    fixture.detectChanges();
+    expect(classic()).toBe(false);
+    records.next([source]);
+    device.config.isShared = true;
+    refresh();
+    expect(classic()).toBe(false);
+    expect(root.querySelector('.change-icon, .access-card, .rename-button')).toBeNull();
+    expect(names()).not.toContain('设备共享');
+    expect(nav).not.toHaveBeenCalled();
+  });
 
   it('acquires Direct only on tap and holds it after negotiation until the settings page leaves', async () => {
     const f = await render('connectable');

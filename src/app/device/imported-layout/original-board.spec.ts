@@ -1,6 +1,6 @@
 import { SimpleChange } from '@angular/core';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { OriginalBoardComponent, type Cell } from './original-board';
+import { monitorText, OriginalBoardComponent, type Cell } from './original-board';
 
 function widget(x: number, layerIndex = 1): Cell {
   const grid = { x, y: 0, cols: 2, rows: 2, layerIndex };
@@ -10,6 +10,21 @@ function widget(x: number, layerIndex = 1): Cell {
 function finger(clientX: number, pointerId = 1): PointerEvent {
   return { clientX, clientY: 10, pointerType: 'touch', pointerId, isPrimary: pointerId === 1, button: 0 } as PointerEvent;
 }
+
+describe('legacy print monitor', () => {
+  it('shows only orphan read-only properties in this board, keeping numeric precision and zeroes', () => {
+    const prop = (key: string, value: any) => ({ id: 2, key, readable: true, writable: false,
+      role: 'property' as const, notifies: true, valueType: 'text' as const, value });
+    const board = [widget(0), { ...widget(1), widget: { ...widget(1).widget, type: 'deb', key: 'debug' } }];
+    expect(monitorText(board, [
+      prop('abc', 0), prop('debug', 'run=2'), prop('lamp', true), prop('private', 'x'),
+      prop('counter', BigInt('9007199254740993')), prop('offline', false), prop('abc2', 'a\nb'),
+      prop('repeat', 1), prop('repeat', 2), { ...prop('no', 3), readable: false },
+      { ...prop('button', true), writable: true }, { ...prop('action', 'x'), role: 'action' },
+    ], ['private'])).toBe('run=2\n{"abc":0}\n{"counter":9007199254740993}\n{"offline":false}\n{"abc2":"a\\nb"}');
+    expect(monitorText(board, [], [])).toBe('');
+  });
+});
 
 describe('original layout editor handles', () => {
   const first = widget(0);

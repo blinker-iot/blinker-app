@@ -31,6 +31,10 @@ export interface EmailCodeGuard {
   readonly signal: AbortSignal;
   readonly canSend: () => boolean;
   readonly onSending: () => void;
+  /** Optional validity supplied by the code endpoint, independent of resend limits. */
+  readonly onCodeLifetime?: (seconds: number) => void;
+  /** A rejected delivery may still have a retry deadline. It never counts as a sent email. */
+  readonly onCodeRateLimited?: (seconds: number, installationLimit: boolean) => void;
 }
 
 export interface LoginGuard {
@@ -687,6 +691,7 @@ export class AuthService {
     if ('phone' in recipient && scope.region !== 'China') return false;
     const eligible = () => isAuthSessionScopeCurrent(scope)
       && (!guard || (!guard.signal.aborted && guard.canSend()));
+    let requestedCode = false;
     try {
       if (!eligible()) return false;
       const source = this.http.get<AltchaChallenge>(API.AUTH.ALTCHA_CHALLENGE);
@@ -715,16 +720,25 @@ export class AuthService {
       // After dispatch, wait for one authoritative response even if hidden.
       guard?.onSending();
       if (!isAuthSessionScopeCurrent(scope)) return false;
+      requestedCode = true;
       const response = await firstValueFrom('phone' in recipient
-        ? this.http.post<AilyResponse<null>>(API.AUTH.PHONE_CODE, {
+        ? this.http.post<AilyResponse<{ expires_in?: number } | null>>(API.AUTH.PHONE_CODE, {
           ...recipient, altcha, device_id: this.dataService.getInstallationId(),
         })
-        : this.http.post<AilyResponse<null>>(API.AUTH.EMAIL_CODE, { ...recipient, altcha }));
-      return response?.status === 200;
+        : this.http.post<AilyResponse<{ expires_in?: number } | null>>(API.AUTH.EMAIL_CODE, { ...recipient, altcha }));
+      if (response?.status !== 200) return false;
+      const lifetime = response.data?.expires_in;
+      if (typeof lifetime === 'number' && Number.isSafeInteger(lifetime) && lifetime > 0 && lifetime <= 86400) {
+        guard?.onCodeLifetime?.(lifetime);
+      }
+      return true;
     } catch (error) {
-      if ('phone' in recipient && error instanceof GatewayHttpError && error.httpStatus === 429
+      // Only the delivery POST can set a resend deadline. A challenge failure cannot.
+      const installationLimit = 'phone' in recipient && error instanceof GatewayHttpError && error.smsInstallationLimit === true;
+      if (requestedCode && error instanceof GatewayHttpError && error.httpStatus === 429
         && error.code === 'COMMON_RATE_LIMITED' && error.retryAfterSeconds !== undefined
-        && error.retryAfterSeconds >= 1 && error.retryAfterSeconds <= 3600) {
+        && Number.isInteger(error.retryAfterSeconds) && error.retryAfterSeconds >= 1 && error.retryAfterSeconds <= (installationLimit ? 86400 : 3600)) {
+        guard?.onCodeRateLimited?.(error.retryAfterSeconds, installationLimit);
         return { retryAfterSeconds: error.retryAfterSeconds };
       }
       return false;

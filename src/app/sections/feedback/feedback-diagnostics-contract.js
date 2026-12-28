@@ -9,6 +9,11 @@ const ENDPOINTS = ['auth', 'devices', 'tasks', 'console', 'feedback', 'maps', 'm
 const METHODS = ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD', 'OPTIONS', 'OTHER'];
 const ERROR_NAMES = ['Error', 'TypeError', 'ReferenceError', 'SyntaxError', 'RangeError', 'URIError', 'EvalError', 'TimeoutError', 'AbortError', 'HttpErrorResponse', 'other'];
 const CODES = {
+  ai: ['GENERATE', 'WORKFLOW', 'CUSTOM'].flatMap(mode => [
+    'SUCCESS', 'CANCELLED', 'INPUT', 'ACCESS_DENIED', 'QUOTA_EXCEEDED', 'REGION', 'AUTH',
+    'RATE_LIMIT', 'BUSY', 'PENDING', 'COMPLETED', 'CONFLICT', 'TIMEOUT', 'NETWORK',
+    'INCOMPLETE', 'INVALID_RESPONSE', 'INVALID_REQUEST', 'TOO_LARGE', 'UNAVAILABLE', 'REJECTED', 'FAILED',
+  ].map(outcome => 'AI_' + mode + '_' + outcome)),
   http: ['HTTP_RESPONSE', 'HTTP_ERROR', 'HTTP_CANCELLED'],
   runtime: ['APP_RUNTIME_ERROR', 'APP_UNHANDLED_REJECTION'],
   lifecycle: ['APP_STARTED', 'PAGE_VISIBLE', 'PAGE_HIDDEN', 'NETWORK_ONLINE', 'NETWORK_OFFLINE'],
@@ -80,6 +85,7 @@ function validateFeedbackDiagnosticSnapshot(input) {
     const at = instant(e.at);
     if (at < previousTime || at > end) invalid();
     oneOf(e.kind, Object.keys(CODES)); oneOf(e.code, CODES[e.kind]); oneOf(e.route, ROUTES);
+    if (e.kind === 'ai' && e.route !== 'ai') invalid();
     nullable(e.endpoint, value => oneOf(value, ENDPOINTS)); nullable(e.method, value => oneOf(value, METHODS));
     nullable(e.status, value => integer(value, 0, 599)); nullable(e.durationMs, value => integer(value, 0, 300000));
     nullable(e.errorName, value => oneOf(value, ERROR_NAMES));

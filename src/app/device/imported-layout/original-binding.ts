@@ -36,6 +36,7 @@ export function originalField(widget: OriginalWidget, fields: readonly DeviceUiE
   switch (widget.type) {
     case 'btn': return Number(widget['mode']) === 1 && field.valueType === 'boolean' ? field : undefined;
     case 'num': case 'ran': return number ? field : undefined;
+    case 'sli': return number && field.readable ? field : undefined;
     case 'col': return field.valueType === 'integer' && field.minimum === 0 && field.maximum === 0xffffff ? field : undefined;
     case 'inp': return (widget['inputMode'] === 'number' ? number : field.valueType === 'text') ? field : undefined;
     case 'tex': return ['text', 'number', 'integer', 'boolean'].includes(field.valueType) ? field : undefined;
