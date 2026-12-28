@@ -201,6 +201,35 @@ describe('QA5 confirmation ownership', () => {
     vi.advanceTimersByTime(3000); expect(t.action).not.toHaveBeenCalled();
   });
 
+  it.each([['tile', 3000], ['toggle', 3001]] as const)(
+    'requires a fresh %s confirmation at %i ms even when the timer callback is delayed', (variant, elapsed) => {
+      const t = create(variant);
+      let now = 100;
+      const clock = vi.spyOn(performance, 'now').mockImplementation(() => now);
+      const timers = vi.spyOn(globalThis, 'setTimeout');
+      try {
+        t.click();
+        const expireOld = timers.mock.calls.find(([, delay]) => delay === 3000)?.[0];
+        if (typeof expireOld !== 'function') throw new Error('Missing confirmation timer');
+        // Advance the monotonic clock only. Keep the timer queue paused.
+        now += 2000;
+        t.update({ ...t.model, widget: { ...t.model.widget, title: '新昵称' } });
+        now = 100 + elapsed;
+        expect(t.fixture.componentInstance.armed()).toBe(true);
+        t.click();
+        expect(t.action).not.toHaveBeenCalled();
+        expect(t.fixture.componentInstance.armed()).toBe(true);
+        expireOld();
+        expect(t.fixture.componentInstance.armed()).toBe(true);
+        now += 2999;
+        t.click();
+        expect(t.action).toHaveBeenCalledExactlyOnceWith({ kind: 'toggle', value: true });
+      } finally {
+        timers.mockRestore();
+        clock.mockRestore();
+      }
+    });
+
   it('keeps the slide completed-gesture confirmation path explicit rather than requiring two extra clicks', () => {
     const fixture = TestBed.createComponent(SlideWidgetComponent), action = vi.fn(), model = card('slide');
     fixture.componentRef.setInput('card', model); fixture.detectChanges(); fixture.componentInstance.act.subscribe(action);

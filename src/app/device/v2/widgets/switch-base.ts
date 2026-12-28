@@ -8,6 +8,7 @@ const CONFIRM_WINDOW_MS = 3000;
 interface SwitchConfirmation {
   binding: string;
   value: PanelCard['value'];
+  expiresAt: number;
 }
 
 // Shared state of writable booleans (tile, toggle and slide).
@@ -46,7 +47,9 @@ export abstract class SwitchWidgetBase extends WidgetBase implements OnChanges, 
     if (this.switchBlocked || next === this.on) return;
 
     if (this.options.confirm && !confirmed && !this.armed()) {
-      const confirmation: SwitchConfirmation = { binding: this.controlBinding, value: this.card.value };
+      const confirmation: SwitchConfirmation = {
+        binding: this.controlBinding, value: this.card.value, expiresAt: performance.now() + CONFIRM_WINDOW_MS,
+      };
       this.confirmation = confirmation;
       this.armed.set(true);
       this.timer = setTimeout(() => {
@@ -63,7 +66,8 @@ export abstract class SwitchWidgetBase extends WidgetBase implements OnChanges, 
   // cached widget. Cosmetic refreshes keep its original deadline unchanged.
   private syncConfirmation(): void {
     const confirmation = this.confirmation;
-    if (confirmation && (this.switchBlocked || !this.options.confirm
+    // Input can be dispatched before an overdue timer callback.
+    if (confirmation && (performance.now() >= confirmation.expiresAt || this.switchBlocked || !this.options.confirm
       || confirmation.value !== this.card.value || confirmation.binding !== this.controlBinding)) this.clearConfirmation();
   }
 
