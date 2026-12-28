@@ -4,8 +4,13 @@ import { TestBed } from '@angular/core/testing';
 import { provideRouter } from '@angular/router';
 import { provideIonicAngular } from '@ionic/angular/standalone';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import type { MdnsService, MdnsWatchEvent } from 'capacitor-mdns';
 import { WifiOtaPage } from './wifi-ota.page';
 const request = vi.hoisted(() => vi.fn());
+const mdns = vi.hoisted(() => ({
+  addListener: vi.fn(), watch: vi.fn(async () => undefined), unwatch: vi.fn(async () => undefined),
+}));
+vi.mock('capacitor-mdns', () => ({ Mdns: mdns }));
 vi.mock('@capacitor/core', async importOriginal =>
   Object.assign({}, await importOriginal<typeof import('@capacitor/core')>(), { CapacitorHttp: { request } }));
 
@@ -56,6 +61,174 @@ describe('HTTP OTA upload lifecycle', () => {
     vi.stubGlobal('localStorage', { setItem: vi.fn(), getItem: vi.fn(() => null) });
   });
   afterEach(() => { vi.restoreAllMocks(); vi.unstubAllGlobals(); });
+
+  describe('mDNS selection', () => {
+    let page: WifiOtaPage;
+    let emit: (event: MdnsWatchEvent) => void;
+    const a: MdnsService = {
+      name: 'A', type: '_arduino._tcp.', domain: 'local.', port: 65280, hostname: 'a.local.',
+      ipv4Addresses: ['192.168.1.31'], ipv6Addresses: [], txtRecord: { user: 'user-a', pass: 'pass-a' },
+    };
+    const b = { ...a, name: 'B', hostname: 'b.local.', txtRecord: { user: 'user-b', pass: 'pass-b' } };
+
+    beforeEach(async () => {
+      page = fixture().page;
+      Object.defineProperty(page, 'isNative', { value: true });
+      request.mockReset().mockRejectedValue(new Error('unexpected HTTP'));
+      mdns.addListener.mockImplementation(async (event, listener) => {
+        if (event === 'discover') emit = listener;
+        return { remove: async () => undefined };
+      });
+      await page.startDiscovery();
+      emit({ action: 'resolved', service: a });
+      page.selectTarget(page.targets[0]);
+      expect(page.canUpload).toBe(true);
+      expect(page.username).toBe('user-a');
+    });
+    afterEach(async () => { await page.stopDiscovery(false); });
+
+    async function expectReselection() {
+      expect(page.selectedTargetId).toBe('');
+      expect(page.host).toBe('');
+      expect(page.username).not.toBe('user-a');
+      expect(page.password).not.toBe('pass-a');
+      expect(page.firmwareFile?.name).toBe('fixture.bin');
+      expect(page.canUpload).toBe(false);
+      await page.upload();
+      expect(request).not.toHaveBeenCalled();
+      expect(localStorage.setItem).not.toHaveBeenCalled();
+    }
+
+    it('requires a new selection after removal and reuse of the same address by another service', async () => {
+      const stale = page.targets[0];
+      emit({ action: 'removed', service: a });
+      expect(page.targets).toHaveLength(0);
+      emit({ action: 'resolved', service: b });
+      expect(page.targets.map(row => row.name)).toEqual(['B']);
+      await expectReselection();
+      page.selectTarget(stale);
+      expect(page.canUpload).toBe(false);
+      page.selectTarget(page.targets[0]);
+      expect(page.canUpload).toBe(true);
+      expect(page.username).toBe('user-b');
+      expect(page.password).toBe('pass-b');
+    });
+
+    it('retires a named service even if its removal lacks host, port and TXT', async () => {
+      emit({ action: 'removed', service: {
+        ...a, name: 'a', port: 0, hostname: '', ipv4Addresses: [], txtRecord: {},
+      } });
+      expect(page.targets).toHaveLength(0);
+      await expectReselection();
+    });
+
+    it('does not transfer a selection on replacement without a removal event', async () => {
+      emit({ action: 'resolved', service: b });
+      expect(page.targets.map(row => row.name)).toEqual(['B']);
+      await expectReselection();
+      page.selectTarget(page.targets[0]);
+      emit({ action: 'removed', service: a }); // late removal at the reused endpoint
+      expect(page.targets.map(row => row.name)).toEqual(['B']);
+      expect(page.canUpload).toBe(true);
+    });
+
+    it('retires the previous resolution when the same instance moves', async () => {
+      emit({ action: 'resolved', service: { ...a, ipv4Addresses: ['192.168.1.32'] } });
+      expect(page.targets.map(row => row.host)).toEqual(['192.168.1.32']);
+      await expectReselection();
+    });
+
+    it('requires a new selection on re-resolution even if the instance and endpoint match', async () => {
+      emit({ action: 'resolved', service: { ...a, txtRecord: b.txtRecord } });
+      await expectReselection();
+      page.selectTarget(page.targets[0]);
+      expect(page.username).toBe('user-b');
+      expect(page.password).toBe('pass-b');
+    });
+
+    it('keeps selection and edited credentials on an unchanged resolution or a new fallback address', async () => {
+      const selected = page.targets[0];
+      page.username = 'edited-user';
+      page.password = 'edited-pass';
+      page.connectionEdited();
+      // Android re-emits when a later answer adds IPv6, even if IPv4 is still preferred.
+      const dual = { ...a, ipv6Addresses: ['2001:db8::31'] };
+      for (const service of [dual, { ...dual, txtRecord: { pass: 'pass-a', user: 'user-a' } }]) {
+        emit({ action: 'resolved', service });
+        expect(page.selectedTargetId).toBe(selected.id);
+        expect(page.targets[0]).toBe(selected);
+        expect(page.username).toBe('edited-user');
+        expect(page.password).toBe('edited-pass');
+        expect(page.canUpload).toBe(true);
+      }
+      emit({ action: 'resolved', service: { ...dual, hostname: 'other.local.' } });
+      await expectReselection();
+    });
+
+    it('invalidates a discovered draft immediately on refresh and ignores the old watch', async () => {
+      const oldEmit = emit;
+      const refresh = page.startDiscovery();
+      expect(page.canUpload).toBe(false);
+      await refresh;
+      emit({ action: 'resolved', service: a });
+      await expectReselection();
+      page.selectTarget(page.targets[0]);
+      oldEmit({ action: 'removed', service: a });
+      expect(page.canUpload).toBe(true);
+      expect(page.targets).toHaveLength(1);
+    });
+
+    it('keeps unrelated discoveries and an explicitly entered host independent', async () => {
+      const other = { ...b, ipv4Addresses: ['192.168.1.32'] };
+      emit({ action: 'resolved', service: other });
+      emit({ action: 'removed', service: other });
+      expect(page.canUpload).toBe(true);
+      expect(page.username).toBe('user-a');
+      page.host = 'manual.invalid';
+      page.connectionEdited(true);
+      expect(page.username).toBe('');
+      expect(page.password).toBe('');
+      emit({ action: 'removed', service: a });
+      await page.startDiscovery();
+      expect(page.host).toBe('manual.invalid');
+      expect(page.canUpload).toBe(true);
+    });
+
+    it('keeps same-target credential edits but never carries them to a manually changed host', () => {
+      page.username = 'custom-for-a';
+      page.password = 'custom-pass-a';
+      page.connectionEdited();
+      expect(page.selectedTargetId).toBe(page.targets[0].id);
+      expect(page.username).toBe('custom-for-a');
+      expect(page.password).toBe('custom-pass-a');
+      page.host = 'other.invalid';
+      page.connectionEdited(true);
+      expect(page.username).toBe('');
+      expect(page.password).toBe('');
+      expect(page.selectedTargetId).toBe('');
+    });
+
+    it('drops auth on a port change and still retires the discovered host on removal', async () => {
+      page.port = 8080;
+      page.connectionEdited(true);
+      expect(page.host).toBe(a.ipv4Addresses[0]);
+      expect(page.username).toBe('');
+      expect(page.password).toBe('');
+      emit({ action: 'removed', service: a });
+      await expectReselection();
+    });
+
+    it('preserves an entirely manual connection draft when changing its address', () => {
+      const manual = fixture().page;
+      manual.username = 'manual-user';
+      manual.password = 'manual-pass';
+      manual.host = 'manual.invalid';
+      manual.connectionEdited(true);
+      expect(manual.username).toBe('manual-user');
+      expect(manual.password).toBe('manual-pass');
+      expect(manual.canUpload).toBe(true);
+    });
+  });
 
   it.each(['QuotaExceededError', 'SecurityError'])('reports %s before sending and allows an explicit retry', async name => {
     const { page } = fixture();

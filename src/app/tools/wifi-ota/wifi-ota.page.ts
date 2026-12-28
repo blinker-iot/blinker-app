@@ -45,6 +45,7 @@ type WifiOtaState =
 interface WifiOtaTarget {
   id: string;
   name: string;
+  hostname?: string;
   host: string;
   port: number;
   uploadPath: string;
@@ -119,6 +120,7 @@ export class WifiOtaPage implements OnInit, OnDestroy {
   private discoverListener?: PluginListenerHandle;
   private errorListener?: PluginListenerHandle;
   private scanSession = 0;
+  private discoveredTarget?: WifiOtaTarget;
   private activeUpload?: HttpUpload;
   private destroyed = false;
 
@@ -222,10 +224,13 @@ export class WifiOtaPage implements OnInit, OnDestroy {
       return;
     }
 
-    await this.stopDiscovery(false);
-    if (this.destroyed || this.isBusy || this.signedMode) return;
+    // Retire the old selection before awaiting native listener cleanup.
+    this.replaceTargets([]);
+    const stopping = this.stopDiscovery(false);
+    const retiring = this.scanSession;
+    await stopping;
+    if (retiring !== this.scanSession || this.destroyed || this.isBusy || this.signedMode) return;
     const session = ++this.scanSession;
-    this.targets = [];
     this.isScanning = true;
     this.resetStatus('正在搜索局域网 OTA 设备…', '通过 _arduino._tcp mDNS 服务发现');
 
@@ -264,6 +269,7 @@ export class WifiOtaPage implements OnInit, OnDestroy {
       await this.removeDiscoveryListeners();
       if (session !== this.scanSession || this.destroyed || this.isBusy) return;
       this.isScanning = false;
+      this.replaceTargets([]);
       const detail = this.errorMessage(error);
       this.resetStatus('自动发现不可用', detail, 'error');
       await this.showToast(detail);
@@ -291,7 +297,8 @@ export class WifiOtaPage implements OnInit, OnDestroy {
   }
 
   selectTarget(target: WifiOtaTarget): void {
-    if (this.isBusy) return;
+    if (this.destroyed || this.isBusy || this.signedMode || !this.targets.includes(target)) return;
+    this.discoveredTarget = target;
     this.selectedTargetId = target.id;
     this.host = target.host;
     this.port = target.port;
@@ -303,8 +310,16 @@ export class WifiOtaPage implements OnInit, OnDestroy {
 
   connectionEdited(targetChanged = false): void {
     if (this.destroyed || this.isBusy || this.signedMode) return;
-    if (targetChanged) this.selectedTargetId = '';
-    if (this.isScanning) return;
+    if (targetChanged) {
+      this.selectedTargetId = '';
+      if (this.discoveredTarget) {
+        // A different destination must not inherit Basic auth. When only
+        // the port, path or scheme changed, we still rely on the mDNS host.
+        this.clearTargetCredentials();
+        if (this.host.trim() !== this.discoveredTarget.host) this.discoveredTarget = undefined;
+      }
+    }
+    if (this.isScanning && !targetChanged) return;
     // Keep actionable errors while editing settings for the same endpoint.
     if (!targetChanged && this.state === 'error' && !this.unconfirmedUpload) {
       this.progress = 0;
@@ -403,21 +418,50 @@ export class WifiOtaPage implements OnInit, OnDestroy {
     void this.stopDiscovery(false);
   }
 
+  private clearTargetCredentials(): void {
+    this.username = '';
+    this.password = '';
+    this.passwordVisible = false;
+  }
+
+  private replaceTargets(targets: WifiOtaTarget[]): void {
+    this.targets = targets;
+    if (!this.discoveredTarget || targets.includes(this.discoveredTarget)) return;
+
+    this.discoveredTarget = undefined;
+    this.selectedTargetId = '';
+    this.host = '';
+    this.port = 65280;
+    this.uploadPath = '/sketch';
+    this.clearTargetCredentials();
+    this.resetStatus('原 OTA 设备已移除或变更，请重新选择设备或手动填写地址', '', 'error');
+  }
+
   private handleDiscovery(result: MdnsWatchEvent): void {
     if (this.destroyed || !this.isScanning) return;
+    // The watch already scopes type/domain. A removal may only carry the
+    // instance name. Only ignore a duplicate of a still-listed resolution.
+    const id = result.service.name?.toLowerCase();
     const target = this.serviceToTarget(result.service);
-    if (!target) return;
-
-    if (result.action === 'removed') {
-      this.targets = this.targets.filter((item) => item.id !== target.id);
-      return;
-    }
-
-    this.targets = [
-      target,
-      ...this.targets.filter((item) => item.id !== target.id),
-    ].sort((left, right) => left.name.localeCompare(right.name, 'zh-CN'));
+    if (result.action === 'resolved' && target && this.targets.some(item => this.sameResolution(item, target))) return;
+    const next = this.targets.filter(item => {
+      if (item.id === id) return false;
+      if (result.action === 'removed' && id) return true;
+      return !target || item.host !== target.host || item.port !== target.port;
+    });
+    if (result.action === 'resolved' && target && id) next.push(target);
+    this.replaceTargets(next.sort((left, right) => left.name.localeCompare(right.name, 'zh-CN')));
     this.cdr.detectChanges();
+  }
+
+  private sameResolution(a: WifiOtaTarget, b: WifiOtaTarget): boolean {
+    // A new fallback address can trigger another resolution. Compare the
+    // preferred endpoint and announcement, never the user's edited fields.
+    return a.id === b.id && a.name === b.name && a.hostname === b.hostname &&
+      a.host === b.host && a.port === b.port && a.uploadPath === b.uploadPath &&
+      a.username === b.username && a.password === b.password &&
+      Object.keys(a.txt).length === Object.keys(b.txt).length &&
+      Object.keys(a.txt).every(key => Object.prototype.hasOwnProperty.call(b.txt, key) && a.txt[key] === b.txt[key]);
   }
 
   private handleDiscoveryError(event: MdnsErrorEvent): void {
@@ -427,6 +471,7 @@ export class WifiOtaPage implements OnInit, OnDestroy {
       return;
     }
 
+    this.replaceTargets([]);
     this.resetStatus('自动发现不可用', this.errorMessage(event), 'error');
     void this.stopDiscovery(false);
   }
@@ -447,8 +492,9 @@ export class WifiOtaPage implements OnInit, OnDestroy {
       '/sketch'
     );
     return {
-      id: `${host}:${port}:${uploadPath}`,
+      id: service.name?.toLowerCase(),
       name: service.name || service.hostname || `${host}:${port}`,
+      hostname: service.hostname,
       host,
       port,
       uploadPath: this.normalizePath(uploadPath),
