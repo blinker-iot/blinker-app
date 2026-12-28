@@ -291,10 +291,15 @@ describe('QA5 scroll cancellation preserves explicit control actions', () => {
     for (const blocked of [{ disabled: true }, { controlAvailable: false }]) {
       fixture.componentRef.setInput('card', { ...card, ...blocked });
       fixture.detectChanges();
-      expect(plus.hasAttribute('disabled')).toBe(true);
-      plus.dispatchEvent(new MouseEvent('click', { detail: 0 }));
-      pointer(plus, 'pointerdown');
-      pointer(plus, 'pointerup');
+      const current = target(fixture.nativeElement.querySelector('button[aria-label="增加"],button[aria-label="升高"]'));
+      expect(current.hasAttribute('disabled')).toBe(true);
+      for (const button of new Set([plus, current])) {
+        button.dispatchEvent(new KeyboardEvent('keyup', { key: ' ', code: 'Space', bubbles: true }));
+        button.dispatchEvent(new MouseEvent('click', { detail: 0 }));
+        pointer(button, 'pointerdown');
+        pointer(button, 'pointerup');
+      }
+      expect(action).toHaveBeenCalledTimes(3);
     }
     expect(action).toHaveBeenCalledTimes(3);
   });
