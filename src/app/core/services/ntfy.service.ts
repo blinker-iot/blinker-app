@@ -22,6 +22,7 @@ import { recoverAndroidAlarm } from './android-alarm-recovery';
 import {
   ALARM_PREVIEW_BUDGET_MS, listenForAlarmPreviews, previewAndroidAlarm, previewCard, validPreviewInstallation,
 } from './android-alarm-preview';
+import { bindAlarmPreviewGrant, clearAlarmPreviewGrant } from './android-alarm-preview-grant';
 import { androidMessageAlerts } from './android-message-alerts';
 
 type InstallationState =
@@ -141,6 +142,8 @@ export class NtfyService {
   private initialized = false;
   private initializing: Promise<void> | null = null;
   private visibilityWatch?: Subscription;
+  private grantOwnerWatch?: Subscription;
+  private knownGrantOwner: string | null = null;
   private statusRevision = 0;
   // A native read has a shorter lifetime than the user's opportunity to
   // retry a cancelled route. Only an uninterrupted recheck keeps this visit.
@@ -217,6 +220,14 @@ export class NtfyService {
       // touching credentials, cleanup intent, permissions, or closed HTTP APIs.
       await (this.disabledStop ??= Ntfy.stop().then(() => undefined, () => undefined));
       return;
+    }
+
+    // A failed installation read must not disable the logout/switch fence.
+    // Keep this small observer across startup retries, like the visibility watch.
+    if (!this.grantOwnerWatch) {
+      const duringStartup = () => { if (!this.initialized) this.checkGrantOwner(); };
+      this.grantOwnerWatch = this.dataService.authDataChanged.subscribe(duringStartup);
+      this.grantOwnerWatch.add(this.dataService.authRestoreCompleted.subscribe(duringStartup));
     }
 
     // Install this observer before the first native read. A temporary bridge
@@ -302,6 +313,7 @@ export class NtfyService {
         this.dataService.userDataLoader.pipe(skip(1)).subscribe(loaded => this.handleUserDataStateChanged(loaded)),
       );
       this.initialized = true;
+      this.checkGrantOwner();
       await this.resumeSubscription();
     } catch {
       // Callbacks can outlive a rejected remove() or already be in flight.
@@ -623,6 +635,7 @@ export class NtfyService {
         if (!current()) return;
       }
       const verified = this.confirmStream(credentials, epoch, snapshot, wasLive && !recheck);
+      this.prepareNativePreview(verified, record);
       opening.previewReady.next(verified);
       opening.previewReady.complete();
       const interrupted = this.interruptedStream;
@@ -889,6 +902,7 @@ export class NtfyService {
     if (!this.isAndroid()) return Promise.resolve(true);
     if (this.revokeInFlight) return this.revokeInFlight;
     this.invalidateStatus();
+    clearAlarmPreviewGrant();
 
     // Stop local delivery immediately on logout. The server can revoke even
     // if a native call stalls, but a new login must wait for the old clear.
@@ -1350,7 +1364,12 @@ export class NtfyService {
           if (review && record === startingRecord && verified.previewsAllowed) {
             const done = review(status);
             verified.startReview = { record, revision, done };
-            void done.then(() => { delete verified.startReview; });
+            void done.then(confirmed => {
+              delete verified.startReview;
+              if (confirmed) this.prepareNativePreview(verified, record);
+            });
+          } else if (record === startingRecord) {
+            this.prepareNativePreview(verified, record);
           }
         }
       })();
@@ -1539,6 +1558,24 @@ export class NtfyService {
     }
   }
 
+  private prepareNativePreview(stream: VerifiedStream, record: StoredInstallation): void {
+    const { ownerAccountId, installationId, serverInstallationId, ntfy } = record;
+    if (!stream.previewsAllowed || record.scope?.region !== 'China' || !serverInstallationId || !ntfy
+      || stream.credentials !== ntfy || !this.validCredentials(ntfy)) return;
+    const revision = this.statusRevision;
+    const matches = this.captureInstallation(record, ntfy);
+    const current = () => this.initialized && this.isAndroid() && NTFY_CONFIG.showNotifications
+      && this.verifiedStream === stream && this.statusRevision === revision && this.visibility.active.value
+      && this.dataService.isAuthCommitted && this.isCurrentSession(ownerAccountId, stream.epoch)
+      && !this.sessionCleanupInFlight && !this.revokeInFlight && !record.manualReviewRequired
+      && !this.unsubmitted.has(record) && matches()
+      && !this.pendingCleanup.some(item => item.ownerAccountId === ownerAccountId && this.matchesScope(item));
+    // Grant handoff is independent of the existing JS ticket, inbox and tap flow.
+    void bindAlarmPreviewGrant(this.http, {
+      installationId, serverInstallationId, baseUrl: ntfy.baseUrl, topic: ntfy.topic, token: ntfy.token,
+    }, current);
+  }
+
   private async handleAlarmPreview(value: unknown): Promise<void> {
     const record = this.storedInstallation;
     const verified = this.verifiedStream;
@@ -1612,7 +1649,22 @@ export class NtfyService {
     this.messageIdSubject.next(messageId);
   }
 
+  private checkGrantOwner(): void {
+    if (!this.dataService.authRestoreCompleted.value) return;
+    const owner = this.currentAccountId();
+    const record = this.storedInstallation;
+    // A token awaiting its profile, or a retryable restore, does not prove logout.
+    const signedOut = !this.dataService.auth && !this.dataService.canRetryAuthRestore;
+    if (signedOut || (record?.scope && !this.matchesScope(record))
+      || (owner && ((record && record.ownerAccountId !== owner)
+        || (this.knownGrantOwner && this.knownGrantOwner !== owner)))) {
+      clearAlarmPreviewGrant();
+    }
+    if (owner || signedOut) this.knownGrantOwner = owner;
+  }
+
   private handleAuthStateChanged(pausedTap?: PausedTap): void {
+    this.checkGrantOwner();
     if (!this.initialized || !this.visibility.active.value || this.sessionCleanupInFlight) return;
     void this.resumeSubscription(pausedTap).catch(() => this.pending.set(true));
   }
@@ -1622,6 +1674,7 @@ export class NtfyService {
     const sessionEpoch = this.dataService.sessionEpoch;
     if (sessionEpoch !== this.observedSessionEpoch) {
       this.invalidateStatus();
+      clearAlarmPreviewGrant();
       this.awaitingAuthCommit = null;
       this.observedSessionEpoch = sessionEpoch;
       this.userDataReadyEpoch = null;
