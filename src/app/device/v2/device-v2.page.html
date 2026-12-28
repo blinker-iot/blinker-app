@@ -177,8 +177,14 @@
 
       </section>
     } @else {
-      <app-page-layout-panel [cards]="panelCards" [interactive]="!readOnly"
+      @let cards = panelCards;
+      <app-page-layout-panel [cards]="cards" [interactive]="!readOnly"
         (action)="onPanelAction($event)"></app-page-layout-panel>
+      @for (card of cards; track card.widget.widgetId) {
+        @if (card.switchNotice; as notice) {
+          <section class="notice" role="status">{{ notice }}</section>
+        }
+      }
 
       @if (telemetryActive) {
       <details class="live-data">

@@ -762,9 +762,13 @@ export class DeviceV2Page implements OnInit, OnChanges, OnDestroy {
     const value = feedback.phase === 'accepted' ? feedback.target
       : failed ? feedback.actual : feedback.actual ?? feedback.target;
     const state = value ? '开' : '关';
-    const label = failed ? (value === undefined ? '执行失败，状态未知' : '执行失败，返回' + state)
+    const result = failed ? (value === undefined ? '执行失败，状态未知' : '执行失败，返回' + state)
       : feedback.phase === 'accepted' ? '已接受，目标' + state : '指令成功，结果' + state;
-    return { value, label, failed };
+    // A rejected or uncertain send can leave the previous command's feedback
+    // in the port, including a later result for that earlier command.
+    const previous = this.fieldErrors.has(field.key);
+    return { value, label: previous ? '此前：' + result : result, failed, previous,
+      accepted: feedback.phase === 'accepted' };
   }
 
   private panelSwitchTarget(widget: PageLayoutWidget, field: DeviceUiEndpoint) {
@@ -772,8 +776,9 @@ export class DeviceV2Page implements OnInit, OnChanges, OnDestroy {
     return this.switchTarget(field);
   }
 
-  get panelCards(): PanelCard[] {
+  get panelCards(): (PanelCard & { switchNotice?: string })[] {
     const widgets = this.widgets;
+    const announced = new Set<string>();
     return widgets.flatMap(widget => {
       const field = this.endpoint(widget);
       let error = field ? this.fieldError(field) : '';
@@ -791,15 +796,26 @@ export class DeviceV2Page implements OnInit, OnChanges, OnDestroy {
       const target = this.panelSwitchTarget(widget, field);
       const unknown = !!target && target.value === undefined;
       const presented = { ...widget, title: this.fieldTitle(widget, field) };
+      let switchNotice: string | undefined;
       if (target) {
         // A slide uses the opposite label for its next action. Override only
         // the visible state, and only on this rendering of the saved widget.
-        presented.options = { ...widget.options, ...(variantOf(widget) === 'toggle'
+        const variant = variantOf(widget);
+        presented.options = { ...widget.options, ...(variant === 'toggle'
           ? { caption: target.label } : target.value ? { onText: target.label } : { offText: target.label }) };
-        if (target.failed && !error) error = target.label;
+        if (target.previous && error) error = '本次：' + error;
+        if (target.failed && !target.previous) error = target.label;
+        const hidden = (variant === 'tile' && widget.options?.showState === false)
+          || (variant === 'slide' && widget.options?.showTitle === false);
+        if (hidden && (!target.failed || target.previous) && !announced.has(field.key)) {
+          announced.add(field.key);
+          switchNotice = [presented.title || field.key, target.label + (target.accepted ? '（执行未确认）' : ''),
+            '设备上报' + (field.value ? '开' : '关')].join(' · ');
+        }
       }
       const available = !unknown && this.canControl && this.allowedEndpoint(field);
       return [{ widget: presented, field,
+        ...(switchNotice ? { switchNotice } : {}),
         ...(alarmInbox ? { alarmInbox } : {}),
         value: target ? target.value : this.value(field), extras: this.extras(widget),
         history: this.history?.points(field.key),

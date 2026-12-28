@@ -29,6 +29,7 @@ import { clientTimings } from '../../core/device-v2/client-timings';
 import { DeviceV2CommandOutcomeUnknownError, DeviceV2RouteError, Bbp2ErrorCode } from '../../core/protocol/device-v2';
 import type { DeviceV2CommandFeedback } from '../../core/protocol/device-v2';
 import { OriginalBoardComponent } from '../imported-layout/original-board';
+import { ImportedLayoutComponent } from '../imported-layout/imported-layout';
 import { OriginalTileComponent } from '../imported-layout/original-tile';
 
 const logicalDeviceId = 'device_11111111-1111-4111-8111-111111111111';
@@ -280,6 +281,79 @@ describe('DeviceV2Page UI port lifecycle', () => {
         expect(port.sendCommand).toHaveBeenLastCalledWith(logicalDeviceId, field.key, false);
       } finally { control.ngOnDestroy(); page.ngOnDestroy(); }
     });
+
+  it.each(['tile', 'slide'] as const)(
+    'keeps an explicit unconfirmed target when the %s state label is hidden', async variant => {
+      const { page, field, card, publish } = cloudSwitch({ phase: 'accepted', target: true });
+      try {
+        await vi.waitFor(() => expect(page.canControl).toBe(true));
+        const widget = page.layout!.widgets.find(w => w.endpointKey === field.key)!;
+        const options = variant === 'tile' ? { showState: false } : { showTitle: false };
+        Object.assign(widget, { type: 'switch', variant, options });
+        const accepted = card();
+        expect(accepted.switchNotice).toContain('已接受，目标开（执行未确认） · 设备上报关');
+        expect(accepted.widget.options).toMatchObject(options);
+        expect(accepted.error).toBe('');
+        expect(accepted.field).toBe(field);
+        expect(accepted.value).toBe(true);
+        expect(page.value(field)).toBe(false);
+        Object.assign(widget, { options: {} });
+        expect(card().switchNotice).toBeUndefined();
+        Object.assign(widget, { options });
+        publish();
+        expect(card().switchNotice).toBeUndefined();
+        expect(card().value).toBe(false);
+      } finally { page.ngOnDestroy(); }
+    });
+
+  it.each([
+    { name: 'rejected', failure: new DeviceV2RouteError(Bbp2ErrorCode.CommandRejected), reason: '设备拒绝' },
+    { name: 'unknown', failure: new DeviceV2CommandOutcomeUnknownError('reply-timeout', 2), reason: '勿重复操作' },
+  ])('distinguishes an earlier ACK and late result from the $name reverse command', async ({ failure, reason }) => {
+    const { page, field, card, port, publish } = cloudSwitch();
+    try {
+      await vi.waitFor(() => expect(page.canControl).toBe(true));
+      const panel = bindPanel(page);
+      port.sendCommand.mockImplementationOnce(async () => publish({ phase: 'accepted', target: true }));
+      panel.emit(card(), { kind: 'toggle', value: true });
+      await vi.waitFor(() => expect(page.pending.size).toBe(0));
+      expect(card().display).toBe('已接受，目标开');
+      port.sendCommand.mockRejectedValueOnce(failure);
+      panel.emit(card(), { kind: 'toggle', value: false });
+      await vi.waitFor(() => expect(page.pending.size).toBe(0));
+      expect(port.sendCommand).toHaveBeenCalledTimes(2);
+      expect(port.sendCommand).toHaveBeenLastCalledWith(logicalDeviceId, field.key, false);
+      expect(card().display).toBe('此前：已接受，目标开');
+      const error = card().error;
+      expect(error).toMatch(/^本次：/);
+      expect(error).toContain(reason);
+      publish({ phase: 'succeeded', target: true });
+      expect(card().display).toBe('此前：指令成功，结果开');
+      expect(card().error).toBe(error);
+      expect(card().field).toBe(field);
+      expect(page.value(field)).toBe(false);
+      publish();
+      expect(card().display).not.toContain('此前');
+      expect(card().error).toBe(page.fieldError(field));
+    } finally { page.ngOnDestroy(); }
+  });
+
+  it('qualifies original switch names only for different visible keys, including a sibling without feedback', () => {
+    const a = endpoint({ key: 'a', value: false });
+    const b = endpoint({ id: 2, key: 'b', value: false });
+    const cell = (key: string) => ({ widget: { type: 'btn', mode: 1, key, t0: '灯' } });
+    const targets = new Map([[a, { value: true, label: '此前：已接受，目标开' }]]);
+    const view = Object.assign(Object.create(ImportedLayoutComponent.prototype), {
+      devicePage: true, controlEnabled: true, endpoints: [a, b], hiddenKeys: [], pending: new Set(),
+      errors: new Map([['a', '设备拒绝']]), switchTargets: targets, cells: [cell('a'), cell('a'), cell('b')],
+    }) as ImportedLayoutComponent;
+    expect(view.switchNotices()).toEqual(['灯（a） · 此前：已接受，目标开']);
+    expect(view.controlErrors()).toEqual(['a · 本次：设备拒绝']);
+    targets.set(b, { value: false, label: '已接受，目标关' });
+    expect(view.switchNotices()).toEqual(['灯（a） · 此前：已接受，目标开', '灯（b） · 已接受，目标关']);
+    view.hiddenKeys = ['b'];
+    expect(view.switchNotices()).toEqual(['灯 · 此前：已接受，目标开']);
+  });
 
   it('does not turn a legacy command completion into an ACK target or overwrite an early failure', async () => {
     const { page, port, publish, card } = cloudSwitch();
