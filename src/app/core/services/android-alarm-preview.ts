@@ -26,6 +26,8 @@ interface PreviewBridge {
 }
 
 const bridge = Ntfy as unknown as Partial<PreviewBridge>;
+// Count verification time against the original budget; native enforces its own 8 s limit.
+export const ALARM_PREVIEW_BUDGET_MS = 7500;
 const uuid = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/;
 const valid = (value: unknown, pattern: RegExp): value is string =>
   typeof value === 'string' && pattern.test(value);
@@ -48,30 +50,35 @@ export function previewCard(candidate: unknown, expectedTopic: string): Card | n
   return { ticket, topic, messageId, providerMessageId };
 }
 
+export function validPreviewInstallation(clientId: string, serverId?: string): boolean {
+  return valid(clientId, /^[A-Za-z0-9_-]{1,128}$/) && valid(serverId, uuid);
+}
+
 // The provider never sees inbox text. This read has no MessageService detail
 // owner, no persistence and no read receipt, even while a detail GET is pending.
 export async function previewAndroidAlarm(
-  http: HttpClient, source: Source, candidate: Card, current: () => boolean,
+  http: HttpClient, source: Source, candidate: Card, current: () => boolean, deadline: number,
 ): Promise<void> {
   try {
-    if (!current() || !bridge.applyAlarmPreview || !valid(source.serverInstallationId, uuid)
-      || !valid(source.installationId, /^[A-Za-z0-9_-]{1,128}$/)) return;
+    if (!current() || !bridge.applyAlarmPreview
+      || !validPreviewInstallation(source.installationId, source.serverInstallationId)) return;
     const { ticket, messageId, providerMessageId } = candidate;
     const { serverInstallationId, installationId, topic, baseUrl } = source;
-    const deadline = performance.now() + 7500;
     const live = () => current() && performance.now() < deadline;
+    const remaining = (limit: number) => Math.max(1, Math.min(limit, deadline - performance.now()));
     for (let attempt = 0; attempt < 2 && live(); attempt++) {
       const reply = await firstValueFrom(http.post<{ status: number; data: { preview: unknown } }>(
         API.NOTIFICATION_INSTALLATIONS.DETAIL(serverInstallationId) + '/alarm-preview',
         { installationId, topic, messageId, providerMessageId },
         { observe: 'response', context: new HttpContext().set(GATEWAY_NO_AUTH_REPLAY, true) },
-      ).pipe(timeout(3000)));
+      ).pipe(timeout(remaining(3000))));
       if (!live() || reply.status !== 200 || reply.body?.status !== 200
         || !reply.headers.get('Cache-Control')?.split(',').some(token => token.trim().toLowerCase() === 'no-store')) return;
       const preview = reply.body.data?.preview;
       // A live card may precede commit of the provider receipt. Retry only
       // an explicit empty result once, never a bridge call or a transport error.
       if (preview === null && attempt === 0) {
+        if (deadline - performance.now() <= 500) return;
         await new Promise<void>(resolve => setTimeout(resolve, 500));
         continue;
       }
@@ -83,7 +90,7 @@ export async function previewAndroidAlarm(
       if (!live()) return;
       await firstValueFrom(from(bridge.applyAlarmPreview({
         baseUrl, topic, ticket, messageId, providerMessageId, text,
-      })).pipe(timeout(1000)));
+      })).pipe(timeout(remaining(1000))));
       return;
     }
   } catch {

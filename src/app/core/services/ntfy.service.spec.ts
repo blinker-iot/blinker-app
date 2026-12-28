@@ -222,6 +222,428 @@ describe('NtfyService backend installation', () => {
       beforeEach(() => { native.applyAlarmPreview = vi.fn().mockResolvedValue({ updated: true }); });
       afterEach(() => { delete native.applyAlarmPreview; });
 
+      const arriving = { ...message(alarm.providerMessageId, { sequence_id: alarm.messageId }), topic };
+
+      function holdVerification(trigger: 'message' | 'refresh' | 'reconnect') {
+        let finish!: (status: NtfyStatus) => void;
+        let reject!: (reason: Error) => void;
+        vi.mocked(Ntfy.getStatus).mockReturnValueOnce(new Promise<NtfyStatus>((resolve, fail) => {
+          finish = resolve;
+          reject = fail;
+        }));
+        if (trigger === 'refresh') dataService.userDataLoader.next(true);
+        else {
+          statusListener?.({ ...disconnected, topics: [topic] });
+          if (trigger === 'reconnect') statusListener?.(stream);
+        }
+        messageListener?.(arriving);
+        expect(service.confirmationPending()).toBe(true);
+        return { finish, reject };
+      }
+
+      it.each(['message', 'refresh', 'reconnect'] as const)(
+        'delivers the first posted preview once after the matching %s status check', async trigger => {
+          await connect();
+          const ids: string[] = [];
+          service.messageIds$.subscribe(id => ids.push(id));
+          const { finish } = holdVerification(trigger);
+          previewListener?.({ ...card, topic: 'wrong' });
+          previewListener?.({ ...card, extra: true });
+          previewListener?.(card);
+          previewListener?.(card);
+          await settle();
+          expect(ids).toEqual([]);
+          httpTesting.expectNone(endpoint);
+          finish(stream);
+          await settle();
+          expect(ids).toEqual([alarm.messageId]);
+          expect(service.confirmationPending()).toBe(false);
+          const req = httpTesting.expectOne(endpoint);
+          expect(req.request.body).toEqual({ installationId: 'client-installation', topic, ...alarm });
+          expect(req.request.context.get(GATEWAY_NO_AUTH_REPLAY)).toBe(true);
+          req.flush({ status: 200, data: { preview } }, { headers });
+          await settle();
+          expect(native.applyAlarmPreview).toHaveBeenCalledExactlyOnceWith({ baseUrl: credentials.baseUrl, ...card, text });
+          assertUntouched();
+        },
+      );
+
+      it.each(['account', 'epoch', 'record', 'installation', 'client-id', 'credentials', 'token', 'username',
+        'topic', 'scope', 'review', 'permission',
+        'uncommitted', 'hidden', 'replaced', 'rejected', 'wrong-stream'] as const)(
+        'retires a waiting preview on %s', async change => {
+          await connect();
+          const { finish, reject } = holdVerification('reconnect');
+          previewListener?.(card);
+          const record = Reflect.get(service, 'storedInstallation');
+          if (change === 'account') dataService.auth = { accessToken: 'other', uuid: 'account-b' };
+          if (change === 'epoch') dataService.sessionEpoch++;
+          if (change === 'record') Reflect.set(service, 'storedInstallation', { ...record });
+          if (change === 'installation') record.serverInstallationId = alarm.messageId;
+          if (change === 'client-id') record.installationId = 'other-installation';
+          if (change === 'credentials') record.ntfy = { ...record.ntfy };
+          if (change === 'token') record.ntfy.token += '-rotated';
+          if (change === 'username') record.ntfy.username += '-other';
+          if (change === 'topic') record.ntfy.topic = 'blinker_' + 'b2'.repeat(16);
+          if (change === 'scope') record.scope = { ...record.scope, authority: 'https://other.example' };
+          if (change === 'review') record.manualReviewRequired = true;
+          if (change === 'uncommitted') dataService.isAuthCommitted = false;
+          if (change === 'hidden') active.next(false);
+          if (change === 'replaced') {
+            statusListener?.({ ...disconnected, topics: [topic] });
+            statusListener?.(stream);
+          }
+          if (change === 'rejected') reject(new Error('bridge unavailable'));
+          else if (change === 'permission') finish({ ...stream, notificationPermission: 'denied' });
+          else finish(change === 'wrong-stream' ? running : stream);
+          await settle();
+          expect(native.applyAlarmPreview).not.toHaveBeenCalled();
+          assertUntouched();
+        },
+      );
+
+      it('never starts a status check or subscription from a preview alone', async () => {
+        await connect();
+        statusListener?.({ ...disconnected, topics: [topic] });
+        vi.mocked(Ntfy.getStatus).mockClear();
+        previewListener?.(card);
+        await settle();
+        expect(Ntfy.getStatus).not.toHaveBeenCalled();
+        statusListener?.(stream);
+        await settle();
+        expect(service.confirmationPending()).toBe(false);
+        assertUntouched();
+      });
+
+      it('drops an expired preview even if the same ticket arrived again before verification', async () => {
+        vi.useFakeTimers();
+        await connect();
+        const { finish } = holdVerification('message');
+        previewListener?.(card);
+        await vi.advanceTimersByTimeAsync(7000);
+        previewListener?.(card);
+        await vi.advanceTimersByTimeAsync(1000);
+        finish(stream);
+        await settle();
+        expect(service.confirmationPending()).toBe(false);
+        expect(native.applyAlarmPreview).not.toHaveBeenCalled();
+        assertUntouched();
+      });
+
+      it('bounds the preview HTTP read by the time left after verification', async () => {
+        vi.useFakeTimers();
+        vi.spyOn(performance, 'now').mockImplementation(() => Date.now());
+        await connect();
+        const { finish } = holdVerification('message');
+        previewListener?.(card);
+        await vi.advanceTimersByTimeAsync(7000);
+        finish(stream);
+        await settle();
+        const req = httpTesting.expectOne(endpoint);
+        await vi.advanceTimersByTimeAsync(501);
+        expect(req.cancelled).toBe(true);
+        expect(native.applyAlarmPreview).not.toHaveBeenCalled();
+        assertUntouched();
+      });
+
+      it('does not replay a queued ticket when the native card disappeared', async () => {
+        await connect();
+        native.applyAlarmPreview!.mockResolvedValueOnce({ updated: false });
+        const { finish } = holdVerification('refresh');
+        previewListener?.(card);
+        finish(stream);
+        await settle();
+        httpTesting.expectOne(endpoint).flush({ status: 200, data: { preview } }, { headers });
+        await settle();
+        previewListener?.(card);
+        await settle();
+        expect(native.applyAlarmPreview).toHaveBeenCalledTimes(1);
+        expect(bridge.showRecoveredAlarm).not.toHaveBeenCalled();
+        assertUntouched();
+      });
+
+      it('admits only fresh tickets on a second status read after a rejected first read', async () => {
+        await connect();
+        const { reject } = holdVerification('message');
+        previewListener?.(card);
+        let finish!: (status: NtfyStatus) => void;
+        vi.mocked(Ntfy.getStatus).mockReturnValueOnce(new Promise<NtfyStatus>(resolve => { finish = resolve; }));
+        reject(new Error('bridge unavailable'));
+        await settle();
+        const next = { messageId: '84107316-7fa8-4721-a4f7-10cd0ceee905', providerMessageId: 'transport-2' };
+        const nextCard = { ...card, ...next, ticket: 'd3'.repeat(16) };
+        messageListener?.({ ...message(next.providerMessageId, { sequence_id: next.messageId }), topic });
+        previewListener?.(nextCard);
+        httpTesting.expectNone(endpoint);
+        finish(stream);
+        await settle();
+        const req = httpTesting.expectOne(endpoint);
+        expect(req.request.body).toEqual({ installationId: 'client-installation', topic, ...next });
+        req.flush({ status: 200, data: { preview: { ...next, text } } }, { headers });
+        await settle();
+        expect(native.applyAlarmPreview).toHaveBeenCalledExactlyOnceWith({ baseUrl: credentials.baseUrl, ...nextCard, text });
+        assertUntouched();
+      });
+
+      function markedInstallation() {
+        const saved = storedState({ ...storedActiveInstallation(), serverInstallationId: installation,
+          ntfy: { ...credentials, topic } }, []);
+        const record = Object.assign(saved.current!, { manualReviewRequired: true as const });
+        inherit(saved);
+        bridge.takeAlarmRecoveryWindow.mockResolvedValue({ window: null });
+        vi.mocked(Ntfy.getStatus).mockResolvedValue(stream);
+        return record;
+      }
+
+      function lastReviewFlag() {
+        const saved = vi.mocked(SecureStorage.set).mock.calls.at(-1)?.[1] as
+          { current: { manualReviewRequired?: true } };
+        return saved.current.manualReviewRequired;
+      }
+
+      it('holds the first card through a verified recovery write, preserving the opening and its message', async () => {
+        const record = markedInstallation();
+        const ids: string[] = [];
+        service.messageIds$.subscribe(id => ids.push(id));
+        let finish!: (status: NtfyStatus) => void;
+        vi.mocked(Ntfy.getStatus).mockReturnValueOnce(new Promise<NtfyStatus>(resolve => { finish = resolve; }));
+        let release!: () => void;
+        vi.mocked(SecureStorage.set).mockImplementationOnce(() => new Promise<void>(resolve => { release = resolve; }));
+        const init = service.init();
+        await settle();
+        messageListener?.(arriving);
+        previewListener?.(card);
+        finish(stream);
+        await settle();
+        expect(SecureStorage.set).toHaveBeenCalledTimes(1);
+        expect(record.manualReviewRequired).toBe(true);
+        httpTesting.expectNone(() => true);
+        release();
+        await init;
+        await settle();
+        expect(Reflect.get(service, 'storedInstallation')).toBe(record);
+        expect(record.manualReviewRequired).toBe(undefined);
+        expect(lastReviewFlag()).toBe(undefined);
+        expect(ids).toEqual([alarm.messageId]);
+        expect(Ntfy.start).not.toHaveBeenCalled();
+        httpTesting.expectOne(endpoint).flush({ status: 200, data: { preview } }, { headers });
+        await settle();
+        expect(native.applyAlarmPreview).toHaveBeenCalledTimes(1);
+        httpTesting.expectNone(() => true);
+      });
+
+      it.each(['write failure', 'denied', 'pending cleanup', 'bad client', 'missing server',
+        'bad server', 'uncommitted', 'credential value', 'credential object', 'server change',
+        'unknown scope', 'account switch', 'new epoch', 'replaced', 'logout', 'hidden'] as const)(
+        'keeps recovery restricted on %s without a new registration or preview', async change => {
+          const record = markedInstallation();
+          if (change === 'bad client') record.installationId = 'invalid client id';
+          if (change === 'missing server') Reflect.deleteProperty(record, 'serverInstallationId');
+          if (change === 'bad server') record.serverInstallationId = 'unknown';
+          if (change === 'unknown scope') Reflect.deleteProperty(record, 'scope');
+          if (change === 'write failure') vi.mocked(SecureStorage.set).mockRejectedValueOnce(new Error('storage'));
+          const ids: string[] = [];
+          service.messageIds$.subscribe(id => ids.push(id));
+          let finish!: (status: NtfyStatus) => void;
+          vi.mocked(Ntfy.getStatus).mockReturnValueOnce(new Promise<NtfyStatus>(resolve => { finish = resolve; }));
+          const init = service.init();
+          await settle();
+          messageListener?.(arriving);
+          previewListener?.(card);
+          if (change === 'pending cleanup') Reflect.set(service, 'pendingCleanup', [{ ...record }]);
+          if (change === 'uncommitted') dataService.isAuthCommitted = false;
+          if (change === 'credential value') record.ntfy.token += '-rotated';
+          if (change === 'credential object') record.ntfy = { ...record.ntfy };
+          if (change === 'server change') record.serverInstallationId = alarm.messageId;
+          if (change === 'account switch') dataService.auth = { accessToken: 'other', uuid: 'account-b' };
+          if (change === 'new epoch') dataService.sessionEpoch++;
+          if (change === 'replaced') Reflect.set(service, 'storedInstallation', { ...record });
+          if (change === 'logout') dataService.auth = null;
+          if (change === 'hidden') active.next(false);
+          finish(change === 'denied' ? { ...stream, notificationPermission: 'denied' } : stream);
+          await init;
+          previewListener?.(card);
+          await settle();
+          if (change === 'write failure' || change === 'denied') {
+            expect(ids).toEqual([alarm.messageId]);
+            expect(service.confirmationPending()).toBe(false);
+          }
+          expect(SecureStorage.set).toHaveBeenCalledTimes(change === 'write failure' ? 1 : 0);
+          expect(record.manualReviewRequired).toBe(true);
+          expect(native.applyAlarmPreview).not.toHaveBeenCalled();
+          expect(Ntfy.start).not.toHaveBeenCalled();
+          httpTesting.expectNone(() => true);
+        },
+      );
+
+      it('restores the stored restriction when the session changes during the recovery write', async () => {
+        const record = markedInstallation();
+        let release!: () => void;
+        vi.mocked(SecureStorage.set).mockImplementationOnce(() => new Promise<void>(resolve => { release = resolve; }));
+        const init = service.init();
+        await settle();
+        expect(SecureStorage.set).toHaveBeenCalledTimes(1);
+        previewListener?.(card);
+        dataService.sessionEpoch++;
+        release();
+        await init;
+        expect(SecureStorage.set).toHaveBeenCalledTimes(2);
+        expect(lastReviewFlag()).toBe(true);
+        expect(record.manualReviewRequired).toBe(true);
+        httpTesting.expectNone(() => true);
+      });
+
+      it.each(['connected', 'starting', 'denied'] as const)(
+        'only resolves a new active recovery on a confirmed native start (%s)', async state => {
+          vi.mocked(Ntfy.getStatus).mockResolvedValue({ ...running, state: 'stopped', connected: false, running: false });
+          vi.mocked(Ntfy.start).mockResolvedValueOnce(state === 'starting'
+            ? { ...stream, state: 'starting', connected: false }
+            : { ...stream, notificationPermission: state === 'denied' ? 'denied' : 'granted' });
+          const init = service.init();
+          await settle();
+          const req = httpTesting.expectOne(API.NOTIFICATION_INSTALLATIONS.COLLECTION);
+          req.flush(installationEnvelope(201, req.request.body.installationId, installation, 'active', { ...credentials, topic }),
+            noStoreResponse(201, 'Created'));
+          await init;
+          await settle();
+          expect(Ntfy.start).toHaveBeenCalledTimes(1);
+          expect(lastReviewFlag()).toBe(state === 'connected' ? undefined : true);
+          previewListener?.(card);
+          if (state === 'connected') httpTesting.expectOne(endpoint).flush({ status: 200, data: { preview } }, { headers });
+          await settle();
+          expect(native.applyAlarmPreview).toHaveBeenCalledTimes(state === 'connected' ? 1 : 0);
+          httpTesting.expectNone(() => true);
+        },
+      );
+
+      it.each(['queued', 'writing', 'replaced'] as const)(
+        'confirms ordinary messages without releasing a stalled %s review write', async phase => {
+          vi.useFakeTimers();
+          const record = markedInstallation();
+          const ids: string[] = [];
+          service.messageIds$.subscribe(id => ids.push(id));
+          let finish!: (status: NtfyStatus) => void;
+          vi.mocked(Ntfy.getStatus).mockReturnValueOnce(new Promise<NtfyStatus>(resolve => { finish = resolve; }));
+          let release!: () => void;
+          const blocked = new Promise<void>(resolve => { release = resolve; });
+          let initialized = false;
+          const init = service.init().then(() => { initialized = true; });
+          await settle();
+          if (phase === 'queued') Reflect.set(service, 'storageMutation', blocked);
+          else vi.mocked(SecureStorage.set).mockReturnValueOnce(blocked);
+          messageListener?.(arriving);
+          previewListener?.(card);
+          finish(stream);
+          await settle();
+          let stored = false;
+          const queued = (Reflect.get(service, 'storageMutation') as Promise<void>).then(() => { stored = true; });
+          await vi.advanceTimersByTimeAsync(10_001);
+          expect(initialized).toBe(true);
+          expect(service.confirmationPending()).toBe(false);
+          expect(ids).toEqual([alarm.messageId]);
+          expect(record.manualReviewRequired).toBe(true);
+          expect(stored).toBe(false);
+          expect(SecureStorage.set).toHaveBeenCalledTimes(phase === 'queued' ? 0 : 1);
+          httpTesting.expectNone(() => true);
+          const replacement = { ...record, ownerAccountId: 'account-b', installationId: 'new-client' };
+          if (phase === 'replaced') {
+            dataService.sessionEpoch++;
+            dataService.auth = { accessToken: 'other', uuid: 'account-b' };
+            Reflect.set(service, 'storedInstallation', replacement);
+          }
+          release();
+          await queued;
+          await init;
+          expect(record.manualReviewRequired).toBe(true);
+          expect(replacement.manualReviewRequired).toBe(true);
+          expect(SecureStorage.set).toHaveBeenCalledTimes(phase === 'queued' ? 0 : phase === 'writing' ? 2 : 1);
+          if (phase === 'writing') expect(lastReviewFlag()).toBe(true);
+          expect(native.applyAlarmPreview).not.toHaveBeenCalled();
+          httpTesting.expectNone(() => true);
+        },
+      );
+
+      async function startWithPendingReview() {
+        vi.useFakeTimers();
+        vi.mocked(Ntfy.getStatus).mockResolvedValue({ ...running, state: 'stopped', connected: false, running: false });
+        let connected!: (status: NtfyStatus) => void;
+        vi.mocked(Ntfy.start).mockReturnValueOnce(new Promise<NtfyStatus>(resolve => { connected = resolve; }));
+        let release!: () => void;
+        vi.mocked(SecureStorage.set).mockResolvedValueOnce(undefined).mockResolvedValueOnce(undefined)
+          .mockImplementationOnce(() => new Promise<void>(resolve => { release = resolve; }));
+        let initialized = false;
+        const init = service.init().then(() => { initialized = true; });
+        await settle();
+        const req = httpTesting.expectOne(API.NOTIFICATION_INSTALLATIONS.COLLECTION);
+        req.flush(installationEnvelope(200, req.request.body.installationId, installation, 'active', { ...credentials, topic }),
+          noStoreResponse(200, 'OK'));
+        await settle();
+        await vi.advanceTimersByTimeAsync(9900);
+        connected(stream);
+        await settle();
+        expect(SecureStorage.set).toHaveBeenCalledTimes(3);
+        expect(Reflect.get(service, 'nativeStartInFlight')).toBe(null);
+        expect(initialized).toBe(true);
+        expect(service.confirmationPending()).toBe(false);
+        const ids: string[] = [];
+        service.messageIds$.subscribe(id => ids.push(id));
+        vi.mocked(Ntfy.getStatus).mockClear();
+        messageListener?.(arriving);
+        previewListener?.(card);
+        previewListener?.(card);
+        await settle();
+        expect(ids).toEqual([alarm.messageId]);
+        httpTesting.expectNone(() => true);
+        return { release, init, ids };
+      }
+
+      it('releases a connected native start at 9.9s without waiting for the third storage write', async () => {
+        const { release, init, ids } = await startWithPendingReview();
+        await vi.advanceTimersByTimeAsync(10_001);
+        expect(ids).toEqual([alarm.messageId]);
+        expect(Reflect.get(service, 'storedInstallation').manualReviewRequired).toBe(true);
+        expect(Ntfy.start).toHaveBeenCalledTimes(1);
+        httpTesting.expectNone(() => true);
+        release();
+        await init;
+        await settle();
+        expect(lastReviewFlag()).toBe(true);
+        expect(native.applyAlarmPreview).not.toHaveBeenCalled();
+        httpTesting.expectNone(() => true);
+      });
+
+      it.each(['committed', 'switch', 'expired', 'replaced stream'] as const)(
+        'keeps the first posted card only for its connected start review (%s)', async outcome => {
+          const { release, init } = await startWithPendingReview();
+          if (outcome === 'switch') {
+            dataService.sessionEpoch++;
+            dataService.auth = { accessToken: 'other', uuid: 'account-b' };
+          }
+          if (outcome === 'expired') await vi.advanceTimersByTimeAsync(1001);
+          if (outcome === 'replaced stream') statusListener?.({ ...disconnected, topics: [topic] });
+          httpTesting.expectNone(() => true);
+          release();
+          await init;
+          await settle();
+          if (outcome === 'committed') {
+            expect(lastReviewFlag()).toBe(undefined);
+            const req = httpTesting.expectOne(endpoint);
+            expect(req.request.body).toEqual({ installationId: Reflect.get(service, 'storedInstallation').installationId,
+              topic, ...alarm });
+            expect(req.request.context.get(GATEWAY_NO_AUTH_REPLAY)).toBe(true);
+            req.flush({ status: 200, data: { preview } }, { headers });
+            await settle();
+            expect(native.applyAlarmPreview).toHaveBeenCalledExactlyOnceWith({ baseUrl: credentials.baseUrl, ...card, text });
+          } else {
+            expect(lastReviewFlag()).toBe(true);
+            expect(native.applyAlarmPreview).not.toHaveBeenCalled();
+          }
+          expect(Ntfy.getStatus).not.toHaveBeenCalled();
+          expect(Ntfy.start).toHaveBeenCalledTimes(1);
+          httpTesting.expectNone(() => true);
+        },
+      );
+
       it.each(['foreground', 'background'])('updates only the posted card in %s without a receipt or a new post', async phase => {
         await connect();
         if (phase === 'background') active.next(false);
