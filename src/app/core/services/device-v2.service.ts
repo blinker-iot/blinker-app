@@ -27,6 +27,7 @@ import {
   decodeEndpointValue,
 } from '../protocol/device-v2';
 import { DataService } from './data.service';
+import { ReceivedShareRefreshService } from './received-share-refresh.service';
 import { UserService } from './user.service';
 import { DeviceV2ManifestCache } from './device-v2-manifest-cache.service';
 import { DeviceV2DemandOwner, DeviceV2DirectOwner } from '../protocol/device-v2/connection-demand';
@@ -77,6 +78,7 @@ export class DeviceV2Service implements OnDestroy {
   // account epoch and grant. A null entry marks a late, unowned Store update.
   private readonly inventoryPresence = new Map<string, {
     scope: object; device: object; cloudReachable: boolean | null; cloudLastSeenAt: number | null;
+    presenceLost: boolean;
   } | null>();
 
   constructor(
@@ -129,9 +131,17 @@ export class DeviceV2Service implements OnDestroy {
         }
         return;
       }
-      if (current.device !== data.getDevice(logicalDeviceId)) return;
+      const device = data.getDevice(logicalDeviceId);
+      if (!device || current.device !== device) return;
+      const firstLoss = snapshot.cloudPresenceLost === true && !current.presenceLost;
+      current.presenceLost = snapshot.cloudPresenceLost === true;
       current.cloudReachable = snapshot.cloudReachable;
       current.cloudLastSeenAt = snapshot.cloudLastSeenAt;
+      if (firstLoss && device.config?.isShared && device.data?.shareId && !wiFiProvCloudBoundary.blocked
+        && !this.migrationRefresh && current.scope === manifestCache.scope(logicalDeviceId)
+        && manifestCache.canDisplay(logicalDeviceId)) {
+        this.injector.get(ReceivedShareRefreshService).hint();
+      }
       data.updateDeviceV2Presence(logicalDeviceId, current.cloudReachable, current.cloudLastSeenAt);
     }));
     data.deviceDataLoader.subscribe(loaded => {
@@ -576,7 +586,7 @@ export class DeviceV2Service implements OnDestroy {
       const previous = this.inventoryPresence.get(logicalDeviceId);
       if (previous === null) this.store.clear(logicalDeviceId);
       const current = previous?.scope === scope ? previous
-        : { scope, device, cloudReachable: null, cloudLastSeenAt: null };
+        : { scope, device, cloudReachable: null, cloudLastSeenAt: null, presenceLost: false };
       current.device = device;
       this.inventoryPresence.set(logicalDeviceId, current);
       const presence = device.data;

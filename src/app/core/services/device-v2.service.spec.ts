@@ -243,6 +243,60 @@ describe('DeviceV2Service connection contract', () => {
       expectPresence(online);
     });
 
+    it('rechecks a lost viewer watch once and removes the card only after a complete received directory', async () => {
+      share('one', 'viewer', online);
+      await localLease!.retire(async () => undefined);
+      service.store.applyPresence(id, { cloudReachable: false, cloudLastSeenAt: 300 }, true);
+      await Promise.resolve();
+      http.expectNone(() => true);
+
+      service.store.losePresence(id);
+      await Promise.resolve();
+      const read = http.expectOne(API.DEVICE_V2.RECEIVED_SHARES);
+      expect(read.request.method).toBe('GET');
+      expect(data.getDevice(id)?.data.shareId).toBe('one');
+      expect(service.snapshot(id).cloudPresenceLost).toBe(true);
+      service.store.invalidate(id);
+      service.store.losePresence(id);
+      read.flush({ status: 200, data: { devices: [] } });
+      await vi.waitFor(() => expect(data.getDevice(id)).toBeUndefined());
+      expect(data.share.received).toEqual([]);
+      expect(data.device.list).not.toContain(id);
+      http.expectNone(() => true);
+    });
+
+    it('keeps the card on failure and rearms only after the subscription recovers', async () => {
+      share('one', 'operator', online);
+      await localLease!.retire(async () => undefined);
+      service.store.losePresence(id);
+      await Promise.resolve();
+      http.expectOne(API.DEVICE_V2.RECEIVED_SHARES).flush(null, { status: 503, statusText: 'Unavailable' });
+      await Promise.resolve();
+      await Promise.resolve();
+      service.store.losePresence(id);
+      await Promise.resolve();
+      http.expectNone(() => true);
+      expect(data.getDevice(id)?.data.shareId).toBe('one');
+      service.store.applyPresence(id, online, true);
+      service.store.losePresence(id);
+      await Promise.resolve();
+      http.expectOne(API.DEVICE_V2.RECEIVED_SHARES).flush({ status: 200, data: { devices: [] } });
+      await vi.waitFor(() => expect(data.getDevice(id)).toBeUndefined());
+    });
+
+    it('does not turn owner loss or release of the Local boundary into a directory request', async () => {
+      data.loadGatewayData(user(), [{ ...device, ...online, logicalDeviceId: other } as any], [
+        { ...device, ...online, share: { shareId: 'one', role: 'viewer', state: 'active' } } as any,
+      ]);
+      service.store.losePresence(id);
+      await localLease!.retire(async () => undefined);
+      service.store.invalidate(id);
+      service.store.losePresence(other);
+      await Promise.resolve();
+      http.expectNone(() => true);
+      expect(data.getDevice(id)?.data.shareId).toBe('one');
+    });
+
     it('retires presence on a replacement share, role change, removal and account switch', () => {
       share('one', 'operator');
       service.store.applyPresence(id, online, true);

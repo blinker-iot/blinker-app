@@ -1,14 +1,18 @@
 import { HttpClient, HttpErrorResponse, HttpParams, HttpResponse } from '@angular/common/http';
-import { Injectable, NgZone, signal } from '@angular/core';
-import { filter, firstValueFrom, Subject, take, tap, timeout, TimeoutError } from 'rxjs';
+import { Injectable, NgZone, OnDestroy, signal } from '@angular/core';
+import { filter, firstValueFrom, Subject, take, takeUntil, tap, timeout, TimeoutError } from 'rxjs';
 import { API } from 'src/app/configs/api.config';
+import { wiFiProvCloudBoundary } from 'src/app/core/device-v2/provisioning/wifiprov-cloud-boundary';
 import {
   AilyResponse,
   GatewayHttpError,
 } from 'src/app/core/model/response.model';
 import { AppVisibilityService } from 'src/app/core/services/app-visibility.service';
+import { getAuthSessionBinding, isAuthSessionScopeCurrent } from 'src/app/core/services/auth-session-scope';
 import { DataService } from 'src/app/core/services/data.service';
+import { normalizeMessageId } from 'src/app/core/services/message-deep-link';
 import { NtfyService } from 'src/app/core/services/ntfy.service';
+import { ReceivedShareRefreshService } from 'src/app/core/services/received-share-refresh.service';
 import { environment } from 'src/environments/environment';
 import {
   MessageDeleteResult,
@@ -26,6 +30,14 @@ interface RequestContext {
   generation: number;
 }
 
+interface ShareHints {
+  scope: string;
+  seen: Set<string>;
+  pending: Set<string>;
+  reading: Set<string>;
+  stop: Subject<void>;
+}
+
 class InvalidUnreadSummary extends Error {}
 class InvalidMessageReceipt extends Error {}
 
@@ -34,7 +46,7 @@ function validReceiptTime(value: number): boolean {
 }
 
 @Injectable({ providedIn: 'root' })
-export class MessageService {
+export class MessageService implements OnDestroy {
   get available(): boolean { return environment.deployment.messages; }
   // Native push callbacks can run outside Angular. Notify the list and badge
   // independently, including when the screen is idle and no tap follows.
@@ -85,6 +97,8 @@ export class MessageService {
   private restoredEpoch?: number | null;
   private lifecycleRefreshQueued?: { context: RequestContext; current?: () => boolean; deferred?: boolean };
   private foregroundListId?: number;
+  private shareHints?: ShareHints;
+  private readonly unsubscribeLocal?: () => void;
 
   constructor(
     private readonly http: HttpClient,
@@ -92,9 +106,21 @@ export class MessageService {
     private readonly appVisibility: AppVisibilityService,
     private readonly ntfyService: NtfyService,
     private readonly zone?: NgZone,
+    private readonly receivedShares?: ReceivedShareRefreshService,
   ) {
     this.observedSessionEpoch = this.dataService.sessionEpoch;
+    // Local also retires IDs received while hidden, before a GET exists.
+    if (receivedShares) {
+      this.unsubscribeLocal = wiFiProvCloudBoundary.subscribe(blocked => {
+        if (blocked) this.retireShareHints();
+      });
+    }
     this.observeLifecycle();
+  }
+
+  ngOnDestroy(): void {
+    this.unsubscribeLocal?.();
+    this.retireShareHints();
   }
 
   get items(): readonly MessageItem[] {
@@ -516,6 +542,7 @@ export class MessageService {
 
   reset(): void {
     this.generation += 1;
+    this.retireShareHints();
     this.lifecycleRefreshQueued = undefined;
     this.foregroundListId = undefined;
     this.stopExpiration();
@@ -547,11 +574,15 @@ export class MessageService {
     this.dataService.userDataLoader.subscribe(loaded => {
       if (!subscriptionsReady) return;
       this.syncSession();
-      if (loaded) this.queueLifecycleRefresh();
+      if (loaded) {
+        this.queueLifecycleRefresh();
+        this.readQueuedShareHints();
+      }
     });
     this.appVisibility.active.subscribe(active => {
       if (!active) {
-        // The next foreground must not wait for a read on the old network.
+        // Native IDs will not be redelivered. Keep them, not the old network reads.
+        if (this.shareHints?.reading.size) this.retireShareHints(true);
         this.lifecycleRefreshQueued = undefined;
         this.foregroundListId = undefined;
         this.stopExpiration();
@@ -559,15 +590,109 @@ export class MessageService {
         this.expirationChecks.clear();
         this.lastExpiration = undefined;
       }
-      if (subscriptionsReady && active) this.queueLifecycleRefresh();
+      if (subscriptionsReady && active) {
+        this.queueLifecycleRefresh();
+        this.readQueuedShareHints();
+      }
     });
-    this.ntfyService.messageIds$.subscribe(() => {
-      if (subscriptionsReady) this.queueLifecycleRefresh();
+    this.ntfyService.messageIds$.subscribe(id => {
+      if (!subscriptionsReady) return;
+      this.queueLifecycleRefresh();
+      this.queueShareHint(id);
     });
     this.ntfyService.inboxRecovered$.subscribe(current => {
       if (subscriptionsReady) this.queueLifecycleRefresh(current);
     });
     subscriptionsReady = true;
+  }
+
+  private retireShareHints(keepPending = false): void {
+    const batch = this.shareHints;
+    if (!batch) return;
+    // Invalidate queued Promise continuations before synchronously unsubscribing HTTP.
+    this.shareHints = keepPending && batch.scope === this.shareHintScope()
+      ? { ...batch, reading: new Set(), stop: new Subject<void>() } : undefined;
+    batch.stop.next();
+    batch.stop.complete();
+  }
+
+  // The revoke may be outside the visible category or page. Never open the
+  // detail in the UI, mark it read, or infer a grant change from push text.
+  private queueShareHint(id: string): void {
+    if (!this.receivedShares || !this.initialized || !this.available
+      || typeof id !== 'string' || normalizeMessageId(id) !== id
+      || id === '.' || id === '..') return;
+    // Ntfy has already verified this delivery. Its old stream may close
+    // independently of the account that owns the inbox.
+    const scope = this.shareHintScope();
+    if (this.shareHints?.scope !== scope) this.retireShareHints();
+    if (!scope) return;
+    const batch: ShareHints = this.shareHints ??= {
+      scope, seen: new Set<string>(), pending: new Set<string>(), reading: new Set<string>(), stop: new Subject<void>(),
+    };
+    if (batch.seen.has(id)) return;
+    batch.seen.add(id);
+    if (batch.seen.size > 256) {
+      const oldest = batch.seen.values().next().value!;
+      batch.seen.delete(oldest);
+      batch.pending.delete(oldest);
+    }
+    batch.pending.add(id);
+    this.readQueuedShareHints();
+  }
+
+  private shareHintScope(): string | undefined {
+    const auth = this.dataService.auth;
+    if (!auth?.uuid || !this.dataService.isAuthCommitted || wiFiProvCloudBoundary.blocked) return;
+    const binding = getAuthSessionBinding(auth);
+    try {
+      if (!binding?.isCurrent() || !isAuthSessionScopeCurrent(binding.scope)) return;
+      return JSON.stringify([auth.uuid, this.sessionEpoch, binding.scope.authority, binding.scope.region]);
+    } catch { return; } // Region storage may be unavailable.
+  }
+
+  private readQueuedShareHints(): void {
+    const batch = this.shareHints;
+    if (!batch?.pending.size || !this.canRefreshInBackground()) return;
+    if (batch.scope !== this.shareHintScope()
+      || !this.dataService.device.list.some(key => this.dataService.device.dict[key]?.config?.isShared)) {
+      this.retireShareHints();
+      return;
+    }
+    for (const id of batch.pending) {
+      if (batch.reading.size >= 2) break;
+      if (batch.reading.has(id)) continue;
+      batch.reading.add(id);
+      void this.readShareHint(batch, id);
+    }
+  }
+
+  private async readShareHint(batch: ShareHints, id: string): Promise<void> {
+    const current = () => this.shareHints === batch && batch.pending.has(id)
+      && this.canRefreshInBackground() && batch.scope === this.shareHintScope();
+    try {
+      await Promise.resolve();
+      if (!current()) return;
+      const response = await firstValueFrom(this.http.get<AilyResponse<MessageItem>>(
+        API.MESSAGE.DETAIL(id), { observe: 'response' },
+      ).pipe(timeout(15000), takeUntil(batch.stop)));
+      // Server visibility wins over a fast phone clock or a read on another client.
+      const item = this.confirmReceipt(response, row => row.id === id
+        && (row.expiresAt === null || validReceiptTime(row.expiresAt)));
+      if (current() && item.category === 'device_sharing'
+        && (item.type === 'share.revoked' || item.type === 'share.permission_changed')) {
+        this.receivedShares?.hint(item.id);
+      }
+    } catch {
+      // An inconclusive read must not affect membership or the visible retry.
+    } finally {
+      if (this.shareHints === batch) {
+        if (!current()) batch.seen.delete(id);
+        batch.pending.delete(id);
+        batch.reading.delete(id);
+        this.readQueuedShareHints();
+      }
+    }
   }
 
   private stopExpiration(): void {
