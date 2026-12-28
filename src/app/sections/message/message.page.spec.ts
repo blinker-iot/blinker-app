@@ -19,7 +19,7 @@ import {
   InfiniteScrollCustomEvent,
   RefresherCustomEvent,
 } from '@ionic/angular';
-import { BehaviorSubject, EMPTY, firstValueFrom, timeout } from 'rxjs';
+import { BehaviorSubject, EMPTY, firstValueFrom, Subject, timeout } from 'rxjs';
 
 import { MessageItem } from './message.model';
 import { MessagePage } from './message.page';
@@ -868,6 +868,107 @@ describe('MessagePage', () => {
       vi.restoreAllMocks();
       vi.useRealTimers();
     }
+  });
+
+  describe('retained list visibility', () => {
+    let refreshed: Subject<void>;
+    let row: Element;
+    let hit: () => Element;
+    let originalHit: PropertyDescriptor | undefined;
+    let observers: { elements: Element[]; fire: () => void; disconnect: ReturnType<typeof vi.fn> }[];
+
+    beforeEach(() => {
+      refreshed = new Subject<void>();
+      service.items = [message({ id: 'original' })];
+      Object.assign(service, { inboxRefreshed$: refreshed });
+      createFixture();
+      vi.useFakeTimers();
+      row = fixture.nativeElement.querySelector('.message-item');
+      hit = () => row;
+      originalHit = Object.getOwnPropertyDescriptor(document, 'elementFromPoint');
+      Object.defineProperty(document, 'elementFromPoint', { configurable: true, value: () => hit() });
+      vi.spyOn(document, 'hidden', 'get').mockReturnValue(false);
+      vi.spyOn(row, 'getBoundingClientRect').mockReturnValue(new DOMRect(0, 0, 300, 80));
+      observers = [];
+      vi.stubGlobal('IntersectionObserver', class {
+        elements: Element[] = [];
+        disconnect = vi.fn();
+        observe(el: Element) { this.elements.push(el); }
+        constructor(notify: (entries: Partial<IntersectionObserverEntry>[]) => void) {
+          observers.push({ elements: this.elements, disconnect: this.disconnect,
+            fire: () => notify(this.elements.map(target => ({ target, isIntersecting: true, intersectionRatio: 1 }))) });
+        }
+      });
+      page.ionViewDidEnter();
+    });
+
+    afterEach(() => {
+      page.ionViewWillLeave();
+      if (originalHit) Object.defineProperty(document, 'elementFromPoint', originalHit);
+      else Reflect.deleteProperty(document, 'elementFromPoint');
+      vi.unstubAllGlobals();
+      vi.restoreAllMocks();
+      vi.useRealTimers();
+    });
+
+    it.each(['remove', 'hide'])('requires a fresh dwell after an overlay parent is cleared (%s)', async mode => {
+      const overlay = document.createElement('div');
+      const child = overlay.appendChild(document.createElement('span'));
+      fixture.nativeElement.appendChild(overlay);
+      hit = () => overlay.isConnected && !overlay.hidden ? child : row;
+      observers[0].fire();
+      vi.advanceTimersByTime(700);
+      expect(service.markVisible).not.toHaveBeenCalled();
+      if (mode === 'remove') overlay.remove();
+      else overlay.hidden = true;
+      await Promise.resolve();
+      vi.advanceTimersByTime(299);
+      expect(service.markVisible).not.toHaveBeenCalled();
+      vi.advanceTimersByTime(1);
+      expect(service.markVisible).toHaveBeenCalledExactlyOnceWith([service.items[0]], service.sessionEpoch);
+      expect(service.markRead).not.toHaveBeenCalled();
+      expect(service.markAllRead).not.toHaveBeenCalled();
+    });
+
+    it('retires the obstruction listener on pause even when the cover disappears later', async () => {
+      const cover = document.createElement('div');
+      fixture.nativeElement.appendChild(cover);
+      hit = () => cover.isConnected ? cover : row;
+      observers[0].fire();
+      vi.advanceTimersByTime(300);
+      active.next(false);
+      cover.remove();
+      await Promise.resolve();
+      vi.advanceTimersByTime(400);
+      expect(service.markVisible).not.toHaveBeenCalled();
+    });
+
+    it('binds replacement rows only after the resumed list has rendered', () => {
+      active.next(false);
+      active.next(true);
+      const old = observers.at(-1)!;
+      old.fire();
+      const replacement = message({ id: 'replacement' });
+      service.items = [replacement];
+      refreshed.next();
+      expect(old.disconnect).toHaveBeenCalled();
+      expect(observers.at(-1)).toBe(old);
+      old.fire();
+      fixture.detectChanges();
+      TestBed.tick();
+      const next = observers.at(-1)!;
+      const rendered = fixture.nativeElement.querySelector('.message-item');
+      expect(rendered).not.toBe(row);
+      expect(next.elements).toHaveLength(1);
+      expect(next.elements[0]).toBe(rendered);
+      vi.spyOn(rendered, 'getBoundingClientRect').mockReturnValue(new DOMRect(0, 0, 300, 80));
+      hit = () => rendered;
+      vi.advanceTimersByTime(350);
+      expect(service.markVisible).not.toHaveBeenCalled();
+      next.fire();
+      vi.advanceTimersByTime(300);
+      expect(service.markVisible).toHaveBeenCalledExactlyOnceWith([replacement], service.sessionEpoch);
+    });
   });
 
   it('uses the local snapshot action for all dots', async () => {
