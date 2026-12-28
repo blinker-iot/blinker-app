@@ -86,11 +86,28 @@ type LoginRequest = {
   resume?: () => void;
 };
 
-function canRetryProfileRead(error: unknown): boolean {
-  if (error instanceof TimeoutError) return true;
+// Undefined forbids a retry. A zero delay still requires a deliberate tap.
+function profileRetryDelayMs(error: unknown): number | undefined {
+  if (error instanceof TimeoutError) return 0;
   const transient = [0, 408, 502, 503, 504];
-  if (error instanceof GatewayHttpError) return error.retryAfterSeconds == null && transient.includes(error.httpStatus);
-  return error instanceof HttpErrorResponse && !error.headers.has('Retry-After') && transient.includes(error.status);
+  let seconds: number;
+  if (error instanceof GatewayHttpError) {
+    if (error.retryAfterSeconds == null) return transient.includes(error.httpStatus) ? 0 : undefined;
+    if (error.httpStatus !== 503) return;
+    seconds = error.retryAfterSeconds;
+  } else if (error instanceof HttpErrorResponse) {
+    const values = error.headers.getAll('Retry-After');
+    if (!values) return transient.includes(error.status) ? 0 : undefined;
+    if (error.status !== 503 || values.length !== 1) return;
+    const value = values[0].trim();
+    if (!/^\d+$/.test(value)) {
+      const date = Date.parse(value);
+      if (!Number.isFinite(date) || new Date(date).toUTCString() !== value) return;
+      return Math.max(0, date - Date.now());
+    }
+    seconds = Number(value);
+  } else return;
+  if (Number.isSafeInteger(seconds) && seconds >= 0 && Number.isSafeInteger(seconds * 1000)) return seconds * 1000;
 }
 
 @Component({
@@ -274,7 +291,7 @@ export class LoginPage implements OnDestroy {
 
   private loginRequest?: LoginRequest;
   private loadingRequest?: LoginRequest;
-  private profileFailure?: { epoch: number; cause: unknown };
+  private profileFailure?: { epoch: number; cause: unknown; wait?: CodeTimer };
   choosingEmail = false;
   get socialPending(): boolean { return !!this.loginRequest || this.sendingCode; }
   // Keep code login available during a native WeChat preflight, including a hung plugin.
@@ -355,11 +372,7 @@ export class LoginPage implements OnDestroy {
       // The GitHub callback can commit credentials before the first /me read fails.
       // Keep a cached error tied to that login even across Ionic page re-entry.
       subscriptions.add(this.dataService.userLoadError?.subscribe(cause => {
-        if (cause !== this.profileFailure?.cause) {
-          this.profileFailure = canRetryProfileRead(cause) && this.currentProfileSession() && !this.dataService.auth?.uuid
-            ? { epoch: this.dataService.sessionEpoch, cause } : undefined;
-        }
-        this.cd.markForCheck();
+        if (cause !== this.profileFailure?.cause) this.rememberProfileFailure(cause);
       }));
       this.showExpiryIfNeeded();
     }
@@ -698,7 +711,9 @@ export class LoginPage implements OnDestroy {
       return;
     }
     this.countdown = Math.ceil(wait / 1000);
-    if (this.countdown === 0 && !this.codeHints[this.method]?.remainingMs) {
+    // Wake the existing UI clock for /me without delaying code delivery or starting a read.
+    const waitingForProfile = this.hasFailedProfile && this.profileFailure?.wait?.(now);
+    if (this.countdown === 0 && !this.codeHints[this.method]?.remainingMs && !waitingForProfile) {
       this.stopCountdownTimer();
     } else if (this.countdownTimer === undefined) {
       this.countdownTimer = setInterval(() => this.syncCountdown(), 1000);
@@ -743,7 +758,7 @@ export class LoginPage implements OnDestroy {
   async loginWithGithub(): Promise<void> {
     if (!this.canPresent || this.socialPending || this.emailNeedsWechatBinding || this.wechatNeedsBinding) return;
     if (this.registering) return;
-    if (this.canRetryProfile) return this.restoreSession();
+    if (this.hasFailedProfile) return this.restoreSession();
     if (!this.authService.githubLoginSupported) {
       this.socialMessage = 'ACCOUNT.GITHUB_NATIVE_ONLY';
       this.cd.markForCheck();
@@ -818,9 +833,21 @@ export class LoginPage implements OnDestroy {
       && binding.isCurrent() && isAuthSessionScopeCurrent(binding.scope);
   }
 
-  get canRetryProfile(): boolean {
+  private rememberProfileFailure(cause: unknown): void {
+    const delay = profileRetryDelayMs(cause);
+    this.profileFailure = delay !== undefined && this.currentProfileSession() && !this.dataService.auth?.uuid
+      ? { epoch: this.dataService.sessionEpoch, cause, wait: delay ? codeTimer(delay, codeTime(), 'cooldown') : undefined }
+      : undefined;
+    this.syncCountdown();
+  }
+
+  private get hasFailedProfile(): boolean {
     return !!this.profileFailure && this.profileFailure.epoch === this.dataService.sessionEpoch
       && !this.dataService.auth?.uuid && this.currentProfileSession();
+  }
+
+  get canRetryProfile(): boolean {
+    return this.hasFailedProfile && !this.profileFailure?.wait?.();
   }
 
   async restoreSession(): Promise<void> {
@@ -985,7 +1012,7 @@ export class LoginPage implements OnDestroy {
         } else if (provider === 'restore') {
           this.loginStatus = 'ACCOUNT.SESSION_RESTORE_FAILED';
         } else if (provider === 'profile') {
-          if (canRetryProfileRead(error)) this.profileFailure = { epoch: request.epoch, cause: error };
+          this.rememberProfileFailure(error);
         } else {
           await this.noticeService.showToast({
             phone: 'phoneLoginFailed', github: 'githubLoginFailed', bindWechat: 'wechatBindingFailed',

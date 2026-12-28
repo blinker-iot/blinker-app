@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import '@angular/compiler';
-import { HttpErrorResponse } from '@angular/common/http';
+import { HttpErrorResponse, HttpHeaders } from '@angular/common/http';
 import { SecureStorage } from '@aparajita/capacitor-secure-storage';
 import { Capacitor } from '@capacitor/core';
 import { Wechat } from 'capacitor-wechat';
@@ -174,6 +174,67 @@ describe('Login recovery with real session ownership', () => {
     expect(f.data.auth?.uuid).toBe('fixture-user');
     expect(f.page.canRetryProfile).toBe(false);
     expect(f.nav.navigateRoot).toHaveBeenCalledExactlyOnceWith('/share-manager');
+  });
+
+  it.each(['gateway', 'header', 'http-date'])(
+    'waits out a 503 across cached login re-entry, then only retries the committed profile on demand (%s)', async source => {
+      vi.useFakeTimers();
+      vi.setSystemTime(new Date('2026-01-01T00:00:00Z'));
+      const f = setup(true);
+      await f.data.setAuthData(saved);
+      const epoch = f.data.sessionEpoch, github = vi.spyOn(f.auth, 'loginWithGithub');
+      const reads = () => f.http.get.mock.calls.filter(([url]) => url === API.AUTH.ME).length;
+      const error = source === 'gateway'
+        ? new GatewayHttpError({ code: 'HTTP_503', message: 'busy', httpStatus: 503, retryAfterSeconds: 5 })
+        : new HttpErrorResponse({ status: 503, headers: new HttpHeaders({
+          'Retry-After': source === 'header' ? '5' : new Date(Date.now() + 5000).toUTCString(),
+        }) });
+      f.http.get.mockImplementationOnce(() => throwError(() => error));
+      expect(await f.user.getAllInfo()).toBe(false);
+      expect(f.page.canRetryProfile).toBe(false);
+      await vi.advanceTimersByTimeAsync(2000);
+      f.page.ionViewWillLeave();
+      f.page.ionViewWillEnter();
+      await vi.advanceTimersByTimeAsync(2999);
+      await Promise.all([f.page.restoreSession(), f.page.loginWithGithub()]);
+      expect(f.page.canRetryProfile).toBe(false);
+      expect(f.page.countdown).toBe(0);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(f.page.canRetryProfile).toBe(true);
+      expect(reads()).toBe(1);
+      expect(github).not.toHaveBeenCalled();
+      await Promise.all([f.page.restoreSession(), f.page.loginWithGithub()]);
+      expect(reads()).toBe(2);
+      expect(github).not.toHaveBeenCalled();
+      expect(f.http.post).not.toHaveBeenCalled();
+      expect(f.data.sessionEpoch).toBe(epoch);
+      expect(f.data.auth?.uuid).toBe('fixture-user');
+      expect(f.page.canRetryProfile).toBe(false);
+      expect(f.nav.navigateRoot).toHaveBeenCalledExactlyOnceWith('/share-manager');
+    });
+
+  it('does not transfer a delayed retry to a replacement session or authorize other wait responses', async () => {
+    vi.useFakeTimers();
+    const f = setup();
+    await f.data.setAuthData(saved);
+    const busy = (status: number) =>
+      new GatewayHttpError({ code: 'HTTP_' + status, message: 'wait', httpStatus: status, retryAfterSeconds: 5 });
+    f.data.userLoadError.next(busy(503));
+    f.active.next(false);
+    await f.data.setAuthData({ ...saved, accessToken: 'replacement' });
+    await vi.advanceTimersByTimeAsync(5000);
+    f.active.next(true);
+    expect(f.page.canRetryProfile).toBe(false);
+    await f.page.restoreSession();
+    for (const error of [busy(401), busy(403), busy(410), busy(429),
+      new HttpErrorResponse({ status: 503, headers: new HttpHeaders({ 'Retry-After': '-1' }) })]) {
+      f.data.userLoadError.next(error);
+      await vi.advanceTimersByTimeAsync(5000);
+      expect(f.page.canRetryProfile).toBe(false);
+      await f.page.restoreSession();
+    }
+    expect(f.http.get).not.toHaveBeenCalled();
+    expect(f.http.post).not.toHaveBeenCalled();
   });
 
   it('keeps retry available on a second timeout but not after a denial or session expiry', async () => {
