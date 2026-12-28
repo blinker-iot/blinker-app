@@ -106,6 +106,8 @@ describe('NtfyService backend installation', () => {
   let actionListener: (() => void) | null;
   let statusListener: ((status: NtfyStatus) => void) | null;
   let previewListener: ((value: unknown) => void) | null;
+  let offerListener: ((value: unknown) => void) | null;
+  let onOfferRegistration: (() => void) | undefined;
 
   beforeEach(() => {
     // A rejected or short-circuited test must not export a queued bridge reply to the next installation.
@@ -115,6 +117,8 @@ describe('NtfyService backend installation', () => {
     actionListener = null;
     statusListener = null;
     previewListener = null;
+    offerListener = null;
+    onOfferRegistration = undefined;
     active = new BehaviorSubject(true);
     let auth: DataServiceDouble['auth'] = null;
     dataService = {
@@ -142,6 +146,10 @@ describe('NtfyService backend installation', () => {
       if (event === 'notificationAction') actionListener = listener as () => void;
       if (String(event) === 'statusChanged') statusListener = listener as unknown as (status: NtfyStatus) => void;
       if (String(event) === 'alarmPreviewRequested') previewListener = listener as unknown as (value: unknown) => void;
+      if (String(event) === 'alarmPreviewOffered') {
+        offerListener = listener as unknown as (value: unknown) => void;
+        onOfferRegistration?.();
+      }
       return { remove: vi.fn().mockResolvedValue(undefined) } as PluginListenerHandle;
     });
     vi.mocked(Ntfy.getNotificationPermission).mockResolvedValue({ state: 'granted' });
@@ -224,6 +232,115 @@ describe('NtfyService backend installation', () => {
       afterEach(() => { delete native.applyAlarmPreview; });
 
       const arriving = { ...message(alarm.providerMessageId, { sequence_id: alarm.messageId }), topic };
+
+      describe('per-card preview claims', () => {
+        const modern = Ntfy as unknown as { claimAlarmPreview?: ReturnType<typeof vi.fn> };
+        const accepted = { claimed: true, remainingMs: 6000 };
+        beforeEach(() => { modern.claimAlarmPreview = vi.fn().mockResolvedValue(accepted); });
+        afterEach(() => { delete modern.claimAlarmPreview; });
+
+        it('accepts a pending offer drained during registration before the legacy listener exists', async () => {
+          let beforeLegacy = false;
+          onOfferRegistration = () => {
+            beforeLegacy = !previewListener;
+            offerListener?.(card);
+          };
+          await connect();
+          expect(beforeLegacy).toBe(true);
+          expect(modern.claimAlarmPreview).toHaveBeenCalledOnce();
+          httpTesting.expectOne(endpoint).flush({ status: 200, data: { preview } }, { headers });
+          await settle();
+          expect(native.applyAlarmPreview).toHaveBeenCalledOnce();
+          assertUntouched();
+        });
+
+        it('registers offers first, confirms the stream before claiming and reads the card only once', async () => {
+          await connect();
+          expect(vi.mocked(Ntfy.addListener).mock.calls.map(([name]) => String(name))
+            .filter(name => name.startsWith('alarmPreview'))).toEqual(['alarmPreviewOffered', 'alarmPreviewRequested']);
+          const { finish } = holdVerification('message');
+          offerListener?.({ ...card, extra: true });
+          offerListener?.(card);
+          offerListener?.(card);
+          await settle();
+          expect(modern.claimAlarmPreview).not.toHaveBeenCalled();
+          httpTesting.expectNone(endpoint);
+          finish(stream);
+          await settle();
+          expect(modern.claimAlarmPreview).toHaveBeenCalledExactlyOnceWith({ baseUrl: credentials.baseUrl, ...card });
+          const req = httpTesting.expectOne(endpoint);
+          expect(req.request.body).toEqual({ installationId: 'client-installation', topic, ...alarm });
+          req.flush({ status: 200, data: { preview } }, { headers });
+          await settle();
+          offerListener?.(card);
+          await settle();
+          expect(modern.claimAlarmPreview).toHaveBeenCalledOnce();
+          expect(native.applyAlarmPreview).toHaveBeenCalledExactlyOnceWith({ baseUrl: credentials.baseUrl, ...card, text });
+          assertUntouched();
+        });
+
+        it('retains the old shell event without requiring a claim even with a proxy method present', async () => {
+          await connect();
+          previewListener?.(card);
+          await settle();
+          httpTesting.expectOne(endpoint).flush({ status: 200, data: { preview } }, { headers });
+          await settle();
+          expect(modern.claimAlarmPreview).not.toHaveBeenCalled();
+          expect(native.applyAlarmPreview).toHaveBeenCalledOnce();
+          assertUntouched();
+        });
+
+        it.each(['denied', 'expired', 'oversized', 'fraction', 'invalid', 'error', 'switch', 'late'] as const)(
+          'does not start HTTP or downgrade an offer on %s', async reason => {
+            vi.useFakeTimers();
+            vi.spyOn(performance, 'now').mockImplementation(() => Date.now());
+            await connect();
+            let release!: (value: unknown) => void;
+            let fail!: () => void;
+            modern.claimAlarmPreview!.mockReturnValueOnce(new Promise((resolve, reject) => {
+              release = resolve;
+              fail = () => reject(new Error('bridge unavailable'));
+            }));
+            offerListener?.(card);
+            await settle();
+            expect(modern.claimAlarmPreview).toHaveBeenCalledOnce();
+            httpTesting.expectNone(endpoint);
+            if (reason === 'switch') dataService.sessionEpoch++;
+            if (reason === 'late') await vi.advanceTimersByTimeAsync(120);
+            if (reason === 'error') fail();
+            else release({
+              claimed: reason === 'invalid' ? 'true' : reason !== 'denied',
+              remainingMs: reason === 'expired' ? 0 : reason === 'oversized' ? 8001 :
+                reason === 'fraction' ? 7500.5 : reason === 'late' ? 120 : 2000,
+            });
+            await settle();
+            offerListener?.(card);
+            previewListener?.(card);
+            await settle();
+            expect(modern.claimAlarmPreview).toHaveBeenCalledOnce();
+            expect(native.applyAlarmPreview).not.toHaveBeenCalled();
+            assertUntouched();
+          },
+        );
+
+        it('subtracts the bridge delay from the original native window before timing out HTTP', async () => {
+          vi.useFakeTimers();
+          vi.spyOn(performance, 'now').mockImplementation(() => Date.now());
+          await connect();
+          let release!: (value: unknown) => void;
+          modern.claimAlarmPreview!.mockReturnValueOnce(new Promise(resolve => { release = resolve; }));
+          offerListener?.(card);
+          await settle();
+          await vi.advanceTimersByTimeAsync(80);
+          release({ claimed: true, remainingMs: 100 });
+          await settle();
+          const req = httpTesting.expectOne(endpoint);
+          await vi.advanceTimersByTimeAsync(21);
+          expect(req.cancelled).toBe(true);
+          expect(native.applyAlarmPreview).not.toHaveBeenCalled();
+          assertUntouched();
+        });
+      });
 
       describe('native background preview capability', () => {
         const grants = Ntfy as unknown as {

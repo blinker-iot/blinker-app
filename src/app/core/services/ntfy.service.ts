@@ -284,14 +284,6 @@ export class NtfyService {
           if (listening) this.nativeStateChanged(status);
         }));
       } catch { /* Older shells can still recheck the subscription on foreground. */ }
-      // An optional display improvement must not delay connection or taps.
-      void listenForAlarmPreviews(value => {
-        if (listening) void this.handleAlarmPreview(value).catch(() => undefined);
-      }).then(async handle => {
-        if (!handle) return;
-        if (listening) this.listeners.push(handle);
-        else await handle.remove();
-      }).catch(() => undefined);
       // Restoration can complete between service construction and native init.
       // Do not treat that first restored epoch as a logout.
       this.observedSessionEpoch = this.dataService.sessionEpoch;
@@ -314,7 +306,17 @@ export class NtfyService {
       );
       this.initialized = true;
       this.checkGrantOwner();
-      await this.resumeSubscription();
+      // The plugin can drain a pending offer on registration. Let that event
+      // join the current opening without awaiting a bridge response first.
+      const resuming = this.resumeSubscription();
+      void listenForAlarmPreviews((value, claimRequired) => {
+        if (listening) void this.handleAlarmPreview(value, claimRequired).catch(() => undefined);
+      }).then(async handle => {
+        if (!handle) return;
+        if (listening) this.listeners.push(handle);
+        else await handle.remove();
+      }).catch(() => undefined);
+      await resuming;
     } catch {
       // Callbacks can outlive a rejected remove() or already be in flight.
       listening = false;
@@ -1576,7 +1578,7 @@ export class NtfyService {
     }, current);
   }
 
-  private async handleAlarmPreview(value: unknown): Promise<void> {
+  private async handleAlarmPreview(value: unknown, claimRequired: boolean): Promise<void> {
     const record = this.storedInstallation;
     const verified = this.verifiedStream;
     const opening = verified ? null : this.opening;
@@ -1617,7 +1619,8 @@ export class NtfyService {
         if (oldest !== undefined) this.submittedPreviews.delete(oldest);
       }
       this.submittedPreviews.add(card.ticket);
-      await previewAndroidAlarm(this.http, { baseUrl, topic, installationId, serverInstallationId }, card, current, deadline);
+      await previewAndroidAlarm(this.http, { baseUrl, topic, installationId, serverInstallationId },
+        card, current, deadline, claimRequired);
     } finally {
       this.previewTickets.delete(card.ticket);
     }

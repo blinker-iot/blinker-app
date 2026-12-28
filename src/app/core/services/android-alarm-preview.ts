@@ -21,7 +21,8 @@ interface Source {
 
 // Optional native capability. Older APKs keep displaying generic summaries.
 interface PreviewBridge {
-  addListener(name: 'alarmPreviewRequested', handler: (value: unknown) => void): Promise<PluginListenerHandle>;
+  addListener(name: 'alarmPreviewRequested' | 'alarmPreviewOffered', handler: (value: unknown) => void): Promise<PluginListenerHandle>;
+  claimAlarmPreview(options: Card & { baseUrl: string }): Promise<{ claimed: boolean; remainingMs: number }>;
   applyAlarmPreview(options: Card & { baseUrl: string; text: string }): Promise<{ updated: boolean }>;
 }
 
@@ -34,9 +35,29 @@ const valid = (value: unknown, pattern: RegExp): value is string =>
 const object = (value: unknown): value is Record<string, unknown> =>
   value !== null && typeof value === 'object' && !Array.isArray(value);
 
-export async function listenForAlarmPreviews(handler: (value: unknown) => void): Promise<PluginListenerHandle | undefined> {
+export async function listenForAlarmPreviews(
+  handler: (value: unknown, claimRequired: boolean) => void,
+): Promise<PluginListenerHandle | undefined> {
   if (!bridge.applyAlarmPreview || !bridge.addListener) return;
-  return bridge.addListener('alarmPreviewRequested', handler);
+  // Register the claim path first. Never hold the old shell's listener behind
+  // an optional registration or leave a late handle alive after teardown.
+  let closed = false;
+  const handles: PluginListenerHandle[] = [];
+  async function listen(event: 'alarmPreviewOffered' | 'alarmPreviewRequested') {
+    try {
+      const handle = await bridge.addListener!(event, value => {
+        if (!closed) handler(value, event === 'alarmPreviewOffered');
+      });
+      if (closed) await handle.remove();
+      else handles.push(handle);
+    } catch { /* One unsupported event must not prevent the other. */ }
+  }
+  if (bridge.claimAlarmPreview) void listen('alarmPreviewOffered');
+  void listen('alarmPreviewRequested');
+  return { remove: async () => {
+    closed = true;
+    await Promise.allSettled(handles.splice(0).map(async handle => handle.remove()));
+  } };
 }
 
 // Validate and copy before reserving a ticket. A malformed event must not
@@ -57,7 +78,7 @@ export function validPreviewInstallation(clientId: string, serverId?: string): b
 // The provider never sees inbox text. This read has no MessageService detail
 // owner, no persistence and no read receipt, even while a detail GET is pending.
 export async function previewAndroidAlarm(
-  http: HttpClient, source: Source, candidate: Card, current: () => boolean, deadline: number,
+  http: HttpClient, source: Source, candidate: Card, current: () => boolean, deadline: number, claimRequired: boolean,
 ): Promise<void> {
   try {
     if (!current() || !bridge.applyAlarmPreview
@@ -66,6 +87,18 @@ export async function previewAndroidAlarm(
     const { serverInstallationId, installationId, topic, baseUrl } = source;
     const live = () => current() && performance.now() < deadline;
     const remaining = (limit: number) => Math.max(1, Math.min(limit, deadline - performance.now()));
+    if (claimRequired) {
+      if (!live() || !bridge.claimAlarmPreview) return;
+      // Charge the full round trip. Native sampled the remaining time after
+      // this instant, so a queued response cannot restart the per-card clock.
+      const started = performance.now();
+      const result = await firstValueFrom(from(bridge.claimAlarmPreview({
+        baseUrl, topic, ticket, messageId, providerMessageId,
+      })).pipe(timeout(remaining(ALARM_PREVIEW_BUDGET_MS))));
+      if (result?.claimed !== true || !Number.isSafeInteger(result.remainingMs)
+        || result.remainingMs < 1 || result.remainingMs > 8000) return;
+      deadline = Math.min(deadline, started + result.remainingMs);
+    }
     for (let attempt = 0; attempt < 2 && live(); attempt++) {
       const reply = await firstValueFrom(http.post<{ status: number; data: { preview: unknown } }>(
         API.NOTIFICATION_INSTALLATIONS.DETAIL(serverInstallationId) + '/alarm-preview',
