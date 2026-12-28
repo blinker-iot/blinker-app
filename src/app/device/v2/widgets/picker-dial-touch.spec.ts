@@ -183,6 +183,68 @@ describe('UI3 picker and dial touch presentation keeps the original command cont
     fixture.destroy();
   });
 
+  function offGridDial(value: number) {
+    const fixture = TestBed.createComponent(DialWidgetComponent);
+    const input = card('dial');
+    input.field = { ...input.field, value, minimum: 0, maximum: 10, step: 3 };
+    input.value = value;
+    fixture.componentRef.setInput('card', input);
+    fixture.detectChanges();
+    const action = vi.fn();
+    fixture.componentInstance.act.subscribe(action);
+    const host = fixture.nativeElement as HTMLElement;
+    const slider = host.querySelector('[role="slider"]')!;
+    const plus = host.querySelector<HTMLButtonElement>('button[aria-label="升高"]')!;
+    const minus = host.querySelector<HTMLButtonElement>('button[aria-label="降低"]')!;
+    const key = (key: string) => {
+      const event = new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true });
+      slider.dispatchEvent(event);
+      expect(event.defaultPrevented).toBe(true);
+    };
+    return { fixture, action, plus, minus, key };
+  }
+
+  it('disables the dial increase button at the last complete step for assistive clicks', () => {
+    const t = offGridDial(9);
+    t.plus.click();
+    expect(t.action).not.toHaveBeenCalled();
+    expect(t.plus.disabled).toBe(true);
+    expect(t.fixture.componentInstance.local()).toBeNull();
+    t.minus.click();
+    t.fixture.detectChanges();
+    expect(t.plus.disabled).toBe(false);
+    t.plus.click();
+    expect(t.action.mock.calls.map(([act]) => act.value)).toEqual([6, 9]);
+    t.fixture.destroy();
+  });
+
+  it('handles dial boundary keys without sending the same step or masking a return to it', () => {
+    const t = offGridDial(9);
+    for (const key of ['ArrowRight', 'ArrowUp', 'PageUp', 'End']) t.key(key);
+    expect(t.action).not.toHaveBeenCalled();
+    expect(t.fixture.componentInstance.local()).toBeNull();
+    t.key('Home');
+    for (const key of ['ArrowLeft', 'ArrowDown', 'PageDown', 'Home']) t.key(key);
+    t.key('End');
+    t.key('End');
+    expect(t.action.mock.calls.map(([act]) => act.value)).toEqual([0, 9]);
+    t.fixture.destroy();
+  });
+
+  it('keeps the captured dial increase button until the final step is released', () => {
+    const t = offGridDial(6);
+    geometry(t.plus, 48, 48);
+    t.plus.dispatchEvent(Object.assign(new Event('pointerdown', { bubbles: true }), { pointerId: 5 }));
+    t.fixture.detectChanges();
+    expect(t.plus.disabled).toBe(false);
+    expect(t.action).not.toHaveBeenCalled();
+    t.plus.dispatchEvent(Object.assign(new Event('pointerup', { bubbles: true }), { pointerId: 5 }));
+    t.fixture.detectChanges();
+    expect(t.plus.disabled).toBe(true);
+    expect(t.action).toHaveBeenCalledExactlyOnceWith({ kind: 'range', value: 9 });
+    t.fixture.destroy();
+  });
+
   it('keeps dial min/max key bounds, showButtons=false and disabled controls', () => {
     const fixture = TestBed.createComponent(DialWidgetComponent);
     const input = card('dial');

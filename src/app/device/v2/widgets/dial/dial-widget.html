@@ -33,7 +33,7 @@
       (pointerdown)="repeatStart($event, -1)" (pointerup)="repeatStop($event)" (pointercancel)="repeatCancel($event)"
       (lostpointercapture)="repeatCancel($event)" (click)="stepClick($event, -1)"><app-ui-icon name="minus" aria-hidden="true" /></button>
     <span class="dl-range">{{ min }}–{{ max }}{{ unit }}</span>
-    <button type="button" class="rbtn" aria-label="升高" [disabled]="rangeBlocked || (!dragging && value >= max)"
+    <button type="button" class="rbtn" aria-label="升高" [disabled]="rangeBlocked || (!dragging && value >= dialUpperStep)"
       (pointerdown)="repeatStart($event, 1)" (pointerup)="repeatStop($event)" (pointercancel)="repeatCancel($event)"
       (lostpointercapture)="repeatCancel($event)" (click)="stepClick($event, 1)"><app-ui-icon name="plus" aria-hidden="true" /></button>
   </div>

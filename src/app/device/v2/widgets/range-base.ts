@@ -123,8 +123,22 @@ export abstract class RangeWidgetBase extends WidgetBase implements OnChanges, O
     this.act.emit({ kind: 'range', value });
   }
 
+  protected get dialUpperStep(): number {
+    return quantize(this.max, this.min, this.max, this.step) ?? this.max;
+  }
+
+  private commitKeyStep(raw: number): void {
+    // Match the dial's pointer release. Compare with the visible selection
+    // so a deliberate return from a local preview is still a change.
+    if (this.card.widget.variant === 'dial' && this.card.field.role === 'property') {
+      const selected = this.local() ?? this.reportedStep ?? this.reported;
+      if (selected !== undefined && quantize(raw, this.min, this.max, this.step) === selected) return;
+    }
+    this.commit(raw);
+  }
+
   nudge(direction: number): void {
-    this.commit(this.value + direction * this.step);
+    this.commitKeyStep(this.value + direction * this.step);
   }
 
   // Native button activation by keyboard or accessibility has no pointer.
@@ -138,9 +152,8 @@ export abstract class RangeWidgetBase extends WidgetBase implements OnChanges, O
   key(event: KeyboardEvent): void {
     const keys: Record<string, number> = { ArrowRight: 1, ArrowUp: 1, ArrowLeft: -1, ArrowDown: -1, PageUp: 10, PageDown: -10 };
 
-    if (event.key === 'Home') this.commit(this.min);
-
-    else if (event.key === 'End') this.commit(this.max);
+    if (event.key === 'Home') this.commitKeyStep(this.min);
+    else if (event.key === 'End') this.commitKeyStep(this.max);
     else if (keys[event.key]) this.nudge(keys[event.key]);
     else return;
 
