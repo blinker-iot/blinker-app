@@ -531,6 +531,21 @@ export class LoginPage implements OnDestroy {
     return length >= 4 && length <= 6;
   }
 
+  pasteEmailCode(event: ClipboardEvent): void {
+    if (this.method !== 'email' || this.codeBusy || event.defaultPrevented || !event.cancelable) return;
+    const input = event.currentTarget;
+    if (!(input instanceof HTMLInputElement) || input.readOnly || input.disabled) return;
+    if (input.value && (input.selectionStart !== 0 || input.selectionEnd !== input.value.length)) return;
+    // Trim before maxlength can drop the final digit. Forms owns expiry and validation.
+    const raw = event.clipboardData?.getData('text/plain');
+    if (!raw) return;
+    const code = raw.trim();
+    if (code === raw || !this.completeCode(code)) return;
+    event.preventDefault();
+    input.value = code;
+    input.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertFromPaste', data: code }));
+  }
+
   private validCodeEntry(): boolean {
     if (this.emailEditPending) return false;
     // A tap or a keyboard submit may precede the next timer tick.

@@ -1005,6 +1005,70 @@ describe('Login code production template and lifecycle', () => {
     await login;
   });
 
+  function pasteCode(input: HTMLInputElement, text: string) {
+    const event = new Event('paste', { bubbles: true, cancelable: true });
+    Object.defineProperty(event, 'clipboardData', {
+      value: { getData: (format: string) => format === 'text/plain' ? text : '' },
+    });
+    input.dispatchEvent(event);
+    return event;
+  }
+
+  it.each([
+    ['', ' 012345'], ['111111', ' 012345 '], ['', '012345 '], ['1234', '\t01234\n'], ['', ' 0123 '],
+  ])('pastes a whole email code before maxlength truncation (%j, %j)', async (previous, text) => {
+    const f = await render();
+    const input = f.element.querySelector<HTMLInputElement>('input[name=code]')!;
+    if (previous) f.enter('code', previous);
+    await f.settle();
+    input.select();
+    const changed = vi.fn();
+    input.addEventListener('input', changed);
+    expect(pasteCode(input, text).defaultPrevented).toBe(true);
+    await f.settle();
+    expect(changed).toHaveBeenCalledOnce();
+    expect(input.value).toBe(text.trim());
+    expect(f.page.code).toBe(text.trim());
+    expect(f.notice.showLoading).not.toHaveBeenCalled();
+    f.http.verify();
+  });
+
+  it.each(['phone', 'partial', 'readonly', 'plain', 'short', 'long'])(
+    'leaves other code pastes to the native input (%s)', async action => {
+      const f = await render(action === 'phone' ? 'China' : 'Global');
+      const input = f.element.querySelector<HTMLInputElement>('input[name=code]')!;
+      f.enter('code', '111111');
+      await f.settle();
+      input.setSelectionRange(action === 'partial' ? 1 : 0, input.value.length);
+      if (action === 'readonly') input.readOnly = true;
+      const changed = vi.fn();
+      input.addEventListener('input', changed);
+      const text = action === 'plain' ? '012345' : action === 'short' ? ' 123 ' : action === 'long' ? ' 1234567 ' : ' 012345 ';
+      expect(pasteCode(input, text).defaultPrevented).toBe(false);
+      expect(changed).not.toHaveBeenCalled();
+      f.http.verify();
+    },
+  );
+
+  it('keeps the same expired six-digit email code blocked on full replacement with padded text', async () => {
+    const f = await render();
+    f.button.click();
+    (await f.issuedEmailRequest()).flush({ status: 200, data: { expires_in: 30 } });
+    await f.settle();
+    f.enter('code', '012345');
+    await f.settle();
+    await vi.advanceTimersByTimeAsync(31_000);
+    const input = f.element.querySelector<HTMLInputElement>('input[name=code]')!;
+    input.select();
+    expect(pasteCode(input, ' 012345 ').defaultPrevented).toBe(true);
+    await f.settle();
+    expect(f.page.code).toBe('012345');
+    expect(f.page.expiredEntry).toBe(true);
+    expect(f.element.querySelector<HTMLButtonElement>('button[type=submit]')!.disabled).toBe(true);
+    await f.page.login();
+    f.http.verify();
+  });
+
   it('keeps a padded expired code disabled, including when the expiry crosses loading', async () => {
     const f = await render();
     f.button.click();

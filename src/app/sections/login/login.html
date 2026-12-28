@@ -158,6 +158,7 @@
           <input
             type="text"
             [(ngModel)]="code"
+            (paste)="pasteEmailCode($event)"
             name="code"
             inputmode="numeric"
             autocomplete="one-time-code"
