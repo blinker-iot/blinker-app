@@ -298,7 +298,7 @@ describe('LoginPage session and cached-page boundaries', () => {
     f.auth.loginWithWechat.mockRejectedValueOnce(Error('AUTH_WECHAT_PROVIDER_FAIL'));
     await f.page.loginWithWechat();
     expect(f.page.socialPending).toBe(false);
-    expect(f.page.socialMessage).toContain('邮箱');
+    expect(f.page.socialMessage).toBe('ACCOUNT.NOTICE.wechatLoginFailed');
     expect(f.page.socialMessage).not.toContain('AUTH_WECHAT');
     await f.page.login();
     expect(f.nav.navigateRoot).toHaveBeenCalledOnce();
@@ -309,7 +309,7 @@ describe('LoginPage session and cached-page boundaries', () => {
     const f = setup();
     f.auth.loginWithWechat.mockResolvedValueOnce(false);
     await f.page.loginWithWechat();
-    expect(f.page.socialMessage).toContain('授权已取消');
+    expect(f.page.socialMessage).toBe('ACCOUNT.NOTICE.wechatLoginFailed');
     await f.page.login();
     expect(f.nav.navigateRoot).toHaveBeenCalledOnce();
     f.page.ngOnDestroy();

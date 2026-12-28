@@ -133,7 +133,20 @@ export class LoginPage implements OnDestroy {
     this.phoneNumber = value;
     this.syncCountdown();
   }
-  email: string = '';
+  private loginEmail = '';
+  private bindingDraft?: { email: string; epoch: number };
+
+  get email(): string {
+    const draft = this.bindingDraft;
+    if (!this.choosingEmail || !draft) return this.loginEmail;
+    return this.wechatNeedsBinding && draft.epoch === this.dataService.sessionEpoch ? draft.email : '';
+  }
+
+  set email(value: string) {
+    if (this.choosingEmail) this.bindingDraft = { email: value, epoch: this.dataService.sessionEpoch };
+    else this.loginEmail = value;
+  }
+
   changeEmail(value: string): void {
     if (value !== this.email) this.resetRecipientCode('email');
     this.email = value;
@@ -321,15 +334,15 @@ export class LoginPage implements OnDestroy {
     if (this.destroyed) return;
     const region = getServiceRegion();
     if (this.region !== region) {
-      this.closeEmailMenu();
+      this.endEmailBinding();
       this.region = region;
       this.phoneAvailable = region === 'China';
       this.registrationAgreed = false;
-      this.clearCodeHint();
       this.selectedMethod = this.phoneAvailable ? 'phone' : 'email';
-      this.phone = this.email = this.code = '';
-      this.choosingEmail = false;
+      this.phone = this.email = '';
       this.cooldowns.clear();
+    } else if (this.bindingDraft && (!this.wechatNeedsBinding || this.bindingDraft.epoch !== this.dataService.sessionEpoch)) {
+      this.endEmailBinding();
     }
     if (!this.pageVisible) {
       this.pageVisible = true;
@@ -451,12 +464,11 @@ export class LoginPage implements OnDestroy {
   private showExpiryIfNeeded(): void {
     if (!this.canPresent || !this.dataService.takeSessionExpiryNotice()) return;
     this.cancelCodePreparation();
-    this.closeEmailMenu();
+    this.endEmailBinding();
     this.registering = this.registrationAgreed = false;
-    this.clearCodeHint();
     this.loginStatus = 'ACCOUNT.SESSION_ENDED';
     this.cooldowns.clear();
-    this.phone = this.email = this.code = '';
+    this.phone = this.email = '';
     this.socialMessage = '';
   }
 
@@ -769,11 +781,19 @@ export class LoginPage implements OnDestroy {
   private resetBinding(): void {
     this.cancelCodePreparation();
     this.authService.cancelEmailWechatBinding();
-    this.clearCodeHint();
-    this.choosingEmail = false;
-    this.code = '';
+    this.endEmailBinding();
     this.syncCountdown();
     this.socialMessage = '';
+  }
+
+  // Back to the same choice keeps the draft. A new authorization starts from
+  // the original login address, with the existing resend cooldown intact.
+  private endEmailBinding(): void {
+    this.closeEmailMenu();
+    this.bindingDraft = undefined;
+    this.choosingEmail = false;
+    this.clearCodeHint();
+    this.code = '';
   }
 
   async completeWechatLogin(skipEmail: boolean): Promise<void> {
@@ -910,8 +930,7 @@ export class LoginPage implements OnDestroy {
         if (result !== 'success') {
           if (reportSaveFailure() || !current()) return;
           if (result === 'expired') {
-            this.choosingEmail = false;
-            this.code = '';
+            this.endEmailBinding();
             this.syncCountdown();
           }
           await this.noticeService.showToast({
@@ -937,11 +956,9 @@ export class LoginPage implements OnDestroy {
             await this.noticeService.showToast('phoneAccountReviewRequired');
           } else if (this.emailNeedsWechatBinding || this.wechatNeedsBinding) {
             this.registering = this.registrationAgreed = false;
-            this.clearCodeHint();
-            this.choosingEmail = false;
-            this.code = '';
+            this.endEmailBinding();
           } else if (provider === 'wechat') {
-            this.socialMessage = '微信登录未完成，服务可能未配置或授权已取消；可使用邮箱验证码登录。';
+            this.socialMessage = 'ACCOUNT.NOTICE.wechatLoginFailed';
           } else if (provider === 'phone') {
             await this.noticeService.showToast('phoneLoginFailed');
           } else {
@@ -953,9 +970,7 @@ export class LoginPage implements OnDestroy {
 
       if (current(true)) {
         this.registering = this.registrationAgreed = false;
-        this.clearCodeHint();
-        this.choosingEmail = false;
-        this.code = '';
+        this.endEmailBinding();
         await this.userService.getAllInfo();
         await this.dismissLogin(request);
         if (!this.visibility.active.value) await this.waitForForeground(request);
@@ -964,7 +979,7 @@ export class LoginPage implements OnDestroy {
     } catch (error) {
       if (current()) {
         if (provider === 'wechat') {
-          this.socialMessage = '微信登录暂不可用，请稍后重试或使用邮箱验证码登录。';
+          this.socialMessage = 'ACCOUNT.NOTICE.wechatLoginFailed';
         } else if (provider === 'email') {
           this.loginStatus = 'ACCOUNT.EMAIL_LOGIN_FAILED';
         } else if (provider === 'restore') {

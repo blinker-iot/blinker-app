@@ -93,7 +93,7 @@ async function render(region: ServiceRegion = 'Global') {
     for (let turn = 0; turn < 12; turn++) await Promise.resolve();
     if (!fixture.componentRef.hostView.destroyed) fixture.detectChanges();
   }
-  async function issuedEmailRequest() {
+  async function issuedEmailRequest(expectedEmail = 'offline@example.invalid') {
     await settle();
     const challenge = http.expectOne(API.AUTH.ALTCHA_CHALLENGE);
     expect(challenge.request.method).toBe('GET');
@@ -102,7 +102,7 @@ async function render(region: ServiceRegion = 'Global') {
     await settle();
     const request = http.expectOne(API.AUTH.EMAIL_CODE);
     expect(request.request.method).toBe('POST');
-    expect(request.request.body.email).toBe('offline@example.invalid');
+    expect(request.request.body.email).toBe(expectedEmail);
     return request;
   }
   return { fixture, page, element, button, http, notice, active, settle, issuedEmailRequest, enter };
@@ -144,6 +144,30 @@ describe('Login code production template and lifecycle', () => {
     f.http.expectNone(API.AUTH.EMAIL_CODE);
   });
 
+  it.each(['false', 'exception'])('translates the visible WeChat failure on a language change (%s)', async result => {
+    const f = await render(), tr = TestBed.inject(TranslateService);
+    const zh = '微信登录未完成，请重试或使用邮箱验证码。';
+    const en = 'WeChat sign-in failed. Try again or use an email code.';
+    tr.setTranslation('zh_cn', { ACCOUNT: { NOTICE: { wechatLoginFailed: zh } } });
+    tr.setTranslation('en', { ACCOUNT: { NOTICE: { wechatLoginFailed: en } } });
+    tr.use('zh_cn'); await f.settle();
+    vi.spyOn(Capacitor, 'isNativePlatform').mockReturnValue(true);
+    vi.spyOn(Capacitor, 'getPlatform').mockReturnValue('android');
+    vi.spyOn(Capacitor, 'isPluginAvailable').mockReturnValue(true);
+    const authorize = vi.spyOn(TestBed.inject(AuthService), 'loginWithWechat');
+    if (result === 'exception') authorize.mockRejectedValue(new Error('fixture failure'));
+    else authorize.mockResolvedValue(false);
+    const login = vi.spyOn(f.page, 'loginWithWechat');
+    f.element.querySelector<HTMLButtonElement>('.wechat-btn')!.click();
+    await login.mock.results[0].value;
+    await f.settle();
+    const status = () => f.element.querySelector('.social-login [role="status"]')?.textContent?.trim();
+    expect(status()).toBe(zh);
+    tr.use('en'); await f.settle();
+    expect(status()).toBe(en);
+    expect(authorize).toHaveBeenCalledOnce();
+  });
+
   async function prepareBinding(step: 'bindWechat' | 'skipEmail' | 'bindEmail') {
     TestBed.configureTestingModule({ providers: [
       { provide: HTTP_INTERCEPTORS, useClass: ServerInterceptor, multi: true },
@@ -151,10 +175,10 @@ describe('Login code production template and lifecycle', () => {
     const f = await render(), auth = TestBed.inject(AuthService);
     vi.spyOn(Capacitor, 'isNativePlatform').mockReturnValue(true);
     vi.spyOn(Capacitor, 'getPlatform').mockReturnValue('android');
-    const authorize = async () => {
+    const authorize = async (loginId = 'fixture-login') => {
       await f.settle();
       f.http.expectOne(API.AUTH.WECHAT_MOBILE_START).flush({ status: 200, data: {
-        login_id: 'fixture-login', app_id: 'fixture-app', state: 'fixture-state',
+        login_id: loginId, app_id: 'fixture-app', state: 'fixture-state',
         scope: 'snsapi_userinfo', expires_in: 300,
       } });
       await f.settle();
@@ -189,6 +213,85 @@ describe('Login code production template and lifecycle', () => {
     }
     return { f, auth, authorize };
   }
+
+  it('keeps the draft on the same WeChat choice but not after cancellation and a new authorization', async () => {
+    const { f, auth, authorize } = await prepareBinding('bindEmail');
+    const email = () => f.element.querySelector<HTMLInputElement>('input[name=email]')!.value;
+    const click = async (selector: string) => {
+      f.element.querySelector<HTMLButtonElement>(selector)!.click();
+      await f.settle();
+    };
+    const draft = 'first-binding@example.invalid';
+    f.enter('email', draft);
+    await f.settle();
+    f.element.querySelector<HTMLButtonElement>('.send-code-btn')!.click();
+    (await f.issuedEmailRequest(draft)).flush({ status: 200, data: { expires_in: 300 } });
+    await f.settle();
+    f.enter('code', '012345');
+    await click('form .back-to-email-btn');
+    expect(auth.wechatNeedsBinding).toBe(true);
+    await click('.email-choice .login-btn');
+    expect(email()).toBe(draft);
+    expect(f.page.code).toBe('');
+    expect(f.page.codeHint).toBe('ACCOUNT.VERIFY_CODE');
+    expect(f.page.countdown).toBeGreaterThan(0);
+    await click('form .back-to-email-btn');
+    await click('.email-choice .back-to-email-btn');
+    expect(auth.wechatNeedsBinding).toBe(false);
+    expect(email()).toBe('offline@example.invalid');
+
+    const login = f.page.loginWithWechat();
+    await authorize('fixture-login-b');
+    f.http.expectOne(API.AUTH.WECHAT_MOBILE_LOGIN).flush({ errorCode: 'AUTH_WECHAT_NOT_BOUND' },
+      { status: 409, statusText: 'Conflict' });
+    await login;
+    await f.settle();
+    await click('.email-choice .login-btn');
+    expect(email()).toBe('offline@example.invalid');
+    expect(f.page.code).toBe('');
+    expect(f.page.countdown).toBeGreaterThan(0);
+    f.http.verify();
+  });
+
+  it.each(['expired', 'conflict', 'bound', 'skipped'])(
+    'keeps the edited binding address only for a retryable WeChat result (%s)', async outcome => {
+      const { f, auth } = await prepareBinding('bindEmail');
+      const draft = 'binding-only@example.invalid';
+      f.enter('email', draft);
+      await f.settle();
+      f.element.querySelector<HTMLButtonElement>('.send-code-btn')!.click();
+      (await f.issuedEmailRequest(draft)).flush({ status: 200, data: { expires_in: 600 } });
+      await f.settle();
+      f.enter('code', '012345');
+      if (outcome === 'expired') vi.setSystemTime(Date.now() + 301_000);
+      if (outcome === 'skipped') f.page.chooseEmailBinding(false);
+      const completion = f.page.completeWechatLogin(outcome === 'skipped');
+      await f.settle();
+      if (outcome === 'expired') {
+        f.http.expectNone(API.AUTH.WECHAT_MOBILE_COMPLETE);
+      } else {
+        const request = f.http.expectOne(API.AUTH.WECHAT_MOBILE_COMPLETE);
+        if (outcome === 'skipped') expect(request.request.body.email).toBeUndefined();
+        else expect(request.request.body.email).toBe(draft);
+        if (outcome === 'conflict') {
+          request.flush({ errorCode: 'AUTH_EMAIL_ALREADY_USED' }, { status: 409, statusText: 'Conflict' });
+        } else {
+          request.flush({ status: 200, data: { access_token: 'fixture-access', refresh_token: 'fixture-refresh' } });
+        }
+      }
+      await completion;
+      await f.settle();
+      const retry = outcome === 'conflict';
+      expect(auth.wechatNeedsBinding).toBe(retry);
+      expect(f.page.choosingEmail).toBe(retry);
+      expect(f.page.email).toBe(retry ? draft : 'offline@example.invalid');
+      if (!retry) {
+        expect(f.page.code).toBe('');
+        expect(f.page.codeHint).toBe('ACCOUNT.VERIFY_CODE');
+      }
+      f.http.verify();
+    },
+  );
 
   async function startBinding(step: 'bindWechat' | 'skipEmail' | 'bindEmail') {
     const { f, auth, authorize } = await prepareBinding(step);
