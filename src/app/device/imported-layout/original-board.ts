@@ -22,19 +22,28 @@ export function monitorText(cells: readonly Cell[], endpoints: readonly DeviceUi
     if (seen.has(key)) skip.add(key);
     seen.add(key);
   }
-  const lines: string[] = [];
-  let length = 0;
+  // Give the single eligible debug snapshot priority before applying the display limit.
+  const visible: DeviceUiEndpoint[] = [];
   for (const field of endpoints) {
-    const { key, value } = field;
+    const { key } = field;
     if (!key || skip.has(key) || !field.readable || field.writable || field.role !== 'property') continue;
+    if (key === 'debug') visible.unshift(field);
+    else visible.push(field);
+  }
+  const lines: string[] = [];
+  let remaining = 4096;
+  for (const { key, value } of visible) {
     if (!(typeof value === 'string' || typeof value === 'boolean' || typeof value === 'bigint'
       || (typeof value === 'number' && Number.isFinite(value)))) continue;
     const raw = typeof value === 'string' ? JSON.stringify(value) : String(value);
     const line = key === 'debug' && typeof value === 'string' ? value : '{' + JSON.stringify(key) + ':' + raw + '}';
-    if (length + line.length > 4096) { lines.push('…'); break; }
-    if (key === 'debug') lines.unshift(line);
-    else lines.push(line);
-    length += line.length + 1;
+    if (lines.length) remaining--; // newline inserted by join
+    if (line.length > remaining) {
+      if (remaining > 0) lines.push('…');
+      break;
+    }
+    lines.push(line);
+    remaining -= line.length;
   }
   return lines.join('\n');
 }
