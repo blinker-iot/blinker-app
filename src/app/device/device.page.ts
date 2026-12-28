@@ -267,12 +267,37 @@ export class DevicePage implements OnInit, OnDestroy {
       // mode only, leaving the previous independent preference untouched.
       this.themeSaved = this.themeLink.selectDevice(theme)
         && (!this.originalThemeAvailable || !!panel.selectModernTheme?.(false));
+    } else if (panel?.originalThemeSelected) {
+      this.themeSaved = this.switchFromOriginal(panel, theme);
+      if (this.themeSaved) this.selectedDeviceTheme = theme;
     } else {
       const modeSaved = this.originalThemeAvailable ? panel?.selectModernTheme?.(false) ?? false : true;
       this.selectedDeviceTheme = theme;
       this.themeSaved = saveDeviceTheme(this.id, theme) && modeSaved;
     }
     this.deviceComponentRef?.changeDetectorRef.detectChanges();
+  }
+
+  private switchFromOriginal(panel: LoadedDeviceComponent, theme: UiTheme): boolean {
+    if (!panel.originalThemeAvailable || !panel.selectModernTheme) return false;
+    // Keep the exact stored alias (or absence). readDeviceTheme normalizes old names.
+    const key = `blinker-device-theme:${this.id}`;
+    let previous: string | null;
+    try { previous = localStorage.getItem(key); } catch { return false; }
+
+    try {
+      // The mode switch also replaces the visible layout. Confirm the palette first.
+      const ready = previous === theme || (saveDeviceTheme(this.id, theme) && localStorage.getItem(key) === theme);
+      if (ready && panel.selectModernTheme(false)) return true;
+    } catch { /* Readback or mode change failed. Fall through to best-effort rollback. */ }
+
+    try {
+      if (previous !== theme && localStorage.getItem(key) === theme) {
+        if (previous === null) localStorage.removeItem(key);
+        else localStorage.setItem(key, previous);
+      }
+    } catch { /* Storage may still be unavailable. Keep the failure visible. */ }
+    return false;
   }
 
   private readonly subscriptions = new Subscription();

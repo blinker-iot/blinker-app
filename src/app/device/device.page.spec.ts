@@ -205,6 +205,50 @@ describe('DevicePage component switching', () => {
     expect(createComponent).toHaveBeenCalledTimes(1);
   });
 
+  it.each(['palette', 'ignored palette', 'mode', 'rollback'])(
+    'keeps the independent original view on %s failure and accepts a later retry', failure => {
+      const panel = Object.assign(replayFixture(), { canLinkHomeTheme: true, originalThemeSelected: true });
+      const link = { enabled: () => false, selectDevice: vi.fn() };
+      Object.assign(page, { themeLink: link, selectedDeviceTheme: 'natural' });
+      let retry = false;
+      const switchMode = vi.fn(() => {
+        if (!retry && (failure === 'mode' || failure === 'rollback')) return false;
+        panel.originalThemeSelected = false;
+        return true;
+      });
+      Object.assign(panel, { selectModernTheme: switchMode });
+
+      const key = 'blinker-device-theme:device-1', previous = localStorage.getItem(key);
+      localStorage.setItem(key, 'warm'); // A legacy alias of natural must survive a rollback verbatim.
+      const set = localStorage.setItem.bind(localStorage);
+      const write = vi.spyOn(localStorage, 'setItem').mockImplementation((k, value) => {
+        if (!retry && k === key) {
+          if (failure === 'ignored palette') return;
+          if (failure === 'palette' || (failure === 'rollback' && value === 'warm')) throw new Error('quota');
+        }
+        set(k, value);
+      });
+      try {
+        page.selectDeviceTheme('dark');
+        expect(page.themeSaved).toBe(false);
+        expect(page.originalThemeSelected).toBe(true);
+        expect(page.selectedDeviceTheme).toBe('natural');
+        expect(switchMode).toHaveBeenCalledTimes(failure.includes('palette') ? 0 : 1);
+        expect(localStorage.getItem(key)).toBe(failure === 'rollback' ? 'dark' : 'warm');
+        retry = true;
+        page.selectDeviceTheme('dark');
+        expect(page.themeSaved).toBe(true);
+        expect(page.originalThemeSelected).toBe(false);
+        expect(page.selectedDeviceTheme).toBe('dark');
+        expect(localStorage.getItem(key)).toBe('dark');
+        expect(link.selectDevice).not.toHaveBeenCalled();
+      } finally {
+        write.mockRestore();
+        if (previous === null) localStorage.removeItem(key);
+        else localStorage.setItem(key, previous);
+      }
+    });
+
   it('links the explicit palette once without replacing a saved independent choice or moving on a failed save', () => {
     const panel = Object.assign(replayFixture(), { canLinkHomeTheme: true, selectModernTheme: vi.fn(() => true) });
     const link = { enabled: () => true, selectDevice: vi.fn().mockReturnValueOnce(false).mockReturnValue(true) };
