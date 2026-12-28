@@ -8,7 +8,9 @@ import type { MdnsService, MdnsWatchEvent } from 'capacitor-mdns';
 import { WifiOtaPage } from './wifi-ota.page';
 const request = vi.hoisted(() => vi.fn());
 const mdns = vi.hoisted(() => ({
-  addListener: vi.fn(), watch: vi.fn(async () => undefined), unwatch: vi.fn(async () => undefined),
+  addListener: vi.fn(),
+  watch: vi.fn(async (): Promise<void> => undefined),
+  unwatch: vi.fn(async (): Promise<void> => undefined),
 }));
 vi.mock('capacitor-mdns', () => ({ Mdns: mdns }));
 vi.mock('@capacitor/core', async importOriginal =>
@@ -65,6 +67,16 @@ describe('HTTP OTA upload lifecycle', () => {
   describe('mDNS selection', () => {
     let page: WifiOtaPage;
     let emit: (event: MdnsWatchEvent) => void;
+    const subscriptions = new Set<{ discover?: typeof emit }>();
+    const publish = (event: MdnsWatchEvent) => {
+      for (const subscription of subscriptions) subscription.discover?.(event);
+    };
+    function gate() {
+      let release!: () => void;
+      const pending = new Promise<void>(resolve => { release = resolve; });
+      return { pending, release };
+    }
+    const nextTurn = () => new Promise<void>(resolve => setTimeout(resolve, 0));
     const a: MdnsService = {
       name: 'A', type: '_arduino._tcp.', domain: 'local.', port: 65280, hostname: 'a.local.',
       ipv4Addresses: ['192.168.1.31'], ipv6Addresses: [], txtRecord: { user: 'user-a', pass: 'pass-a' },
@@ -75,9 +87,14 @@ describe('HTTP OTA upload lifecycle', () => {
       page = fixture().page;
       Object.defineProperty(page, 'isNative', { value: true });
       request.mockReset().mockRejectedValue(new Error('unexpected HTTP'));
-      mdns.addListener.mockImplementation(async (event, listener) => {
+      subscriptions.clear();
+      mdns.watch.mockClear();
+      mdns.unwatch.mockClear();
+      mdns.addListener.mockClear().mockImplementation(async (event, listener) => {
         if (event === 'discover') emit = listener;
-        return { remove: async () => undefined };
+        const subscription = { discover: event === 'discover' ? listener : undefined };
+        subscriptions.add(subscription);
+        return { remove: async () => { subscriptions.delete(subscription); } };
       });
       await page.startDiscovery();
       emit({ action: 'resolved', service: a });
@@ -177,6 +194,129 @@ describe('HTTP OTA upload lifecycle', () => {
       expect(page.canUpload).toBe(true);
       expect(page.targets).toHaveLength(1);
     });
+
+    it('keeps the new port live when a stop and rescan overlap a delayed unwatch', async () => {
+      const oldClose = gate();
+      const newOpen = gate();
+      mdns.unwatch.mockImplementationOnce(() => oldClose.pending);
+      mdns.watch.mockImplementationOnce(() => newOpen.pending);
+      const stopping = page.toggleDiscovery();
+      const restarting = page.toggleDiscovery();
+      await nextTurn(); // Drain the JS registration steps while native unwatch is held.
+      const registrationsBeforeClose = mdns.addListener.mock.calls.length;
+      const old = { ...a, port: 8080 };
+      publish({ action: 'resolved', service: old });
+      oldClose.release();
+      await stopping;
+      newOpen.release();
+      await restarting;
+
+      publish({ action: 'removed', service: old });
+      publish({ action: 'resolved', service: { ...a, port: 8090 } });
+      expect(page.targets.map(target => target.port)).toEqual([8090]);
+      expect(registrationsBeforeClose).toBe(2);
+      expect(subscriptions.size).toBe(2);
+      expect(page.isScanning).toBe(true);
+      await expectReselection();
+      page.selectTarget(page.targets[0]);
+      expect(page.port).toBe(8090);
+      expect(page.canUpload).toBe(true);
+      await page.stopDiscovery();
+      expect(subscriptions.size).toBe(0);
+      expect(mdns.unwatch).toHaveBeenCalledTimes(2);
+    });
+
+    it('retires a late watch before its successor registers and preserves the hand-entered draft', async () => {
+      const entered = gate();
+      const oldOpen = gate();
+      mdns.watch.mockImplementationOnce(() => { entered.release(); return oldOpen.pending; });
+      const opening = page.startDiscovery();
+      await entered.pending;
+      const stopping = page.toggleDiscovery();
+      page.host = 'manual.invalid';
+      page.connectionEdited(true);
+      page.username = 'manual-user';
+      page.password = 'manual-pass';
+      const restarting = page.toggleDiscovery();
+      await nextTurn();
+      const watchesBeforeRelease = mdns.watch.mock.calls.length;
+      oldOpen.release();
+      await Promise.all([opening, stopping, restarting]);
+      publish({ action: 'resolved', service: { ...a, port: 8090 } });
+      expect(page.targets.map(target => target.port)).toEqual([8090]);
+      expect(watchesBeforeRelease).toBe(2);
+      expect(mdns.watch).toHaveBeenCalledTimes(3);
+      expect(mdns.unwatch).toHaveBeenCalledTimes(2);
+      expect(subscriptions.size).toBe(2);
+      expect(page.host).toBe('manual.invalid');
+      expect(page.username).toBe('manual-user');
+      expect(page.password).toBe('manual-pass');
+      expect(page.selectedTargetId).toBe('');
+      expect(request).not.toHaveBeenCalled();
+    });
+
+    for (const destroyFirst of [true, false]) {
+      const order = destroyFirst ? 'after destroying a page with a pending watch' : 'before the previous page is destroyed';
+      it(`keeps the shared native watch alive when opening another page ${order}`, async () => {
+        await page.stopDiscovery(false);
+        const successor = fixture().page;
+        Object.defineProperty(successor, 'isNative', { value: true });
+        const entered = gate();
+        const firstReply = gate();
+        // The plugin replaces a single type/domain watch. Unwatch removes
+        // whichever one is live, regardless of the calling page.
+        let live = false;
+        mdns.watch.mockImplementationOnce(async () => {
+          live = true;
+          entered.release();
+          await firstReply.pending;
+        }).mockImplementationOnce(async () => { live = true; });
+        mdns.unwatch.mockImplementationOnce(async () => { live = false; });
+
+        try {
+          const first = page.startDiscovery();
+          await entered.pending;
+          const stale = emit;
+          if (destroyFirst) {
+            page.ngOnDestroy();
+          } else {
+            firstReply.release();
+            await first;
+            publish({ action: 'resolved', service: { ...a, port: 8080 } });
+            page.selectTarget(page.targets[0]);
+            expect(page.canUpload).toBe(true);
+          }
+
+          const second = successor.startDiscovery();
+          if (destroyFirst) {
+            await nextTurn();
+            firstReply.release();
+          } else {
+            await second;
+            expect(page.isScanning).toBe(false);
+            expect(page.selectedTargetId).toBe('');
+            expect(page.canUpload).toBe(false);
+            page.ngOnDestroy();
+          }
+          await Promise.all([first, second, page.stopDiscovery(false)]);
+          if (live) publish({ action: 'resolved', service: { ...a, port: 8090 } });
+          expect(successor.targets.map(target => target.port)).toEqual([8090]);
+          successor.selectTarget(successor.targets[0]);
+          stale({ action: 'removed', service: a });
+          expect(page.isScanning).toBe(false);
+          expect(successor.isScanning).toBe(true);
+          expect(subscriptions.size).toBe(2);
+          expect(successor.port).toBe(8090);
+          expect(successor.canUpload).toBe(true);
+          expect(request).not.toHaveBeenCalled();
+        } finally {
+          firstReply.release();
+          await successor.stopDiscovery(false);
+        }
+        expect(subscriptions.size).toBe(0);
+        expect(mdns.unwatch).toHaveBeenCalledTimes(3);
+      });
+    }
 
     it('keeps unrelated discoveries and an explicitly entered host independent', async () => {
       const other = { ...b, ipv4Addresses: ['192.168.1.32'] };
