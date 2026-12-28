@@ -1,6 +1,7 @@
 import { Capacitor } from '@capacitor/core';
 import { installedBetaApp } from '../../core/services/app-version-label';
 import { emailSuggestions } from './email-suggestions';
+import { CodeMethod, LoginPreferences, validLoginRecipient } from './login-preferences';
 import { wechatAvailability } from './social-login-availability';
 import { returnAfterLogin } from '../../core/services/login-return';
 import { ActivatedRoute } from '@angular/router';
@@ -33,11 +34,10 @@ import { captureAuthSessionScope, getAuthSessionBinding, isAuthSessionScopeCurre
 import { GatewayHttpError } from '../../core/model/response.model';
 import { profileRetryWindow } from '../../core/injectable/server.interceptor';
 import { CONFIG } from 'src/app/configs/app.config';
-import { getServiceRegion } from 'src/app/configs/service-region.config';
 import { DocPage } from 'src/app/core/pages/doc/doc.page';
 import { NoticeService } from 'src/app/core/services/notice.service';
 import { FormsModule } from '@angular/forms';
-import { TranslatePipe } from '@ngx-translate/core';
+import { TranslatePipe, TranslateService } from '@ngx-translate/core';
 import { DataService } from 'src/app/core/services/data.service';
 import { DeviceV2ShareInvitationService } from 'src/app/core/services/device-v2-share-invitation.service';
 import { AppVisibilityService } from 'src/app/core/services/app-visibility.service';
@@ -46,7 +46,11 @@ const CODE_COOLDOWN_MS = 60_000;
 // The SMS template in docs/blinker-phone-login-plan.md specifies five minutes.
 // Older email responses contain no duration. Do not infer it from the cooldown.
 const SMS_VALIDITY_SECONDS = 300;
-type CodeMethod = 'phone' | 'email';
+const rememberLabels: Record<string, string> = {
+  zh_cn: '记住账号', zh_hk: '記住帳號', en: 'Remember account', ar: 'تذكّر الحساب',
+  de: 'Konto merken', es: 'Recordar cuenta', fr: 'Mémoriser le compte', ja: 'アカウントを記憶',
+  ko: '계정 기억하기', pt: 'Lembrar conta', ru: 'Запомнить аккаунт',
+};
 
 function isKeyboardInput(target: EventTarget | null): target is HTMLInputElement {
   return target instanceof HTMLInputElement && ['tel', 'email', 'text'].includes(target.type);
@@ -123,23 +127,66 @@ export class LoginPage implements OnDestroy {
   get codeDuration(): number { return this.codeHints[this.method]?.duration ?? 0; }
   get codeHint(): string { return this.codeHints[this.method]?.label ?? 'ACCOUNT.VERIFY_CODE'; }
 
-  private region = getServiceRegion();
-  phoneAvailable = this.region === 'China';
-  private selectedMethod: CodeMethod = this.phoneAvailable ? 'phone' : 'email';
+  private preferences = new LoginPreferences();
+  private formEpoch?: number;
+  get phoneAvailable(): boolean { return this.preferences.phoneAvailable; }
+  private selectedMethod = this.preferences.method;
   get method(): CodeMethod { return this.choosingEmail ? 'email' : this.selectedMethod; }
-  private phoneNumber = '';
+  private phoneNumber = this.preferences.recipient('phone');
   get phone(): string { return this.phoneNumber; }
   set phone(value: string) {
     if (value !== this.phoneNumber) this.resetRecipientCode('phone');
     this.phoneNumber = value;
     this.syncCountdown();
   }
-  private loginEmail = '';
+  private loginEmail = this.preferences.recipient('email');
+  private remembered = { phone: !!this.phoneNumber, email: !!this.loginEmail };
+  private loginDraft?: { method: CodeMethod; phone: string; email: string };
   private bindingDraft?: { email: string; epoch: number };
+
+  get rememberAccountLabel(): string {
+    return rememberLabels[this.translate?.getCurrentLang() || 'zh_cn'] ?? rememberLabels['en'];
+  }
+
+  get rememberAccount(): boolean {
+    return this.remembered[this.method] || this.preferences.removalPending(this.method);
+  }
+
+  get forgetWarning(): string {
+    if (!this.ordinaryLogin || !this.preferences.removalPending(this.method)) return '';
+    const language = this.translate?.getCurrentLang() || 'zh_cn';
+    if (language === 'zh_cn') return '未能清除本机账号，重启后仍可能显示。请再次取消勾选。';
+    if (language === 'zh_hk') return '未能清除本機帳號，重新啟動後仍可能顯示。請再次取消勾選。';
+    return 'Could not clear the saved account. It may reappear after restart. Uncheck again to retry.';
+  }
+
+  private get ordinaryLogin(): boolean {
+    return !this.registering && !this.choosingEmail && !this.wechatNeedsBinding && !this.emailNeedsWechatBinding;
+  }
+
+  setRememberAccount(enabled: boolean): void {
+    if (!this.canPresent || !this.ordinaryLogin) return;
+    this.remembered[this.method] = enabled;
+    if (enabled) this.rememberRecipient(this.method);
+    else this.preferences.forget(this.method);
+  }
+
+  private rememberRecipient(method: CodeMethod): void {
+    if (!this.canPresent || !this.ordinaryLogin || this.method !== method || !this.remembered[method]) return;
+    if (method === 'email' && this.emailEditPending) return;
+    this.preferences.remember(method, method === 'phone' ? this.phone : this.loginEmail);
+  }
+
+  changePhone(value: string): void {
+    this.phone = value;
+    this.rememberRecipient('phone');
+  }
 
   get email(): string {
     const draft = this.bindingDraft;
-    if (!this.choosingEmail || !draft) return this.loginEmail;
+    if (!this.choosingEmail) return this.loginEmail;
+    // The saved sign-in account is not consent to bind that address to WeChat.
+    if (!draft) return this.rememberAccount ? '' : this.loginEmail;
     return this.wechatNeedsBinding && draft.epoch === this.dataService.sessionEpoch ? draft.email : '';
   }
 
@@ -151,6 +198,7 @@ export class LoginPage implements OnDestroy {
   changeEmail(value: string): void {
     if (value !== this.email) this.resetRecipientCode('email');
     this.email = value;
+    this.rememberRecipient('email');
     this.syncCountdown();
   }
 
@@ -177,7 +225,7 @@ export class LoginPage implements OnDestroy {
   finishEmailComposition(value: string): void {
     if (!this.emailComposing || !this.canPresent || this.method !== 'email') return this.closeEmailMenu();
     this.emailComposing = false;
-    if (value !== this.email) this.changeEmail(value);
+    this.changeEmail(value);
     this.suggestEmail();
   }
 
@@ -197,7 +245,9 @@ export class LoginPage implements OnDestroy {
   }
 
   selectEmail(address: string): void {
-    if (this.emailComposing || this.codeBusy || !this.emailOptions.includes(address)) return;
+    if (this.emailEditPending || this.codeBusy || !this.emailOptions.includes(address)) return;
+    // Commit an explicit suffix choice before checking for uncommitted IME text.
+    if (this.emailField) this.emailField.nativeElement.value = address;
     this.changeEmail(address);
     this.closeEmailMenu();
   }
@@ -305,6 +355,7 @@ export class LoginPage implements OnDestroy {
     private readonly cd: ChangeDetectorRef,
     private readonly visibility: AppVisibilityService,
     private readonly platform?: Platform,
+    private readonly translate?: TranslateService,
   ) {
     void this.loadGithubReturnName();
     this.visibilitySubscription = visibility.active.subscribe(active => {
@@ -331,20 +382,29 @@ export class LoginPage implements OnDestroy {
     this.cd.markForCheck();
   }
 
+  private restoreLoginForm(): void {
+    this.endEmailBinding();
+    this.registering = this.registrationAgreed = false;
+    this.loginDraft = undefined;
+    this.preferences = new LoginPreferences();
+    this.selectedMethod = this.preferences.method;
+    this.phoneNumber = this.preferences.recipient('phone');
+    this.loginEmail = this.preferences.recipient('email');
+    this.remembered = { phone: !!this.phoneNumber, email: !!this.loginEmail };
+    this.cooldowns.clear();
+    this.socialMessage = '';
+  }
+
   ionViewWillEnter(): void {
     if (this.destroyed) return;
-    const region = getServiceRegion();
-    if (this.region !== region) {
-      this.endEmailBinding();
-      this.region = region;
-      this.phoneAvailable = region === 'China';
-      this.registrationAgreed = false;
-      this.selectedMethod = this.phoneAvailable ? 'phone' : 'email';
-      this.phone = this.email = '';
-      this.cooldowns.clear();
+    const epoch = this.dataService.sessionEpoch;
+    if (!isAuthSessionScopeCurrent(this.preferences.scope)
+      || (!this.pageVisible && this.formEpoch !== undefined && this.formEpoch !== epoch)) {
+      this.restoreLoginForm();
     } else if (this.bindingDraft && (!this.wechatNeedsBinding || this.bindingDraft.epoch !== this.dataService.sessionEpoch)) {
       this.endEmailBinding();
     }
+    this.formEpoch = epoch;
     if (!this.pageVisible) {
       this.pageVisible = true;
       this.loginStatus = '';
@@ -461,12 +521,10 @@ export class LoginPage implements OnDestroy {
   private showExpiryIfNeeded(): void {
     if (!this.canPresent || !this.dataService.takeSessionExpiryNotice()) return;
     this.cancelCodePreparation();
-    this.endEmailBinding();
-    this.registering = this.registrationAgreed = false;
+    this.restoreLoginForm();
+    this.formEpoch = this.dataService.sessionEpoch;
     this.loginStatus = 'ACCOUNT.SESSION_ENDED';
-    this.cooldowns.clear();
-    this.phone = this.email = '';
-    this.socialMessage = '';
+    this.syncCountdown();
   }
 
   ionViewWillLeave(): void {
@@ -506,6 +564,13 @@ export class LoginPage implements OnDestroy {
     this.cancelCodePreparation();
     this.closeEmailMenu();
     this.resetModeKeyboard();
+    if (active) {
+      this.loginDraft = { method: this.selectedMethod, phone: this.phone, email: this.loginEmail };
+      if (this.remembered.phone) this.phone = '';
+      if (this.remembered.email) this.changeEmail('');
+    } else {
+      this.restoreLoginDraft();
+    }
     this.registering = active;
     this.registrationAgreed = false;
     this.socialMessage = '';
@@ -514,12 +579,21 @@ export class LoginPage implements OnDestroy {
     this.syncCountdown();
   }
 
+  private restoreLoginDraft(): void {
+    if (!this.loginDraft) return;
+    this.selectedMethod = this.loginDraft.method;
+    this.phone = this.loginDraft.phone;
+    this.changeEmail(this.loginDraft.email);
+    this.loginDraft = undefined;
+  }
+
   selectMethod(method: CodeMethod): void {
     if (this.codeBusy || !this.phoneAvailable || this.wechatNeedsBinding || this.method === method) return;
     this.cancelCodePreparation();
     this.closeEmailMenu();
     this.resetModeKeyboard();
     this.selectedMethod = method;
+    if (this.ordinaryLogin) this.preferences.select(method);
     this.socialMessage = '';
     if (this.loginStatus === 'ACCOUNT.EMAIL_LOGIN_FAILED') this.loginStatus = '';
     this.code = '';
@@ -529,7 +603,7 @@ export class LoginPage implements OnDestroy {
   private validRecipient(): boolean {
     if (this.emailEditPending) return false;
     const sms = this.method === 'phone';
-    if (sms ? /^1[3-9]\d{9}$/.test(this.phone) : /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(this.email)) return true;
+    if (validLoginRecipient(this.method, sms ? this.phone : this.email)) return true;
     void this.noticeService.showToast(sms ? 'needValidPhone' : 'needValidEmail');
     return false;
   }
@@ -980,6 +1054,7 @@ export class LoginPage implements OnDestroy {
           if (result === 'review_required') {
             await this.noticeService.showToast('phoneAccountReviewRequired');
           } else if (this.emailNeedsWechatBinding || this.wechatNeedsBinding) {
+            this.restoreLoginDraft();
             this.registering = this.registrationAgreed = false;
             this.endEmailBinding();
           } else if (provider === 'wechat') {

@@ -48,7 +48,7 @@ vi.mock('altcha-lib/v1', () => ({
 // Real LoginPage template and AuthService; every HTTP request stays in the
 // Angular testing backend. Manual detectChanges verifies the template contract,
 // not Android/NgZone/Ionic cached-route behavior or actual email delivery.
-async function render(region: ServiceRegion = 'Global') {
+async function render(region: ServiceRegion = 'Global', seedEmail = true) {
   setServiceRegion(region);
   const active = new BehaviorSubject(true);
   const notice = {
@@ -80,7 +80,7 @@ async function render(region: ServiceRegion = 'Global') {
     input.value = value;
     input.dispatchEvent(new Event('input', { bubbles: true }));
   }
-  if (region === 'Global') enter('email', 'offline@example.invalid');
+  if (region === 'Global' && seedEmail) enter('email', 'offline@example.invalid');
   fixture.detectChanges(); await fixture.whenStable();
   const button = element.querySelector<HTMLButtonElement>('.send-code-btn')!;
   const http = TestBed.inject(HttpTestingController);
@@ -119,6 +119,248 @@ describe('Login code production template and lifecycle', () => {
       if (vi.isFakeTimers()) vi.clearAllTimers();
       vi.useRealTimers(); vi.restoreAllMocks();
     }
+  });
+
+  describe('local login preferences', () => {
+    const box = (element: HTMLElement) =>
+      element.querySelector<HTMLInputElement>('.login-actions .remember-account input[type=checkbox]')!;
+    const stored = () => Array.from({ length: localStorage.length }, (_, i) => localStorage.key(i))
+      .filter(key => key?.startsWith('blinker.login.v1:')).map(key => localStorage.getItem(key));
+
+    async function reopen(fixture: { destroy(): void }) {
+      fixture.destroy();
+      const next = TestBed.createComponent(LoginPage);
+      next.componentInstance.ionViewWillEnter();
+      next.detectChanges();
+      for (let turn = 0; turn < 12; turn++) await Promise.resolve();
+      next.detectChanges();
+      return { fixture: next, page: next.componentInstance, element: next.nativeElement as HTMLElement };
+    }
+
+    it('restores only the chosen method without consent, including a switch back to phone', async () => {
+      const f = await render('China');
+      expect(box(f.element).checked).toBe(false);
+      f.enter('phone', '13800000000');
+      f.element.querySelector<HTMLButtonElement>('.email-login-link')!.click();
+      await f.settle();
+      f.enter('email', 'unsaved@example.invalid');
+      f.enter('code', '012345');
+      expect(stored()).toEqual(['email']);
+      const next = await reopen(f.fixture);
+      expect(next.page.method).toBe('email');
+      expect([next.page.email, next.page.phone, next.page.code]).toEqual(['', '', '']);
+      expect(box(next.element).checked).toBe(false);
+      next.element.querySelector<HTMLButtonElement>('button[value=phone]')!.click();
+      expect(stored()).toEqual(['phone']);
+      expect((await reopen(next.fixture)).page.method).toBe('phone');
+      f.http.expectNone(() => true);
+    });
+
+    it.each(['phone', 'email'] as const)('remembers a complete %s before sending and forgets it immediately', async method => {
+      const f = await render('China');
+      if (method === 'email') {
+        f.element.querySelector<HTMLButtonElement>('.email-login-link')!.click();
+        await f.settle();
+      }
+      const account = method === 'phone' ? '13800000000' : 'remember@example.invalid';
+      f.enter(method, account);
+      f.enter('code', '012345');
+      box(f.element).click();
+      expect(stored()).toContain(account);
+      expect(stored()).not.toContain('012345');
+      f.enter(method, '1');
+      const next = await reopen(f.fixture);
+      expect(next.page.method).toBe(method);
+      expect(next.element.querySelector<HTMLInputElement>('input[name=' + method + ']')!.value).toBe(account);
+      expect(next.page.code).toBe('');
+      expect(box(next.element).checked).toBe(true);
+      box(next.element).click();
+      expect(stored()).not.toContain(account);
+      const last = await reopen(next.fixture);
+      expect(last.page.method).toBe(method);
+      expect(last.page[method]).toBe('');
+      expect(box(last.element).checked).toBe(false);
+      expect(TestBed.inject(NavController).navigateRoot).not.toHaveBeenCalled();
+      f.http.expectNone(() => true);
+    });
+
+    it('keeps consent separate per method, including subsequent edits and selecting a suffix', async () => {
+      const f = await render('China');
+      box(f.element).click();
+      f.enter('phone', '138');
+      expect(stored()).toEqual([]);
+      f.enter('phone', '13800000000');
+      f.enter('phone', '13800000001');
+      expect(stored()).toEqual(['13800000001']);
+      await f.settle();
+      f.element.querySelector<HTMLButtonElement>('.email-login-link')!.click();
+      await f.settle();
+      expect(box(f.element).checked).toBe(false);
+      box(f.element).click();
+      f.enter('email', 'suffix@');
+      await f.settle();
+      const option = f.page.emailOptions[0];
+      f.element.querySelector<HTMLButtonElement>('#email-option-0')!.click();
+      expect(stored()).toContain(option);
+      f.element.querySelector<HTMLButtonElement>('button[value=phone]')!.click();
+      await f.settle();
+      expect(box(f.element).checked).toBe(true);
+      expect(f.page.phone).toBe('13800000001');
+      box(f.element).click();
+      expect(stored()).not.toContain('13800000001');
+      expect(stored()).toContain(option);
+    });
+
+    it('labels the opt-in in the active language and leaves it off for an invalid saved recipient', async () => {
+      localStorage.setItem('blinker.login.v1:' + API.BASE_URL + ':China:phone', '1234');
+      const f = await render('China'), tr = TestBed.inject(TranslateService);
+      tr.setTranslation('zh_cn', {});
+      tr.setTranslation('en', {});
+      tr.use('zh_cn'); await f.settle();
+      expect(box(f.element).parentElement?.textContent).toContain('记住账号');
+      expect(f.page.phone).toBe('');
+      tr.use('en'); await f.settle();
+      expect(box(f.element).parentElement?.textContent).toContain('Remember account');
+      expect(box(f.element).checked).toBe(false);
+    });
+
+    it('shows a failed removal, prevents stale prefill across visits and allows an explicit retry', async () => {
+      const f = await render('China');
+      const tr = TestBed.inject(TranslateService);
+      tr.setTranslation('zh_cn', {});
+      tr.use('zh_cn');
+      f.enter('phone', '13800000000');
+      box(f.element).click();
+      await f.settle();
+      expect(stored()).toEqual(['13800000000']);
+      const remove = vi.spyOn(localStorage, 'removeItem').mockImplementationOnce(() => {
+        throw new DOMException('Unavailable', 'SecurityError');
+      });
+      box(f.element).click();
+      await f.settle();
+      expect(box(f.element).checked).toBe(true);
+      expect(f.element.querySelector('[role=alert]')?.textContent).toContain('未能清除');
+      expect(stored()).toEqual(['13800000000']);
+      remove.mockRestore();
+      const next = await reopen(f.fixture);
+      expect(next.page.phone).toBe('');
+      expect(box(next.element).checked).toBe(true);
+      expect(next.element.querySelector('[role=alert]')?.textContent).toContain('重启后仍可能显示');
+      box(next.element).click();
+      next.fixture.detectChanges();
+      expect(box(next.element).checked).toBe(false);
+      expect(next.element.querySelector('[role=alert]')).toBeNull();
+      expect(stored()).toEqual([]);
+      f.http.expectNone(() => true);
+    });
+
+    it('neither remembers nor sends a recipient beyond the 320-character email limit', async () => {
+      const f = await render();
+      const address = 'a'.repeat(308) + '@example.com';
+      expect(address.length).toBe(320);
+      f.enter('email', address);
+      box(f.element).click();
+      expect(stored()).toEqual([address]);
+      f.enter('email', 'b' + address);
+      f.button.click();
+      await f.settle();
+      expect(f.notice.showToast).toHaveBeenCalledWith('needValidEmail');
+      expect(stored()).toEqual([address]);
+      f.http.expectNone(() => true);
+    });
+
+    it('does not store an old Forms value after buffered IME blur and writes the committed address once', async () => {
+      TestBed.configureTestingModule({ providers: [{ provide: COMPOSITION_BUFFER_MODE, useValue: true }] });
+      const f = await render();
+      const input = f.element.querySelector<HTMLInputElement>('input[name=email]')!;
+      const address = 'committed@example.invalid';
+      const writes = vi.spyOn(localStorage, 'setItem');
+      const saved = () => writes.mock.calls.filter(([key]) => key.startsWith('blinker.login.v1:'));
+      input.focus();
+      input.dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true }));
+      input.value = address;
+      input.dispatchEvent(new InputEvent('input', { bubbles: true, isComposing: true }));
+      input.blur();
+      await f.settle();
+      expect(f.page.email).toBe('offline@example.invalid');
+      expect(input.value).toBe(address);
+      box(f.element).click();
+      expect(saved()).toEqual([]);
+      input.dispatchEvent(new CompositionEvent('compositionend', { bubbles: true, data: address }));
+      await f.settle();
+      expect(saved().map(([, value]) => value)).toEqual([address]);
+      expect(stored()).toEqual([address]);
+      f.http.expectNone(() => true);
+    });
+
+    it('separates registration input and method from remembered sign-in', async () => {
+      const f = await render('China');
+      f.enter('phone', '13800000000');
+      box(f.element).click();
+      const toggle = () => f.element.querySelector<HTMLButtonElement>('.registration-switch')!.click();
+      toggle();
+      await f.settle();
+      expect(box(f.element)).toBeNull();
+      expect(f.page.phone).toBe('');
+      f.enter('phone', '13800000001');
+      f.page.selectMethod('email');
+      await f.settle();
+      f.enter('email', 'register@example.invalid');
+      toggle();
+      await f.settle();
+      expect(f.page.method).toBe('phone');
+      expect(f.page.phone).toBe('13800000000');
+      expect(f.page.email).toBe('');
+      expect(stored()).toEqual(['13800000000']);
+      expect(box(f.element).checked).toBe(true);
+      f.http.expectNone(() => true);
+    });
+
+    it('does not prefill or remember the WeChat binding draft', async () => {
+      const remembered = 'remembered-only@example.invalid';
+      localStorage.setItem('blinker.login.v1:' + API.BASE_URL + ':Global:email', remembered);
+      // No simulated login input here: only the persisted preference supplies the address.
+      const { f } = await prepareBinding('bindEmail', false);
+      expect(box(f.element)).toBeNull();
+      expect(f.page.email).toBe('');
+      expect(f.element.querySelector<HTMLInputElement>('input[name=email]')!.value).toBe('');
+      f.enter('email', 'binding@example.invalid');
+      f.page.chooseEmailBinding(false);
+      f.page.cancelBinding();
+      await f.settle();
+      expect(stored()).toEqual([remembered]);
+      expect(f.page.email).toBe(remembered);
+      expect(box(f.element).checked).toBe(true);
+    });
+
+    it('restores only opted-in fields after logout and separates service regions on a cached page', async () => {
+      const f = await render('China');
+      f.enter('phone', '13800000000');
+      box(f.element).click();
+      f.enter('code', '012345');
+      f.page.ionViewWillLeave();
+      TestBed.inject(DataService).auth = null;
+      f.page.ionViewWillEnter();
+      await f.settle();
+      expect(f.page.phone).toBe('13800000000');
+      expect(f.page.code).toBe('');
+      f.page.ionViewWillLeave();
+      setServiceRegion('Global');
+      f.page.ionViewWillEnter();
+      await f.settle();
+      expect(f.page.method).toBe('email');
+      expect(f.page.phone).toBe('');
+      expect(box(f.element).checked).toBe(false);
+      f.enter('email', 'elsewhere@example.invalid');
+      f.page.ionViewWillLeave();
+      setServiceRegion('China');
+      f.page.ionViewWillEnter();
+      await f.settle();
+      expect(f.page.email).toBe('');
+      expect(f.page.phone).toBe('13800000000');
+      expect(box(f.element).checked).toBe(true);
+      f.http.expectNone(() => true);
+    });
   });
 
   it('shows a local, actionable message when the real email login rejects, then accepts a fresh retry', async () => {
@@ -168,11 +410,11 @@ describe('Login code production template and lifecycle', () => {
     expect(authorize).toHaveBeenCalledOnce();
   });
 
-  async function prepareBinding(step: 'bindWechat' | 'skipEmail' | 'bindEmail') {
+  async function prepareBinding(step: 'bindWechat' | 'skipEmail' | 'bindEmail', seedEmail = true) {
     TestBed.configureTestingModule({ providers: [
       { provide: HTTP_INTERCEPTORS, useClass: ServerInterceptor, multi: true },
     ] });
-    const f = await render(), auth = TestBed.inject(AuthService);
+    const f = await render('Global', seedEmail), auth = TestBed.inject(AuthService);
     vi.spyOn(Capacitor, 'isNativePlatform').mockReturnValue(true);
     vi.spyOn(Capacitor, 'getPlatform').mockReturnValue('android');
     const authorize = async (loginId = 'fixture-login') => {

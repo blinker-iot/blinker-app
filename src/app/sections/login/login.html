@@ -9,6 +9,13 @@
       </ion-buttons>
     }
     <ion-buttons slot="end" class="login-actions">
+      @if (!registering && !emailNeedsWechatBinding && !wechatNeedsBinding) {
+        <label class="remember-account">
+          <input #remember type="checkbox" autocomplete="off" [checked]="rememberAccount"
+            (change)="setRememberAccount(remember.checked); remember.checked = rememberAccount" />
+          {{ rememberAccountLabel }}
+        </label>
+      }
       <ion-button
         fill="clear"
         class="header-action settings-button"
@@ -98,9 +105,9 @@
           type="tel"
           name="phone"
           [ngModel]="phone"
-          (ngModelChange)="phone = $event"
+          (ngModelChange)="changePhone($event)"
           inputmode="numeric"
-          autocomplete="tel-national"
+          autocomplete="off"
           maxlength="11"
           [attr.aria-label]="'ACCOUNT.PHONENUM' | translate"
           [readOnly]="codeBusy"
@@ -193,6 +200,9 @@
           </button>
         }
       </div>
+      @if (forgetWarning; as warning) {
+        <p class="login-status" role="alert">{{ warning }}</p>
+      }
       @if (loginStatus) {
         <p class="login-status" role="status" aria-live="polite">{{ loginStatus | translate }}</p>
       }
