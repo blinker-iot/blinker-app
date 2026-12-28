@@ -253,6 +253,70 @@ describe('Login code production template and lifecycle', () => {
     f.http.verify();
   });
 
+  it.each(['click', 'challenge', 'solve'])(
+    'stops a WeChat binding code before delivery if authorization expires at %s', async phase => {
+      const { f, auth } = await prepareBinding('bindEmail');
+      const { solveChallenge } = await import('altcha-lib/v1');
+      const expire = () => vi.setSystemTime(Date.now() + 300_000);
+      f.enter('email', 'binding-only@example.invalid');
+      f.enter('code', '012345');
+      await f.settle();
+      const send = vi.spyOn(f.page, 'sendCode');
+      if (phase === 'click') expire();
+      f.element.querySelector<HTMLButtonElement>('.send-code-btn')!.click();
+      await f.settle();
+      expect(send).toHaveBeenCalledOnce();
+      if (phase === 'click') {
+        f.http.expectNone(API.AUTH.ALTCHA_CHALLENGE);
+      } else {
+        const challenge = f.http.expectOne(API.AUTH.ALTCHA_CHALLENGE);
+        let finish!: (result: { number: number; took: number }) => void;
+        if (phase === 'challenge') expire();
+        else vi.mocked(solveChallenge).mockReturnValueOnce({
+          controller: new AbortController(), promise: new Promise(resolve => { finish = resolve; }),
+        });
+        challenge.flush({ algorithm: 'SHA-256', challenge: 'challenge', maxnumber: 100,
+          salt: 'salt', signature: 'signature' });
+        await f.settle();
+        if (phase === 'solve') {
+          expect(f.page.preparingCode).toBe(true);
+          expire();
+          finish({ number: 7, took: 1 });
+          await f.settle();
+        }
+      }
+      f.http.expectNone(API.AUTH.EMAIL_CODE);
+      await send.mock.results[0].value;
+      await f.settle();
+      expect(f.notice.showToast).toHaveBeenCalledOnce();
+      expect(f.notice.showToast).toHaveBeenCalledWith('wechatAuthorizationExpired');
+      expect(auth.wechatNeedsBinding).toBe(false);
+      expect(f.page.choosingEmail).toBe(false);
+      expect(f.page.email).toBe('offline@example.invalid');
+      expect(f.page.code).toBe('');
+      expect(f.page.preparingCode).toBe(false);
+      expect(f.page.codeBusy).toBe(false);
+      expect(f.page.countdown).toBe(0);
+    },
+  );
+
+  it('keeps the cooldown when WeChat authorization expires after the delivery POST', async () => {
+    const { f } = await prepareBinding('bindEmail');
+    f.enter('email', 'binding-only@example.invalid');
+    await f.settle();
+    f.element.querySelector<HTMLButtonElement>('.send-code-btn')!.click();
+    const request = await f.issuedEmailRequest('binding-only@example.invalid');
+    vi.setSystemTime(Date.now() + 300_000);
+    request.flush({ status: 200, data: { expires_in: 180 } });
+    await f.settle();
+    expect(f.notice.showToast).toHaveBeenCalledOnce();
+    expect(f.notice.showToast).toHaveBeenCalledWith('codeSent');
+    expect(f.page.countdown).toBe(60);
+    f.page.cancelBinding();
+    expect(f.page.email).toBe('offline@example.invalid');
+    expect(f.page.countdown).toBe(60);
+  });
+
   it.each(['expired', 'conflict', 'bound', 'skipped'])(
     'keeps the edited binding address only for a retryable WeChat result (%s)', async outcome => {
       const { f, auth } = await prepareBinding('bindEmail');

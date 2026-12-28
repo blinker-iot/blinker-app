@@ -577,6 +577,7 @@ export class LoginPage implements OnDestroy {
 
     const method = this.method;
     const recipient = method === 'phone' ? this.phone : this.email;
+    const bindingCurrent = this.choosingEmail ? this.authService.captureWechatBindingCheck() : undefined;
     let validity = method === 'phone' ? SMS_VALIDITY_SECONDS : 0;
     let retryAfterSeconds = 0;
     let installationLimit = false;
@@ -594,7 +595,18 @@ export class LoginPage implements OnDestroy {
       if (!this.canPresent || !current()) return;
       const guard = {
         signal: task.signal,
-        canSend: () => current() && this.canPresent && !this.socialPending && !this.emailEditPending,
+        canSend: () => {
+          if (!current() || !this.canPresent || this.socialPending || this.emailEditPending) return false;
+          if (!bindingCurrent || bindingCurrent()) return true;
+          // Retire only this preparation. A dispatched POST still owns its response.
+          this.cancelCodePreparation();
+          if (!this.wechatNeedsBinding) {
+            this.endEmailBinding();
+            this.syncCountdown();
+            void this.noticeService.showToast('wechatAuthorizationExpired');
+          }
+          return false;
+        },
         onCodeLifetime: (seconds: number) => { validity = seconds; },
         onCodeRateLimited: (seconds: number, daily: boolean) => {
           retryAfterSeconds = seconds;

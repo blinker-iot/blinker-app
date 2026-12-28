@@ -135,6 +135,12 @@ export class AuthService {
     return this.pendingWechatBind !== null;
   }
 
+  captureWechatBindingCheck(): () => boolean {
+    // A replacement authorization must never validate an earlier code request.
+    const pending = this.pendingWechatBind;
+    return () => !!pending && this.pendingWechatBind === pending && this.getPendingWechatBind() === pending;
+  }
+
   constructor(
     private http: HttpClient,
     private dataService: DataService,
