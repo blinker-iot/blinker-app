@@ -30,8 +30,7 @@ interface LinkPreference {
   exceptions?: string[];
 }
 
-function readLink(key: string): LinkPreference {
-  const value = localStorage.getItem(key);
+function parseLink(value: string | null): LinkPreference {
   if (value === 'off' || isTheme(value)) return { theme: value };
   if (value?.startsWith('{')) {
     try {
@@ -48,7 +47,7 @@ function readLink(key: string): LinkPreference {
 function preference(data: DataService): LinkPreference | undefined {
   try {
     const key = keyFor(data);
-    return key ? readLink(key) : undefined;
+    return key ? parseLink(localStorage.getItem(key)) : undefined;
   } catch { return undefined; }
 }
 
@@ -70,20 +69,35 @@ export function linkedPanelMode(data: DataService, panelKey: string): LegacyDevi
   return (theme === 'legacy') !== opposite ? 'legacy' : 'modern';
 }
 
+function writePanelChoice(key: string, previous: string | null, value: string): boolean {
+  if (localStorage.getItem(key) !== previous) return false;
+  localStorage.setItem(key, value);
+  try {
+    return localStorage.getItem(key) === value;
+  } catch {
+    // The caller rolls the board back on failure. Undo only our own choice,
+    // including the exact exception list for a linked palette.
+    if (localStorage.getItem(key) === value) {
+      if (previous === null) localStorage.removeItem(key);
+      else localStorage.setItem(key, previous);
+    }
+    return false;
+  }
+}
+
 export function savePanelMode(data: DataService, panelKey: string, mode: LegacyDeviceTheme): boolean {
   const key = keyFor(data);
   if (!key) return false;
-  const { theme, exceptions = [] } = readLink(key);
+  const previous = localStorage.getItem(key);
+  const { theme, exceptions = [] } = parseLink(previous);
   if (!isTheme(theme)) {
-    localStorage.setItem(panelKey, mode);
-    return localStorage.getItem(panelKey) === mode;
+    return writePanelChoice(panelKey, localStorage.getItem(panelKey), mode);
   }
   const opposite = (theme === 'legacy') !== (mode === 'legacy');
   if (exceptions.includes(panelKey) === opposite) return true;
   const next = opposite ? [...exceptions, panelKey] : exceptions.filter(entry => entry !== panelKey);
   const value = next.length ? JSON.stringify({ theme, exceptions: next }) : theme;
-  localStorage.setItem(key, value);
-  return localStorage.getItem(key) === value;
+  return writePanelChoice(key, previous, value);
 }
 
 @Injectable({ providedIn: 'root' })
