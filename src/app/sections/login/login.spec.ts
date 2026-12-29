@@ -108,6 +108,13 @@ async function render(region: ServiceRegion = 'Global', seedEmail = true) {
   return { fixture, page, element, button, http, notice, active, settle, issuedEmailRequest, enter };
 }
 
+async function renderPhone() {
+  const f = await render('China');
+  f.element.querySelector<HTMLButtonElement>('.social-buttons button[value=phone]')!.click();
+  await f.settle();
+  return f;
+}
+
 describe('Login code production template and lifecycle', () => {
   afterEach(() => {
     try { TestBed.inject(HttpTestingController).verify(); }
@@ -138,7 +145,7 @@ describe('Login code production template and lifecycle', () => {
     }
 
     it('restores only the chosen method without consent, including a switch back to phone', async () => {
-      const f = await render('China');
+      const f = await renderPhone();
       expect(box(f.element).checked).toBe(false);
       f.enter('phone', '13800000000');
       f.element.querySelector<HTMLButtonElement>('.email-login-link')!.click();
@@ -157,11 +164,7 @@ describe('Login code production template and lifecycle', () => {
     });
 
     it.each(['phone', 'email'] as const)('remembers a complete %s before sending and forgets it immediately', async method => {
-      const f = await render('China');
-      if (method === 'email') {
-        f.element.querySelector<HTMLButtonElement>('.email-login-link')!.click();
-        await f.settle();
-      }
+      const f = method === 'phone' ? await renderPhone() : await render('China');
       const account = method === 'phone' ? '13800000000' : 'remember@example.invalid';
       f.enter(method, account);
       f.enter('code', '012345');
@@ -185,13 +188,13 @@ describe('Login code production template and lifecycle', () => {
     });
 
     it('keeps consent separate per method, including subsequent edits and selecting a suffix', async () => {
-      const f = await render('China');
+      const f = await renderPhone();
       box(f.element).click();
       f.enter('phone', '138');
-      expect(stored()).toEqual([]);
+      expect(stored()).toEqual(['phone']);
       f.enter('phone', '13800000000');
       f.enter('phone', '13800000001');
-      expect(stored()).toEqual(['13800000001']);
+      expect(stored().sort()).toEqual(['13800000001', 'phone']);
       await f.settle();
       f.element.querySelector<HTMLButtonElement>('.email-login-link')!.click();
       await f.settle();
@@ -213,7 +216,7 @@ describe('Login code production template and lifecycle', () => {
 
     it('labels the opt-in in the active language and leaves it off for an invalid saved recipient', async () => {
       localStorage.setItem('blinker.login.v1:' + API.BASE_URL + ':China:phone', '1234');
-      const f = await render('China'), tr = TestBed.inject(TranslateService);
+      const f = await renderPhone(), tr = TestBed.inject(TranslateService);
       tr.setTranslation('zh_cn', {});
       tr.setTranslation('en', {});
       tr.use('zh_cn'); await f.settle();
@@ -225,14 +228,14 @@ describe('Login code production template and lifecycle', () => {
     });
 
     it('shows a failed removal, prevents stale prefill across visits and allows an explicit retry', async () => {
-      const f = await render('China');
+      const f = await renderPhone();
       const tr = TestBed.inject(TranslateService);
       tr.setTranslation('zh_cn', {});
       tr.use('zh_cn');
       f.enter('phone', '13800000000');
       box(f.element).click();
       await f.settle();
-      expect(stored()).toEqual(['13800000000']);
+      expect(stored().sort()).toEqual(['13800000000', 'phone']);
       const remove = vi.spyOn(localStorage, 'removeItem').mockImplementationOnce(() => {
         throw new DOMException('Unavailable', 'SecurityError');
       });
@@ -240,7 +243,7 @@ describe('Login code production template and lifecycle', () => {
       await f.settle();
       expect(box(f.element).checked).toBe(true);
       expect(f.element.querySelector('[role=alert]')?.textContent).toContain('未能清除');
-      expect(stored()).toEqual(['13800000000']);
+      expect(stored().sort()).toEqual(['13800000000', 'phone']);
       remove.mockRestore();
       const next = await reopen(f.fixture);
       expect(next.page.phone).toBe('');
@@ -250,7 +253,7 @@ describe('Login code production template and lifecycle', () => {
       next.fixture.detectChanges();
       expect(box(next.element).checked).toBe(false);
       expect(next.element.querySelector('[role=alert]')).toBeNull();
-      expect(stored()).toEqual([]);
+      expect(stored()).toEqual(['phone']);
       f.http.expectNone(() => true);
     });
 
@@ -294,7 +297,7 @@ describe('Login code production template and lifecycle', () => {
     });
 
     it('separates registration input and method from remembered sign-in', async () => {
-      const f = await render('China');
+      const f = await renderPhone();
       f.enter('phone', '13800000000');
       box(f.element).click();
       const toggle = () => f.element.querySelector<HTMLButtonElement>('.registration-switch')!.click();
@@ -311,7 +314,7 @@ describe('Login code production template and lifecycle', () => {
       expect(f.page.method).toBe('phone');
       expect(f.page.phone).toBe('13800000000');
       expect(f.page.email).toBe('');
-      expect(stored()).toEqual(['13800000000']);
+      expect(stored().sort()).toEqual(['13800000000', 'phone']);
       expect(box(f.element).checked).toBe(true);
       f.http.expectNone(() => true);
     });
@@ -334,7 +337,7 @@ describe('Login code production template and lifecycle', () => {
     });
 
     it('restores only opted-in fields after logout and separates service regions on a cached page', async () => {
-      const f = await render('China');
+      const f = await renderPhone();
       f.enter('phone', '13800000000');
       box(f.element).click();
       f.enter('code', '012345');
@@ -571,7 +574,7 @@ describe('Login code production template and lifecycle', () => {
       f.enter('code', '012345');
       if (outcome === 'expired') vi.setSystemTime(Date.now() + 301_000);
       if (outcome === 'skipped') f.page.chooseEmailBinding(false);
-      const completion = f.page.completeWechatLogin(outcome === 'skipped');
+      const completion = f.page.completeEmailChoice(outcome === 'skipped');
       await f.settle();
       if (outcome === 'expired') {
         f.http.expectNone(API.AUTH.WECHAT_MOBILE_COMPLETE);
@@ -604,7 +607,7 @@ describe('Login code production template and lifecycle', () => {
     f.page.code = '123456';
     const binding = vi.spyOn(auth, 'bindWechatForLogin');
     const submitted = step === 'bindWechat' ? f.page.bindWechatForLogin()
-      : f.page.completeWechatLogin(step === 'skipEmail');
+      : f.page.completeEmailChoice(step === 'skipEmail');
     if (step === 'bindWechat') await authorize();
     else await f.settle();
     const request = f.http.expectOne(step === 'bindWechat' ? API.AUTH.WECHAT_MOBILE_BIND : API.AUTH.WECHAT_MOBILE_COMPLETE);
@@ -624,7 +627,7 @@ describe('Login code production template and lifecycle', () => {
       expect(f.element.querySelector<HTMLButtonElement>('form .login-btn')?.disabled).toBe(false);
       expect(f.page.code).toBe('');
       expect(f.page.choosingEmail).toBe(false);
-      expect(f.page.wechatNeedsBinding || f.page.emailNeedsWechatBinding).toBe(false);
+      expect(f.page.needsEmailChoice || f.page.emailNeedsWechatBinding).toBe(false);
       expect(TestBed.inject(NavController).navigateRoot).not.toHaveBeenCalled();
       f.http.expectNone(() => true);
     },
@@ -744,8 +747,8 @@ describe('Login code production template and lifecycle', () => {
     f.http.expectNone(() => true);
   });
 
-  it('defaults to SMS in China and signs in with the same installation used to request the code', async () => {
-    const f = await render('China');
+  it('signs in by SMS in China with the same installation used to request the code', async () => {
+    const f = await renderPhone();
     expect(f.element.querySelector('input[name="phone"][type="tel"]')).toBeTruthy();
     expect(f.element.textContent).not.toContain('+86');
     f.enter('phone', '13800000000');
@@ -767,14 +770,118 @@ describe('Login code production template and lifecycle', () => {
     expect(request.request.body).toEqual({
       phone: '13800000000', code: '012345', device_id: sent.request.body.device_id,
     });
-    request.flush({ status: 200, data: { access_token: 'access', refresh_token: 'refresh', is_new_user: true } });
+    request.flush({ status: 200, data: { access_token: 'access', refresh_token: 'refresh', is_new_user: false } });
     await login;
     expect(TestBed.inject(AuthService).isLogin()).toBe(true);
     expect(TestBed.inject(NavController).navigateRoot).toHaveBeenCalledExactlyOnceWith('/');
   });
 
+  async function preparePhoneChoice(registering = false) {
+    TestBed.configureTestingModule({ providers: [
+      { provide: HTTP_INTERCEPTORS, useClass: ServerInterceptor, multi: true },
+    ] });
+    const remembered = 'blinker.login.v1:' + API.BASE_URL + ':China:email';
+    localStorage.setItem(remembered, 'remembered@example.invalid');
+    const f = await renderPhone();
+    if (registering) {
+      f.page.setRegistration(true);
+      f.page.registrationAgreed = true;
+      await f.settle();
+    }
+    f.enter('phone', '13800000000');
+    f.enter('code', '012345');
+    const login = f.page.login(); await f.settle();
+    const verify = f.http.expectOne(API.AUTH.PHONE_LOGIN);
+    const loginId = 'pending-phone-email-choice';
+    verify.flush({ status: 200, data: { status: 'needs_email_bind', login_id: loginId, expires_in: 300 } });
+    await login; await f.settle();
+    return { f, remembered, loginId, deviceId: verify.request.body.device_id };
+  }
+
+  it.each(['bind', 'skip'])('waits for the new phone owner to choose whether to bind an email (%s)', async choice => {
+    const { f, remembered, loginId, deviceId } = await preparePhoneChoice(choice === 'skip');
+    expect(TestBed.inject(AuthService).isLogin()).toBe(false);
+    expect(TestBed.inject(UserService).getAllInfo).not.toHaveBeenCalled();
+    expect(TestBed.inject(NavController).navigateRoot).not.toHaveBeenCalled();
+    expect(f.element.querySelector('.email-choice')?.textContent).toContain('ACCOUNT.PHONE_EMAIL_CHOICE_TIP');
+    expect(f.element.querySelector('.email-choice .fa-weixin')).toBeNull();
+    expect(f.element.querySelector('.remember-account, .social-buttons')).toBeNull();
+    expect(f.page.code).toBe('');
+    const complete = vi.spyOn(f.page, 'completeEmailChoice');
+    const email = 'existing@example.invalid';
+    if (choice === 'bind') {
+      f.element.querySelector<HTMLButtonElement>('.email-choice .login-btn')!.click();
+      await f.settle();
+      expect(f.element.querySelector('.remember-account')).toBeNull();
+      expect(f.page.email).toBe('');
+      f.enter('email', email); await f.settle();
+      f.element.querySelector<HTMLButtonElement>('.send-code-btn')!.click();
+      (await f.issuedEmailRequest(email)).flush({ status: 200, data: { expires_in: 300 } });
+      await f.settle();
+      f.enter('code', '654321');
+      f.element.querySelector<HTMLButtonElement>('form button[type=submit]')!.click();
+    } else {
+      f.element.querySelector<HTMLButtonElement>('.email-choice .skip-email-btn')!.click();
+    }
+    await f.settle();
+    const request = f.http.expectOne(API.AUTH.PHONE_COMPLETE);
+    expect(request.request.body).toEqual({
+      login_id: loginId, device_id: deviceId,
+      ...(choice === 'bind' ? { email, code: '654321' } : { skip_email: true }),
+    });
+    request.flush({ status: 200, data: { access_token: 'access', refresh_token: 'refresh' } });
+    await complete.mock.results[0].value;
+    expect(TestBed.inject(NavController).navigateRoot).toHaveBeenCalledExactlyOnceWith('/');
+    expect(localStorage.getItem(remembered)).toBe('remembered@example.invalid');
+  });
+
+  it.each([
+    [404, 'AUTH_PHONE_LOGIN_SESSION_NOT_FOUND', 'phoneVerificationExpired'],
+    [409, 'AUTH_PHONE_ACCOUNT_REVIEW_REQUIRED', 'phoneAccountReviewRequired'],
+    [409, 'AUTH_PHONE_ALREADY_BOUND', 'phoneBindingConflict'],
+    [400, 'AUTH_VERIFICATION_FAILED', 'emailBindingFailed'],
+    [503, 'UPSTREAM_UNAVAILABLE', 'phoneCompletionFailed'],
+  ] as const)('handles %s %s without auto-registering or replaying the phone choice', async (status, errorCode, message) => {
+    const { f } = await preparePhoneChoice();
+    f.page.chooseEmailBinding(true);
+    f.page.email = 'owner@example.invalid';
+    f.page.code = '012345';
+    const login = f.page.login(); await f.settle();
+    f.http.expectOne(API.AUTH.PHONE_COMPLETE).flush({ errorCode }, { status, statusText: 'Rejected' });
+    await login;
+    expect(f.notice.showToast).toHaveBeenCalledWith(message);
+    const retry = status === 400;
+    expect(f.page.choosingEmail).toBe(retry);
+    expect(f.page.phoneNeedsBinding).toBe(retry);
+    expect(f.page.email).toBe(retry ? 'owner@example.invalid' : 'remembered@example.invalid');
+    expect(TestBed.inject(AuthService).isLogin()).toBe(false);
+    expect(TestBed.inject(UserService).getAllInfo).not.toHaveBeenCalled();
+  });
+
+  it.each(['cancel', 'expiry', 'leave'])('clears the phone choice and its draft on %s without submitting', async action => {
+    const { f } = await preparePhoneChoice();
+    f.page.chooseEmailBinding(true);
+    f.page.email = 'owner@example.invalid';
+    f.page.code = '012345';
+    if (action === 'cancel') {
+      f.page.chooseEmailBinding(false);
+      f.page.cancelBinding();
+    } else if (action === 'expiry') {
+      vi.setSystemTime(Date.now() + 300_000);
+      await f.page.sendCode(new Event('click'));
+      expect(f.notice.showToast).toHaveBeenCalledWith('phoneVerificationExpired');
+    } else {
+      f.page.ionViewWillLeave();
+      f.page.ionViewWillEnter();
+    }
+    expect(f.page.phoneNeedsBinding).toBe(false);
+    expect(f.page.code).toBe('');
+    expect(f.page.email).toBe('remembered@example.invalid');
+    f.http.expectNone(() => true);
+  });
+
   it.each(['edit', 'switch', 'leave'])('cancels pending SMS preparation on %s without posting a code', async action => {
-    const f = await render('China');
+    const f = await renderPhone();
     f.enter('phone', '13800000000');
     f.button.click(); await f.settle();
     const challenge = f.http.expectOne(API.AUTH.ALTCHA_CHALLENGE);
@@ -792,7 +899,7 @@ describe('Login code production template and lifecycle', () => {
   });
 
   it('discards a late SMS login after the cached page loses the attempt', async () => {
-    const f = await render('China');
+    const f = await renderPhone();
     f.enter('phone', '13800000000');
     f.enter('code', '012345');
     const login = f.page.login(); await f.settle();
@@ -807,7 +914,7 @@ describe('Login code production template and lifecycle', () => {
   });
 
   it('offers one labelled row per provider without a second overlapping email action', async () => {
-    const f = await render('China');
+    const f = await renderPhone();
     const methods = f.element.querySelector('.social-buttons')!;
     expect(f.element.querySelector('.account-tip')).toBeNull();
     expect(f.element.querySelectorAll('.email-login-link')).toHaveLength(1);
@@ -828,15 +935,12 @@ describe('Login code production template and lifecycle', () => {
     expect(f.notice.showToast).not.toHaveBeenCalled();
   });
 
-  it.each(['China', 'Global'] as const)('keeps the membership hint off the email form in %s', async region => {
+  it.each(['China', 'Global'] as const)('defaults to email without a membership hint in %s', async region => {
     const f = await render(region);
     expect(f.element.querySelector('.welcome-title')).toBeNull();
     expect(f.element.querySelector('.login-btn')?.textContent).toContain('ACCOUNT.LOGIN');
-    if (region === 'China') {
-      expect(f.element.querySelector('#email-benefits')).toBeTruthy();
-      f.element.querySelector<HTMLButtonElement>('.email-login-link')!.click();
-      await f.settle();
-    }
+    expect(f.page.method).toBe('email');
+    expect(!!f.element.querySelector('.social-buttons button[value=phone]')).toBe(region === 'China');
     const expectEmailForm = () => {
       expect(f.element.querySelector('input[name=email]')?.hasAttribute('aria-describedby')).toBe(false);
       expect(f.element.querySelector('#email-field-benefits')).toBeNull();
@@ -856,7 +960,7 @@ describe('Login code production template and lifecycle', () => {
   });
 
   it('filters suffixes and fills only a selected address without submitting or retaining a stale code', async () => {
-    const f = await render('China');
+    const f = await renderPhone();
     const options = () => Array.from(f.element.querySelectorAll<HTMLButtonElement>('#email-suggestions [role=option]'));
     f.enter('phone', '13800000000');
     await f.settle();
@@ -1014,8 +1118,6 @@ describe('Login code production template and lifecycle', () => {
 
   it('supports keyboard navigation and dismisses stale suggestions on blur, page leave and method change', async () => {
     const f = await render('China');
-    f.element.querySelector<HTMLButtonElement>('button.email-login-link')!.click();
-    await f.settle();
     const input = f.element.querySelector<HTMLInputElement>('input[name=email]')!;
     const key = async (key: string) => {
       const event = new KeyboardEvent('keydown', { key, cancelable: true, bubbles: true });
@@ -1064,7 +1166,7 @@ describe('Login code production template and lifecycle', () => {
   });
 
   it.each(['China', 'Global'] as const)('registers via the existing code flow with explicit consent in %s', async region => {
-    const f = await render(region);
+    const f = region === 'China' ? await renderPhone() : await render();
     const phone = region === 'China';
     const endpoint = phone ? API.AUTH.PHONE_LOGIN : API.AUTH.EMAIL_LOGIN;
     f.element.querySelector<HTMLButtonElement>('.registration-switch')!.click(); await f.settle();
@@ -1085,13 +1187,13 @@ describe('Login code production template and lifecycle', () => {
     expect(request.request.method).toBe('POST');
     expect(request.request.body.code).toBe('012345');
     expect(request.request.body.password).toBeUndefined();
-    request.flush({ status: 200, data: { access_token: 'access', refresh_token: 'refresh', is_new_user: true } });
+    request.flush({ status: 200, data: { access_token: 'access', refresh_token: 'refresh', is_new_user: !phone } });
     await login;
     expect(TestBed.inject(NavController).navigateRoot).toHaveBeenCalledExactlyOnceWith('/');
   });
 
   it('retires an unsent registration challenge on return without carrying consent or a code', async () => {
-    const f = await render('China');
+    const f = await renderPhone();
     f.page.setRegistration(true); await f.settle();
     f.enter('phone', '13800000000');
     f.enter('code', '012345');
@@ -1109,7 +1211,6 @@ describe('Login code production template and lifecycle', () => {
   it.each(['close', 'manual', 'manual then switch', 'wheel then switch', 'rotate', 'leave', 'change method', 'inline switches'])(
     'restores only keyboard-driven scrolling on a short OPPO login page (%s)', async action => {
       const f = await render('China');
-      f.page.selectMethod('email'); await f.settle();
       const field = f.element.querySelector<HTMLInputElement>('input[type=email]')!;
       const scroll = document.createElement('div');
       scroll.scrollTop = 7;
@@ -1172,7 +1273,7 @@ describe('Login code production template and lifecycle', () => {
   }
 
   it('handles the keyboard before inline registration and releases Back while cached', async () => {
-    const f = await render('China');
+    const f = await renderPhone();
     const platform = TestBed.inject(Platform);
     const next = vi.fn();
     f.page.ionViewWillEnter();
@@ -1276,7 +1377,7 @@ describe('Login code production template and lifecycle', () => {
   });
 
   it('uses the SMS validity after acceptance, independent of cooldown and only for this recipient', async () => {
-    const f = await render('China');
+    const f = await renderPhone();
     const code = f.element.querySelector<HTMLInputElement>('input[name=code]')!;
     const tr = TestBed.inject(TranslateService);
     tr.setTranslation('zh_cn', { ACCOUNT: { CODE_MINUTES: '验证码{{duration}}分钟有效', VERIFY_CODE: '验证码' } });
@@ -1340,7 +1441,7 @@ describe('Login code production template and lifecycle', () => {
   });
 
   it('blocks only the unchanged six digits that expired in registration while hidden', async () => {
-    const f = await render('China');
+    const f = await renderPhone();
     f.page.setRegistration(true);
     f.page.registrationAgreed = true;
     f.enter('phone', '13800000000');
@@ -1400,7 +1501,7 @@ describe('Login code production template and lifecycle', () => {
     expect(f.page.expiredEntry).toBe(true);
     expect(submit.disabled).toBe(true);
     if (binding) {
-      const direct = f.page.completeWechatLogin(false); await f.settle();
+      const direct = f.page.completeEmailChoice(false); await f.settle();
       f.http.expectNone(API.AUTH.WECHAT_MOBILE_COMPLETE);
       await direct;
     }
@@ -1444,7 +1545,7 @@ describe('Login code production template and lifecycle', () => {
 
   it.each(['phone', 'partial', 'readonly', 'plain', 'short', 'long'])(
     'leaves other code pastes to the native input (%s)', async action => {
-      const f = await render(action === 'phone' ? 'China' : 'Global');
+      const f = action === 'phone' ? await renderPhone() : await render();
       const input = f.element.querySelector<HTMLInputElement>('input[name=code]')!;
       f.enter('code', '111111');
       await f.settle();
@@ -1581,7 +1682,7 @@ describe('Login code production template and lifecycle', () => {
   }
 
   it('restores only the current recipient hint when switching tabs, without carrying codes or extending expiry', async () => {
-    const f = await render('China');
+    const f = await renderPhone();
     const expectStopped = watchCodeTimer();
     async function tab(method: 'phone' | 'email') {
       f.element.querySelector<HTMLButtonElement>('button[value="' + method + '"]')!.click();
@@ -1733,7 +1834,7 @@ describe('Login code production template and lifecycle', () => {
     TestBed.configureTestingModule({ providers: [
       { provide: HTTP_INTERCEPTORS, useClass: ServerInterceptor, multi: true },
     ] });
-    const f = await render(region);
+    const f = region === 'China' ? await renderPhone() : await render();
     if (region === 'China') f.enter('phone', '13800000000');
     f.button.click(); await f.settle();
     f.http.expectOne(API.AUTH.ALTCHA_CHALLENGE).flush({ errorCode: 'COMMON_RATE_LIMITED' }, {
@@ -1774,7 +1875,7 @@ describe('Login code production template and lifecycle', () => {
       TestBed.configureTestingModule({ providers: [
         { provide: HTTP_INTERCEPTORS, useClass: ServerInterceptor, multi: true },
       ] });
-      const f = await render('China');
+      const f = await renderPhone();
       f.enter('phone', '13800000000');
       f.enter('code', '012345'); await f.settle();
       f.button.click(); await f.settle();
@@ -1819,7 +1920,7 @@ describe('Login code production template and lifecycle', () => {
     TestBed.configureTestingModule({ providers: [
       { provide: HTTP_INTERCEPTORS, useClass: ServerInterceptor, multi: true },
     ] });
-    const f = await render('China');
+    const f = await renderPhone();
     f.enter('phone', '13800000000'); await f.settle();
     async function request() {
       expect(f.button.disabled).toBe(false);
@@ -1865,7 +1966,7 @@ describe('Login code production template and lifecycle', () => {
     TestBed.configureTestingModule({ providers: [
       { provide: HTTP_INTERCEPTORS, useClass: ServerInterceptor, multi: true },
     ] });
-    const f = await render('China');
+    const f = await renderPhone();
     async function send(phone: string) {
       f.enter('phone', phone); await f.settle();
       expect(f.button.disabled).toBe(false);
@@ -1902,7 +2003,7 @@ describe('Login code production template and lifecycle', () => {
     TestBed.configureTestingModule({ providers: [
       { provide: HTTP_INTERCEPTORS, useClass: ServerInterceptor, multi: true },
     ] });
-    const f = await render('China');
+    const f = await renderPhone();
     f.enter('phone', '13800000000');
     f.enter('code', '012345');
     const login = f.page.login(); await f.settle();
@@ -1917,7 +2018,7 @@ describe('Login code production template and lifecycle', () => {
   });
 
   it('validates mainland numbers and six SMS digits, and keeps the email fallback independent', async () => {
-    const f = await render('China');
+    const f = await renderPhone();
     expect(f.element.querySelector('form button[value="email"]')).toBeNull();
     expect(f.element.querySelector('.social-buttons button[value="phone"]')).toBeNull();
     f.enter('phone', '12000000000');
@@ -1946,6 +2047,8 @@ describe('Login code production template and lifecycle', () => {
     f.page.ionViewWillLeave();
     setServiceRegion('China');
     f.page.ionViewWillEnter(); await f.settle();
+    expect(f.page.method).toBe('email');
+    f.page.selectMethod('phone'); await f.settle();
     f.enter('phone', '13800000000');
     f.enter('code', '012345');
     f.page.ionViewWillLeave();
@@ -2181,7 +2284,7 @@ describe('Login code production template and lifecycle', () => {
     TestBed.configureTestingModule({ providers: [
       { provide: HTTP_INTERCEPTORS, useClass: ServerInterceptor, multi: true },
     ] });
-    const f = await render('China');
+    const f = await renderPhone();
     const steady = vi.spyOn(performance, 'now').mockReturnValue(0);
     f.enter('phone', '13800000000'); await f.settle();
     f.button.click(); await f.settle();
@@ -2230,7 +2333,7 @@ describe('Login code production template and lifecycle', () => {
   });
 
   it('retires a daily limit after a forward jump even without performance.now', async () => {
-    const f = await render('China');
+    const f = await renderPhone();
     const start = Date.now();
     try {
       vi.stubGlobal('performance', undefined);

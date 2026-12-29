@@ -29,7 +29,7 @@ import {
 } from '@ionic/angular/standalone';
 
 import { UserService } from 'src/app/core/services/user.service';
-import { AuthService, LoginGuard } from 'src/app/core/services/auth.service';
+import { AuthService, LoginGuard, PendingPhoneLogin } from 'src/app/core/services/auth.service';
 import { captureAuthSessionScope, getAuthSessionBinding, isAuthSessionScopeCurrent } from '../../core/services/auth-session-scope';
 import { GatewayHttpError } from '../../core/model/response.model';
 import { profileRetryWindow } from '../../core/injectable/server.interceptor';
@@ -161,7 +161,7 @@ export class LoginPage implements OnDestroy {
   }
 
   private get ordinaryLogin(): boolean {
-    return !this.registering && !this.choosingEmail && !this.wechatNeedsBinding && !this.emailNeedsWechatBinding;
+    return !this.registering && !this.choosingEmail && !this.needsEmailChoice && !this.emailNeedsWechatBinding;
   }
 
   setRememberAccount(enabled: boolean): void {
@@ -185,9 +185,9 @@ export class LoginPage implements OnDestroy {
   get email(): string {
     const draft = this.bindingDraft;
     if (!this.choosingEmail) return this.loginEmail;
-    // The saved sign-in account is not consent to bind that address to WeChat.
-    if (!draft) return this.rememberAccount ? '' : this.loginEmail;
-    return this.wechatNeedsBinding && draft.epoch === this.dataService.sessionEpoch ? draft.email : '';
+    // A saved sign-in address is not consent to bind it to another identity.
+    if (!draft) return this.phoneNeedsBinding || this.rememberAccount ? '' : this.loginEmail;
+    return this.needsEmailChoice && draft.epoch === this.dataService.sessionEpoch ? draft.email : '';
   }
 
   set email(value: string) {
@@ -325,16 +325,19 @@ export class LoginPage implements OnDestroy {
 
   private loginRequest?: LoginRequest;
   private loadingRequest?: LoginRequest;
+  private pendingPhone?: PendingPhoneLogin;
   private profileFailure?: { epoch: number; cause: unknown; wait?: () => number };
   choosingEmail = false;
   get socialPending(): boolean { return !!this.loginRequest || this.sendingCode; }
   // Keep code login available during a native WeChat preflight, including a hung plugin.
   get codeBusy(): boolean { return this.socialPending && this.loginRequest?.provider !== 'wechat'; }
   get emailNeedsWechatBinding(): boolean { return this.authService.emailNeedsWechatBinding; }
-  get wechatNeedsBinding(): boolean { return this.authService.wechatNeedsBinding; }
+  get phoneNeedsBinding(): boolean { return !!this.pendingPhone; }
+  get needsEmailChoice(): boolean { return this.phoneNeedsBinding || this.authService.wechatNeedsBinding; }
   get title(): string {
     if (this.emailNeedsWechatBinding) return 'ACCOUNT.BIND_WECHAT';
-    if (this.wechatNeedsBinding) return 'ACCOUNT.BIND_EMAIL';
+    if (this.phoneNeedsBinding && !this.choosingEmail) return 'ACCOUNT.PHONE_VERIFIED';
+    if (this.needsEmailChoice) return 'ACCOUNT.BIND_EMAIL';
     return this.registering ? 'ACCOUNT.REGISTER' : 'ACCOUNT.LOGIN';
   }
   socialMessage = '';
@@ -401,7 +404,7 @@ export class LoginPage implements OnDestroy {
     if (!isAuthSessionScopeCurrent(this.preferences.scope)
       || (!this.pageVisible && this.formEpoch !== undefined && this.formEpoch !== epoch)) {
       this.restoreLoginForm();
-    } else if (this.bindingDraft && (!this.wechatNeedsBinding || this.bindingDraft.epoch !== this.dataService.sessionEpoch)) {
+    } else if (this.bindingDraft && (!this.needsEmailChoice || this.bindingDraft.epoch !== this.dataService.sessionEpoch)) {
       this.endEmailBinding();
     }
     this.formEpoch = epoch;
@@ -502,8 +505,8 @@ export class LoginPage implements OnDestroy {
     // Registration shares /login. Ionic overlays and menus go first, then
     // this inline view, then ViewService's route pop at priority 1.
     subscriptions.add(platform.backButton.subscribeWithPriority(2, next => {
-      if (subscriptions.closed || !this.canPresent || !this.registering ||
-          this.emailNeedsWechatBinding || this.wechatNeedsBinding) {
+      if (subscriptions.closed || !this.canPresent || (!this.registering && !this.phoneNeedsBinding) ||
+          this.emailNeedsWechatBinding || this.authService.wechatNeedsBinding) {
         next();
         return;
       }
@@ -514,7 +517,10 @@ export class LoginPage implements OnDestroy {
         return;
       }
       // The same guard as the header consumes Back while auth is in flight.
-      this.setRegistration(false);
+      if (this.phoneNeedsBinding) {
+        if (this.choosingEmail) this.chooseEmailBinding(false);
+        else this.cancelBinding();
+      } else this.setRegistration(false);
     }));
   }
 
@@ -530,6 +536,7 @@ export class LoginPage implements OnDestroy {
   ionViewWillLeave(): void {
     this.closeEmailMenu();
     this.pageVisible = false;
+    if (this.pendingPhone) this.endEmailBinding();
     this.viewSubscriptions?.unsubscribe();
     this.cancelCodePreparation();
     this.cancelPendingLogin();
@@ -538,6 +545,7 @@ export class LoginPage implements OnDestroy {
 
   ngOnDestroy(): void {
     this.destroyed = true;
+    if (this.pendingPhone) this.endEmailBinding();
     this.cancelCodePreparation();
     this.cancelPendingLogin();
     this.viewSubscriptions?.unsubscribe();
@@ -560,7 +568,7 @@ export class LoginPage implements OnDestroy {
   }
 
   setRegistration(active: boolean): void {
-    if (this.socialPending || this.wechatNeedsBinding || this.emailNeedsWechatBinding || this.registering === active) return;
+    if (this.socialPending || this.needsEmailChoice || this.emailNeedsWechatBinding || this.registering === active) return;
     this.cancelCodePreparation();
     this.closeEmailMenu();
     this.resetModeKeyboard();
@@ -588,7 +596,7 @@ export class LoginPage implements OnDestroy {
   }
 
   selectMethod(method: CodeMethod): void {
-    if (this.codeBusy || !this.phoneAvailable || this.wechatNeedsBinding || this.method === method) return;
+    if (this.codeBusy || !this.phoneAvailable || this.needsEmailChoice || this.method === method) return;
     this.cancelCodePreparation();
     this.closeEmailMenu();
     this.resetModeKeyboard();
@@ -632,8 +640,9 @@ export class LoginPage implements OnDestroy {
   private validCodeEntry(): boolean {
     if (this.emailEditPending) return false;
     // A tap or a keyboard submit may precede the next timer tick.
+    const phoneChoice = this.pendingPhone;
     this.syncCountdown();
-    if (this.expiredEntry) return false;
+    if (this.pendingPhone !== phoneChoice || this.expiredEntry) return false;
     if (this.completeCode(this.code)) return true;
     void this.noticeService.showToast(this.method === 'phone' ? 'needSmsCode' : 'needVerifyCode');
     return false;
@@ -643,15 +652,17 @@ export class LoginPage implements OnDestroy {
   async sendCode(event: Event) {
     event.preventDefault();
     if (!this.canPresent || this.preparingCode || this.socialPending || this.emailNeedsWechatBinding
-      || (this.wechatNeedsBinding && !this.choosingEmail)) return;
+      || (this.needsEmailChoice && !this.choosingEmail)) return;
+    const phoneChoice = this.pendingPhone;
     this.syncCountdown();
-    if (this.countdown > 0) return;
+    if (this.pendingPhone !== phoneChoice || this.countdown > 0) return;
 
     if (!this.validRecipient()) return;
 
     const method = this.method;
     const recipient = method === 'phone' ? this.phone : this.email;
-    const bindingCurrent = this.choosingEmail ? this.authService.captureWechatBindingCheck() : undefined;
+    const bindingCurrent = phoneChoice ? () => this.authService.isPhoneLoginCurrent(phoneChoice)
+      : this.choosingEmail ? this.authService.captureWechatBindingCheck() : undefined;
     let validity = method === 'phone' ? SMS_VALIDITY_SECONDS : 0;
     let retryAfterSeconds = 0;
     let installationLimit = false;
@@ -659,7 +670,7 @@ export class LoginPage implements OnDestroy {
     const epoch = this.dataService.sessionEpoch;
     const scope = captureAuthSessionScope();
     const task = this.codePreparation = new AbortController();
-    const current = () => !task.signal.aborted && !this.destroyed && this.method === method
+    const current = () => !task.signal.aborted && !this.destroyed && this.method === method && this.pendingPhone === phoneChoice
       && recipient === (method === 'phone' ? this.phone : this.email)
       && this.dataService.sessionEpoch === epoch && isAuthSessionScopeCurrent(scope);
     this.cd.markForCheck();
@@ -674,10 +685,10 @@ export class LoginPage implements OnDestroy {
           if (!bindingCurrent || bindingCurrent()) return true;
           // Retire only this preparation. A dispatched POST still owns its response.
           this.cancelCodePreparation();
-          if (!this.wechatNeedsBinding) {
+          if (phoneChoice || !this.needsEmailChoice) {
             this.endEmailBinding();
             this.syncCountdown();
-            void this.noticeService.showToast('wechatAuthorizationExpired');
+            void this.noticeService.showToast(phoneChoice ? 'phoneVerificationExpired' : 'wechatAuthorizationExpired');
           }
           return false;
         },
@@ -757,6 +768,11 @@ export class LoginPage implements OnDestroy {
   }
 
   private syncCountdown(): void {
+    if (this.pendingPhone && this.canPresent && !this.socialPending && !this.authService.isPhoneLoginCurrent(this.pendingPhone)) {
+      this.cancelCodePreparation();
+      this.endEmailBinding();
+      void this.noticeService.showToast('phoneVerificationExpired');
+    }
     const now = codeTime();
     let wait = 0;
     // Expire inactive recipients too, even if the clock jumps back before
@@ -783,7 +799,7 @@ export class LoginPage implements OnDestroy {
     this.countdown = Math.ceil(wait / 1000);
     // Wake the existing UI clock for /me without delaying code delivery or starting a read.
     const waitingForProfile = this.hasFailedProfile && this.profileFailure?.wait?.();
-    if (this.countdown === 0 && !this.codeHints[this.method]?.remainingMs && !waitingForProfile) {
+    if (this.countdown === 0 && !this.pendingPhone && !this.codeHints[this.method]?.remainingMs && !waitingForProfile) {
       this.stopCountdownTimer();
     } else if (this.countdownTimer === undefined) {
       this.countdownTimer = setInterval(() => this.syncCountdown(), 1000);
@@ -799,12 +815,12 @@ export class LoginPage implements OnDestroy {
 
   async login() {
     if (!this.canPresent || this.codeBusy || this.emailNeedsWechatBinding
-      || (this.wechatNeedsBinding && !this.choosingEmail)) return;
+      || (this.needsEmailChoice && !this.choosingEmail)) return;
     if (!this.validRecipient()) return;
 
     if (this.registering && !this.registrationAgreed) return;
     if (this.choosingEmail) {
-      await this.completeWechatLogin(false);
+      await this.completeEmailChoice(false);
       return;
     }
     if (!this.validCodeEntry()) return;
@@ -826,7 +842,7 @@ export class LoginPage implements OnDestroy {
   }
 
   async loginWithGithub(): Promise<void> {
-    if (!this.canPresent || this.socialPending || this.emailNeedsWechatBinding || this.wechatNeedsBinding) return;
+    if (!this.canPresent || this.socialPending || this.emailNeedsWechatBinding || this.needsEmailChoice) return;
     if (this.registering) return;
     if (this.hasFailedProfile) return this.restoreSession();
     if (!this.authService.githubLoginSupported) {
@@ -838,7 +854,7 @@ export class LoginPage implements OnDestroy {
   }
 
   async loginWithWechat(): Promise<void> {
-    if (!this.canPresent || this.socialPending || this.emailNeedsWechatBinding || this.wechatNeedsBinding) return;
+    if (!this.canPresent || this.socialPending || this.emailNeedsWechatBinding || this.needsEmailChoice) return;
     if (this.registering) return;
     await this.submitLogin('wechat');
   }
@@ -849,7 +865,7 @@ export class LoginPage implements OnDestroy {
   }
 
   chooseEmailBinding(choosing: boolean): void {
-    if (this.socialPending || !this.wechatNeedsBinding) return;
+    if (this.socialPending || !this.needsEmailChoice) return;
     this.cancelCodePreparation();
     this.closeEmailMenu();
     this.choosingEmail = choosing;
@@ -865,7 +881,7 @@ export class LoginPage implements OnDestroy {
 
   private resetBinding(): void {
     this.cancelCodePreparation();
-    this.authService.cancelEmailWechatBinding();
+    if (!this.pendingPhone) this.authService.cancelEmailWechatBinding();
     this.endEmailBinding();
     this.syncCountdown();
     this.socialMessage = '';
@@ -875,15 +891,16 @@ export class LoginPage implements OnDestroy {
   // the original login address, with the existing resend cooldown intact.
   private endEmailBinding(): void {
     this.closeEmailMenu();
+    this.pendingPhone = undefined;
     this.bindingDraft = undefined;
     this.choosingEmail = false;
     this.clearCodeHint();
     this.code = '';
   }
 
-  async completeWechatLogin(skipEmail: boolean): Promise<void> {
+  async completeEmailChoice(skipEmail: boolean): Promise<void> {
     if (!this.canPresent || this.socialPending) return;
-    if (!this.wechatNeedsBinding) {
+    if (!this.needsEmailChoice) {
       this.cancelBinding();
       await this.noticeService.showToast('wechatAuthorizationExpired');
       return;
@@ -924,7 +941,7 @@ export class LoginPage implements OnDestroy {
 
   async restoreSession(): Promise<void> {
     if (!this.canPresent || this.socialPending || this.registering
-      || this.emailNeedsWechatBinding || this.wechatNeedsBinding) return;
+      || this.emailNeedsWechatBinding || this.needsEmailChoice) return;
     if (this.canRetryProfile) await this.submitLogin('profile');
     else if (this.canRestoreSession) await this.submitLogin('restore');
   }
@@ -1023,18 +1040,24 @@ export class LoginPage implements OnDestroy {
           return;
         }
       } else if (provider === 'bindEmail' || provider === 'skipEmail') {
-        const result = provider === 'skipEmail' ? await this.authService.completeWechatLogin(undefined, undefined, guard)
-          : await this.authService.completeWechatLogin(this.email.trim(), this.code.trim(), guard);
+        const phoneChoice = this.pendingPhone;
+        const skip = provider === 'skipEmail';
+        const result = phoneChoice
+          ? await this.authService.completePhoneLogin(phoneChoice, skip ? { skip_email: true }
+            : { email: this.email.trim(), code: this.code.trim() }, guard)
+          : await this.authService.completeWechatLogin(skip ? undefined : this.email.trim(), skip ? undefined : this.code.trim(), guard);
         if (!this.visibility.active.value) await this.waitForForeground(request);
         if (result !== 'success') {
           if (reportSaveFailure() || !current()) return;
-          if (result === 'expired') {
+          if (result === 'expired' || (phoneChoice && result !== 'invalid_code')) {
             this.endEmailBinding();
             this.syncCountdown();
           }
           await this.noticeService.showToast({
-            expired: 'wechatAuthorizationExpired', conflict: 'emailBindingConflict',
-            failed: provider === 'skipEmail' ? 'wechatLoginFailed' : 'emailBindingFailed',
+            expired: phoneChoice ? 'phoneVerificationExpired' : 'wechatAuthorizationExpired',
+            conflict: phoneChoice ? 'phoneBindingConflict' : 'emailBindingConflict',
+            review_required: 'phoneAccountReviewRequired', invalid_code: 'emailBindingFailed',
+            failed: phoneChoice ? 'phoneCompletionFailed' : skip ? 'wechatLoginFailed' : 'emailBindingFailed',
           }[result]);
           return;
         }
@@ -1053,10 +1076,14 @@ export class LoginPage implements OnDestroy {
           if (!current()) return;
           if (result === 'review_required') {
             await this.noticeService.showToast('phoneAccountReviewRequired');
-          } else if (this.emailNeedsWechatBinding || this.wechatNeedsBinding) {
+          } else if (typeof result === 'object' || this.emailNeedsWechatBinding || this.needsEmailChoice) {
             this.restoreLoginDraft();
             this.registering = this.registrationAgreed = false;
             this.endEmailBinding();
+            if (typeof result === 'object') {
+              this.pendingPhone = result;
+              this.syncCountdown();
+            }
           } else if (provider === 'wechat') {
             this.socialMessage = 'ACCOUNT.NOTICE.wechatLoginFailed';
           } else if (provider === 'phone') {

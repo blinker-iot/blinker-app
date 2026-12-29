@@ -779,6 +779,7 @@ export class ServerInterceptor implements HttpInterceptor {
       API.AUTH.ALTCHA_CHALLENGE,
       API.AUTH.PHONE_CODE,
       API.AUTH.PHONE_LOGIN,
+      API.AUTH.PHONE_COMPLETE,
       API.AUTH.EMAIL_CODE,
       API.AUTH.EMAIL_LOGIN,
       API.AUTH.GITHUB_START,

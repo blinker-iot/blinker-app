@@ -93,7 +93,7 @@ describe('ServerInterceptor', () => {
     }
   });
 
-  it.each([API.AUTH.PHONE_CODE, API.AUTH.PHONE_LOGIN, API.AUTH.GITHUB_START, API.AUTH.GITHUB_LOGIN,
+  it.each([API.AUTH.PHONE_CODE, API.AUTH.PHONE_LOGIN, API.AUTH.PHONE_COMPLETE, API.AUTH.GITHUB_START, API.AUTH.GITHUB_LOGIN,
     API.AUTH.WECHAT_MOBILE_COMPLETE, API.AUTH.WECHAT_MOBILE_BIND])('keeps anonymous mobile auth isolated from an old session at %s', async url => {
     const body = url === API.AUTH.WECHAT_MOBILE_BIND ? { pending_ticket: 'ticket' } : {};
     const operation = firstValueFrom(http.post(url, body, { headers: { Authorization: 'Bearer stale' } }));

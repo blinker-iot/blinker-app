@@ -322,7 +322,7 @@ describe('LoginPage session and cached-page boundaries', () => {
     expect(f.page.code).toBe('');
     expect(f.nav.navigateRoot).not.toHaveBeenCalled();
     if (skip) {
-      await f.page.completeWechatLogin(true);
+      await f.page.completeEmailChoice(true);
       expect(f.auth.completeWechatLogin).toHaveBeenCalledExactlyOnceWith(
         undefined, undefined, expect.objectContaining({ isCurrent: expect.any(Function) }));
     } else {

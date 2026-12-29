@@ -22,7 +22,7 @@ export class LoginPreferences {
   }
 
   get method(): CodeMethod {
-    return this.phoneAvailable && this.read('method') !== 'email' ? 'phone' : 'email';
+    return this.phoneAvailable && this.read('method') === 'phone' ? 'phone' : 'email';
   }
 
   select(method: CodeMethod): void {

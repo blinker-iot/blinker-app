@@ -34,6 +34,7 @@ export const API = {
     ALTCHA_CHALLENGE: API_V1_URL + '/auth/altcha/challenge',
     PHONE_CODE: API_V1_URL + '/auth/phone/code',
     PHONE_LOGIN: API_V1_URL + '/auth/phone/login',
+    PHONE_COMPLETE: API_V1_URL + '/auth/phone/complete',
     EMAIL_CODE: API_V1_URL + '/auth/email/code',
     EMAIL_LOGIN: API_V1_URL + '/auth/email/login',
     EMAIL_CHANGE_CODE: API_V1_URL + '/auth/me/send-email-change-code',

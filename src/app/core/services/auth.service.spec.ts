@@ -148,14 +148,47 @@ describe('AuthService Gateway authentication', () => {
 
   const loginResponse = (access = 'late-access') => ({ status: 200,
     data: { access_token: access, refresh_token: `${access}-refresh`, token_type: 'bearer' } });
+  const phoneChoice = { status: 'needs_email_bind', login_id: 'pending-phone', expires_in: 300 };
 
   it.each([
     { ...loginResponse(), status: 401 },
     { status: 200, data: { access_token: 'incomplete' } },
+    { status: 200, data: { ...phoneChoice, ...loginResponse().data } },
+    { status: 200, data: { ...phoneChoice, login_id: '' } },
+    { status: 200, data: { ...phoneChoice, expires_in: 0 } },
   ])('does not commit a rejected or incomplete phone login', async response => {
     const login = service.loginWithPhoneCode('13800000000', '012345');
     httpTesting.expectOne(API.AUTH.PHONE_LOGIN).flush(response);
     await expect(login).resolves.toBe(false);
+    expect(dataService.auth).toBeNull();
+  });
+
+  async function verifyNewPhone() {
+    const login = service.loginWithPhoneCode('13800000000', '012345');
+    httpTesting.expectOne(API.AUTH.PHONE_LOGIN).flush({ status: 200, data: phoneChoice });
+    const result = await login;
+    if (typeof result !== 'object') throw new Error('Expected a pending phone login');
+    return result;
+  }
+
+  const guard = { isCurrent: () => true, onPersistenceError: vi.fn() };
+  it.each(['expiry', 'region', 'installation', 'logout'] as const)('discards the phone choice after %s', async change => {
+    const pending = await verifyNewPhone();
+    if (change === 'expiry') vi.spyOn(Date, 'now').mockReturnValue(pending.expiresAt);
+    if (change === 'region') localStorage.setItem('service-region', 'Global');
+    if (change === 'installation') vi.spyOn(dataService, 'getInstallationId').mockReturnValue('another-install');
+    if (change === 'logout') await service.logout();
+    await expect(service.completePhoneLogin(pending, { skip_email: true }, guard)).resolves.toBe('expired');
+    httpTesting.expectNone(API.AUTH.PHONE_COMPLETE);
+  });
+
+  it('ignores a late completion from a superseded phone login', async () => {
+    const pending = await verifyNewPhone();
+    const completion = service.completePhoneLogin(pending, { skip_email: true }, guard);
+    const request = httpTesting.expectOne(API.AUTH.PHONE_COMPLETE);
+    await verifyNewPhone();
+    request.flush(loginResponse());
+    await expect(completion).resolves.toBe('failed');
     expect(dataService.auth).toBeNull();
   });
 

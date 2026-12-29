@@ -49,6 +49,19 @@ interface LoginAttempt {
   readonly scope: AuthSessionScope;
 }
 
+interface PhoneTicket {
+  status: 'needs_email_bind';
+  login_id: string;
+  expires_in: number;
+}
+
+export interface PendingPhoneLogin {
+  attempt: LoginAttempt;
+  loginId: string;
+  deviceId: string;
+  expiresAt: number;
+}
+
 type CodeSendResult = boolean | { retryAfterSeconds: number };
 
 export const GITHUB_CALLBACK_URL = 'tech.diandeng.iot://auth/github';
@@ -250,17 +263,28 @@ export class AuthService {
     return this.sendCodeOnce({ phone }, guard);
   }
 
-  async loginWithPhoneCode(phone: string, code: string, guard?: LoginGuard): Promise<boolean | 'review_required'> {
+  async loginWithPhoneCode(phone: string, code: string, guard?: LoginGuard): Promise<boolean | 'review_required' | PendingPhoneLogin> {
     if (getServiceRegion() !== 'China' || this.wechatBindingRunning
       || this.emailNeedsWechatBinding || this.wechatNeedsBinding || (guard && !guard.isCurrent())) return false;
     const attempt = this.beginLogin(guard);
     try {
+      const deviceId = this.dataService.getInstallationId();
       const response = await firstValueFrom(
-        this.http.post<AilyResponse<AuthTokenResponseData>>(API.AUTH.PHONE_LOGIN, {
-          phone, code, device_id: this.dataService.getInstallationId(),
+        this.http.post<AilyResponse<AuthTokenResponseData | PhoneTicket>>(API.AUTH.PHONE_LOGIN, {
+          phone, code, device_id: deviceId,
         }),
       );
-      const tokens = response?.status === 200 ? this.toTokenPair(response.data) : null;
+      const data = response?.data;
+      if (response?.status !== 200 || !data || !this.isLoginAttemptCurrent(attempt)) return false;
+      if ('status' in data) {
+        if (data.status !== 'needs_email_bind' || !data.login_id?.trim()
+          || !Number.isSafeInteger(data.expires_in) || data.expires_in <= 0
+          || 'access_token' in data || 'refresh_token' in data) return false;
+        // The next screen owns the ticket. Its submit uses a fresh UI guard on this same login.
+        return { attempt: { ...attempt, guard: undefined }, loginId: data.login_id, deviceId,
+          expiresAt: Date.now() + data.expires_in * 1000 };
+      }
+      const tokens = this.toTokenPair(data);
       return !!tokens && await this.storeLoginAuth(tokens, attempt);
     } catch (error) {
       if (this.isLoginAttemptCurrent(attempt) && error instanceof GatewayHttpError
@@ -268,6 +292,35 @@ export class AuthService {
         return 'review_required';
       }
       return false;
+    }
+  }
+
+  isPhoneLoginCurrent(pending: PendingPhoneLogin): boolean {
+    return this.isLoginAttemptCurrent(pending.attempt) && Date.now() < pending.expiresAt
+      && pending.deviceId === this.dataService.getInstallationId();
+  }
+
+  async completePhoneLogin(pending: PendingPhoneLogin, choice: { email: string; code: string } | { skip_email: true },
+    guard: LoginGuard): Promise<'success' | 'expired' | 'review_required' | 'conflict' | 'invalid_code' | 'failed'> {
+    if (!guard.isCurrent() || !this.isPhoneLoginCurrent(pending)) return 'expired';
+    const attempt = { ...pending.attempt, guard };
+    try {
+      const response = await firstValueFrom(
+        this.http.post<AilyResponse<AuthTokenResponseData>>(API.AUTH.PHONE_COMPLETE, {
+          login_id: pending.loginId, device_id: pending.deviceId, ...choice,
+        }),
+      );
+      const tokens = response?.status === 200 && response.data && !('status' in response.data)
+        ? this.toTokenPair(response.data) : null;
+      return tokens && await this.storeLoginAuth(tokens, attempt) ? 'success' : 'failed';
+    } catch (error) {
+      if (this.isLoginAttemptCurrent(attempt) && error instanceof GatewayHttpError) {
+        if (error.code === 'AUTH_PHONE_LOGIN_SESSION_NOT_FOUND') return 'expired';
+        if (error.code === 'AUTH_PHONE_ACCOUNT_REVIEW_REQUIRED') return 'review_required';
+        if (error.code === 'AUTH_PHONE_ALREADY_BOUND') return 'conflict';
+        if (error.code === 'AUTH_VERIFICATION_FAILED') return 'invalid_code';
+      }
+      return 'failed';
     }
   }
 

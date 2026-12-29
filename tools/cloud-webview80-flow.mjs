@@ -699,6 +699,10 @@ try {
       };
     });
     assert.ok(Object.values(header).every(Boolean), JSON.stringify(header));
+    if (await page.$('.social-buttons button[value=phone]')) {
+      await tap('.social-buttons button[value=phone]');
+      await waitVisible('input[name=phone]');
+    }
     if (await page.$('input[name=phone]')) {
       const entry = await page.$eval('button.email-login-link', button => {
         const help = button.querySelector('#email-benefits');

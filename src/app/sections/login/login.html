@@ -1,6 +1,6 @@
 <ion-header class="main-tab-header">
   <ion-toolbar>
-    @if (registering && !emailNeedsWechatBinding && !wechatNeedsBinding) {
+    @if (registering && !emailNeedsWechatBinding && !needsEmailChoice) {
       <ion-buttons slot="start">
         <ion-button fill="clear" class="header-action" [disabled]="socialPending" (click)="setRegistration(false)"
           [attr.aria-label]="'ACCOUNT.BACK_TO_LOGIN' | translate">
@@ -9,7 +9,7 @@
       </ion-buttons>
     }
     <ion-buttons slot="end" class="login-actions">
-      @if (!registering && !emailNeedsWechatBinding && !wechatNeedsBinding) {
+      @if (!registering && !emailNeedsWechatBinding && !needsEmailChoice) {
         <label class="remember-account">
           <input #remember type="checkbox" autocomplete="off" [checked]="rememberAccount"
             (change)="setRememberAccount(remember.checked); remember.checked = rememberAccount" />
@@ -60,26 +60,30 @@
         {{'ACCOUNT.BACK_TO_LOGIN' | translate}}
       </button>
     </div>
-    } @else if (wechatNeedsBinding && !choosingEmail) {
+    } @else if (needsEmailChoice && !choosingEmail) {
     <div class="form-box email-choice">
+      @if (!phoneNeedsBinding) {
       <div class="binding-icon"><i class="fa-brands fa-weixin" aria-hidden="true"></i></div>
       <p class="binding-status">{{'ACCOUNT.WECHAT_AUTHORIZED' | translate}}</p>
-      <div class="login-tip" role="status">{{'ACCOUNT.WECHAT_EMAIL_CHOICE_TIP' | translate}}</div>
+      }
+      <div class="login-tip" role="status">
+        {{ (phoneNeedsBinding ? 'ACCOUNT.PHONE_EMAIL_CHOICE_TIP' : 'ACCOUNT.WECHAT_EMAIL_CHOICE_TIP') | translate }}
+      </div>
       <button type="button" class="login-btn" [disabled]="socialPending" (click)="chooseEmailBinding(true)">
-        {{'ACCOUNT.BIND_EMAIL_NOW' | translate}}
+        {{ (phoneNeedsBinding ? 'ACCOUNT.BIND_EMAIL' : 'ACCOUNT.BIND_EMAIL_NOW') | translate }}
       </button>
-      <button type="button" class="skip-email-btn" [disabled]="socialPending" (click)="completeWechatLogin(true)">
-        {{'ACCOUNT.SKIP_EMAIL' | translate}}
+      <button type="button" class="skip-email-btn" [disabled]="socialPending" (click)="completeEmailChoice(true)">
+        {{ (phoneNeedsBinding ? 'ACCOUNT.PHONE_SKIP_EMAIL' : 'ACCOUNT.SKIP_EMAIL') | translate }}
       </button>
-      <p class="binding-note">{{'ACCOUNT.VIRTUAL_EMAIL_TIP' | translate}}</p>
+      <p class="binding-note">{{ (phoneNeedsBinding ? 'ACCOUNT.PHONE_SKIP_EMAIL_TIP' : 'ACCOUNT.VIRTUAL_EMAIL_TIP') | translate }}</p>
       <button type="button" class="back-to-email-btn" [disabled]="socialPending" (click)="cancelBinding()">
         {{'ACCOUNT.BACK_TO_LOGIN' | translate}}
       </button>
     </div>
     } @else {
     <form class="form-box" (ngSubmit)="login()" #formBox="ngForm">
-      @if (registering && !wechatNeedsBinding) {
-        <p class="registration-intro">{{ 'ACCOUNT.REGISTER_HELP' | translate }}</p>
+      @if (registering && !needsEmailChoice) {
+        <p class="registration-intro">{{ (method === 'phone' ? 'ACCOUNT.PHONE_REGISTER_HELP' : 'ACCOUNT.REGISTER_HELP') | translate }}</p>
         @if (phoneAvailable) {
           <div class="registration-methods" role="group" [attr.aria-label]="'ACCOUNT.REGISTER' | translate">
             @for (option of registrationMethods; track option) {
@@ -90,7 +94,7 @@
             }
           </div>
         }
-      } @else if ((canRestoreSession || canRetryProfile) && !wechatNeedsBinding) {
+      } @else if ((canRestoreSession || canRetryProfile) && !needsEmailChoice) {
         <button type="button" class="retry-session" [disabled]="socialPending" (click)="restoreSession()">
           @if (canRetryProfile) { <i class="fa-light fa-cloud-exclamation" aria-hidden="true"></i> }
           {{ 'ACCOUNT.RETRY_SESSION' | translate }}
@@ -207,7 +211,7 @@
         <p class="login-status" role="status" aria-live="polite">{{ loginStatus | translate }}</p>
       }
       <button type="submit" class="login-btn" [disabled]="codeBusy || expiredEntry || (registering && !registrationAgreed)">
-        {{ (wechatNeedsBinding ? 'ACCOUNT.BIND_EMAIL_AND_LOGIN' : registering ? 'ACCOUNT.REGISTER_LOGIN' : 'ACCOUNT.LOGIN') | translate }}
+        {{ (needsEmailChoice ? 'ACCOUNT.BIND_EMAIL_AND_LOGIN' : registering ? 'ACCOUNT.REGISTER_LOGIN' : 'ACCOUNT.LOGIN') | translate }}
       </button>
       <div class="login-consent">
         @if (registering) {
@@ -225,8 +229,8 @@
         <button type="button" class="link-text" (click)="openUrl(PRIVACY_POLICY,'隐私政策')">{{'ACCOUNT.PRIVACY_POLICY' | translate}}</button>
         </span>
       </div>
-      @if (wechatNeedsBinding) {
-      <div class="login-tip">{{'ACCOUNT.WECHAT_BIND_TIP' | translate}}</div>
+      @if (needsEmailChoice) {
+      <div class="login-tip">{{ (phoneNeedsBinding ? 'ACCOUNT.PHONE_BIND_TIP' : 'ACCOUNT.WECHAT_BIND_TIP') | translate }}</div>
       <button type="button" class="back-to-email-btn" [disabled]="socialPending" (click)="chooseEmailBinding(false)">
         {{'ACCOUNT.BACK_TO_EMAIL_CHOICE' | translate}}
       </button>
@@ -238,7 +242,7 @@
       }
     </form>
 
-    @if (!wechatNeedsBinding && !registering) {
+    @if (!needsEmailChoice && !registering) {
     <div class="social-login">
       <div class="social-divider">
         <span>{{'ACCOUNT.OR_LOGIN_WITH' | translate}}</span>
