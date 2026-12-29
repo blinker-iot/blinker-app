@@ -277,30 +277,3 @@
     </div>
   </div>
 </ion-content>
-
-@if (detail; as view) {
-  <ion-modal #detailOverlay [isOpen]="true" [attr.aria-label]="view.item.name"
-    (didPresent)="templatePresented(view)" (willDismiss)="overlayWillDismiss(view)"
-    (didDismiss)="templateDismissed(view)">
-    <ng-template>
-      <app-official-template-detail [view]="view" (closeDetail)="closeTemplate(view)" (enlarge)="openPicture($event, view)" />
-    </ng-template>
-  </ion-modal>
-}
-@if (picture; as image) {
-  <ion-modal #pictureOverlay class="official-template-picture" [isOpen]="true" aria-label="查看大图"
-    (didPresent)="picturePresented(image)" (willDismiss)="overlayWillDismiss(image)"
-    (didDismiss)="pictureDismissed(image)">
-    <ng-template>
-      <div class="expanded-picture">
-        <button type="button" aria-label="关闭大图" (click)="closePicture(image)">
-          <i class="fa-light fa-xmark" aria-hidden="true"></i>
-        </button>
-        <button type="button" class="zoom" [attr.aria-label]="image.zoomed ? '缩小' : '放大'" (click)="image.zoomed = !image.zoomed">
-          <i [class]="image.zoomed ? 'fa-light fa-minus' : 'fa-light fa-plus'" aria-hidden="true"></i>
-        </button>
-        <img [class.zoomed]="image.zoomed" [src]="image.path" alt="官方界面与案例" decoding="async" />
-      </div>
-    </ng-template>
-  </ion-modal>
-}

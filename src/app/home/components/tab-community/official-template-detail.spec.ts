@@ -1,7 +1,7 @@
 import { TestBed } from '@angular/core/testing';
 import type { Router } from '@angular/router';
 import { Clipboard } from '@capacitor/clipboard';
-import { NavController, provideIonicAngular } from '@ionic/angular/standalone';
+import { ModalController, NavController, provideIonicAngular } from '@ionic/angular/standalone';
 import type { TranslateService } from '@ngx-translate/core';
 import { BehaviorSubject, EMPTY, Subject } from 'rxjs';
 import { DataService } from '../../../core/services/data.service';
@@ -15,6 +15,7 @@ import { takeTemplateKeyRequest } from '../../../sections/guide/key-device/offic
 import { KeyDeviceGuidePage } from '../../../sections/guide/key-device/key-device.page';
 import { officialTemplates } from './official-templates';
 import { OfficialTemplateDetailComponent } from './official-template-detail';
+import { OfficialTemplateOverlayComponent, type TemplateOverlayContent } from './official-template-overlay';
 import { TabCommunityComponent } from './tab-community';
 
 vi.mock('@capacitor/clipboard', () => ({ Clipboard: { write: vi.fn() } }));
@@ -66,17 +67,22 @@ describe('official template detail', () => {
     return { component, data, users, imports, consoles, themes, layouts, nav, view, fetch, digest, key };
   }
 
-  function withParent() {
+  async function withParent() {
     const f = setup();
     // Keep the parent event stream idle while the detail drives navigation.
     const router: Pick<Router, 'events'> = { events: EMPTY };
-    const page = new TabCommunityComponent({} as TranslateService, router as unknown as Router);
-    page.openTemplate(item);
-    const view = page.detail!;
     const dismiss = vi.fn(async () => true);
-    page.detailOverlay = { dismiss };
+    const dialog = Object.assign(document.createElement('div'), { dismiss, present: vi.fn(async () => {}) });
+    const create = vi.fn(async (_options: Parameters<ModalController['create']>[0]) => dialog);
+    const page = new TabCommunityComponent({} as TranslateService, router as unknown as Router,
+      { create } as unknown as ModalController, f.data as unknown as DataService);
+    await page.openTemplate(item);
+    const view = page.detail!;
+    const content = create.mock.calls[0][0].componentProps!['content'] as TemplateOverlayContent;
+    expect(content.detail).toBe(view);
+    expect(dialog.present).toHaveBeenCalledTimes(1);
     f.component.view = view;
-    f.component.closeDetail.subscribe(() => { void page.closeTemplate(view); });
+    f.component.closeDetail.subscribe(content.close);
     return { ...f, view, page, dismiss };
   }
 
@@ -87,22 +93,69 @@ describe('official template detail', () => {
     vi.unstubAllGlobals();
   });
 
-  async function renderDetail(selected = item) {
+  async function configureDetail() {
     const f = setup();
     f.component.ngOnDestroy();
     await TestBed.configureTestingModule({
-      imports: [OfficialTemplateDetailComponent],
+      imports: [OfficialTemplateDetailComponent, OfficialTemplateOverlayComponent],
       providers: [provideIonicAngular({ animated: false }),
         { provide: DataService, useValue: f.data }, { provide: UserService, useValue: f.users },
         { provide: OriginalLayoutApplyService, useValue: f.layouts }, { provide: NavController, useValue: f.nav },
         { provide: DeviceConsoleService, useValue: f.consoles }, { provide: LegacyImportService, useValue: f.imports }],
     }).compileComponents();
+    return f;
+  }
+
+  async function renderDetail(selected = item) {
+    const f = await configureDetail();
     const fixture = TestBed.createComponent(OfficialTemplateDetailComponent);
     fixture.componentRef.setInput('view', { item: selected, opened: true });
     fixture.detectChanges();
     const el = fixture.nativeElement as HTMLElement;
     return { f, fixture, el };
   }
+
+  it('renders the guarded detail and binds its own enlarge and close outputs through the controller content', async () => {
+    await configureDetail();
+    const wrapper = TestBed.createComponent(OfficialTemplateOverlayComponent);
+    const close = vi.fn(), enlarge = vi.fn();
+    const detail = { item, opened: true };
+    wrapper.componentRef.setInput('content', { detail, close, enlarge });
+    wrapper.detectChanges();
+    const el = wrapper.nativeElement as HTMLElement;
+    expect(el.querySelector('app-official-template-detail ion-title')?.textContent?.trim()).toBe(item.name);
+    const picture = el.querySelector<HTMLButtonElement>('button.picture')!;
+    picture.click();
+    expect(enlarge).toHaveBeenCalledExactlyOnceWith(item.screenshot.path);
+    detail.opened = false;
+    picture.click();
+    expect(enlarge).toHaveBeenCalledTimes(1);
+    el.querySelector<HTMLElement>('ion-buttons ion-button')!.click();
+    expect(close).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps the independent picture controls and zoom state outside the detail component', async () => {
+    await configureDetail();
+    const wrapper = TestBed.createComponent(OfficialTemplateOverlayComponent);
+    const close = vi.fn();
+    const picture = { path: item.screenshot.path, zoomed: false };
+    wrapper.componentRef.setInput('content', { picture, close, enlarge: vi.fn() });
+    wrapper.detectChanges();
+    const el = wrapper.nativeElement as HTMLElement;
+    expect(el.querySelector('app-official-template-detail')).toBeNull();
+    expect(el.querySelector('.expanded-picture img')?.getAttribute('src')).toBe(picture.path);
+    const zoom = el.querySelector<HTMLButtonElement>('button[aria-label="放大"]')!;
+    zoom.click();
+    wrapper.detectChanges();
+    expect(el.querySelector('img.zoomed')).not.toBeNull();
+    expect(zoom.getAttribute('aria-label')).toBe('缩小');
+    zoom.click();
+    wrapper.detectChanges();
+    expect(picture.zoomed).toBe(false);
+    expect(close).not.toHaveBeenCalled();
+    el.querySelector<HTMLButtonElement>('button[aria-label="关闭大图"]')!.click();
+    expect(close).toHaveBeenCalledTimes(1);
+  });
 
   it('renders three distinct actions before the actual screenshot and only mapped case images', async () => {
     const { f, el } = await renderDetail();
@@ -184,7 +237,7 @@ describe('official template detail', () => {
   });
 
   it.each(['cancelled', 'rejected'] as const)('revokes a %s navigation and passes only one unforgeable info object on success', async reason => {
-    const f = withParent();
+    const f = await withParent();
     if (reason === 'cancelled') f.nav.navigateForward.mockResolvedValueOnce(false);
     else f.nav.navigateForward.mockRejectedValueOnce(new Error('route'));
     await f.component.create();
@@ -207,7 +260,7 @@ describe('official template detail', () => {
   });
 
   it('requires explicit owner selection and confirmation, then retries navigation without a second write', async () => {
-    const f = withParent();
+    const f = await withParent();
     await f.component.existing();
     const choices = f.component.choices()!;
     expect(choices.map(c => c.id)).toEqual([owner]);
@@ -230,7 +283,7 @@ describe('official template detail', () => {
   });
 
   it.each(['close', 'leave', 'account'] as const)('does not navigate after %s during a pending template read', async reason => {
-    const f = withParent();
+    const f = await withParent();
     const pending = f.component.create();
     expect(f.fetch).toHaveBeenCalledTimes(1);
     if (reason === 'close') f.component.closeDetail.emit();
