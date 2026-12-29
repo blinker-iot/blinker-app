@@ -1,12 +1,13 @@
 import { Bbp2ErrorCode, Bbp2Frame, Bbp2FrameFlag, Bbp2MessageKind,
-  DeviceV2Ack, DeviceV2Manifest, DeviceV2ManifestField } from './types';
+  DeviceV2Ack, DeviceV2CommandFeedback, DeviceV2Manifest, DeviceV2ManifestField } from './types';
 import { DeviceV2Store } from './store';
 import { DeviceV2CommandOutcomeUnknownError } from './command-outcome';
 import { DirectTimeOptions, DirectTimeResponder } from './direct-time';
-import { DIRECT_FEATURE_TELEMETRY } from './direct-hello';
+import { DIRECT_COMMAND_FRAME_BYTES, DIRECT_FEATURE_TELEMETRY, hasDirectCommandFields } from './direct-hello';
+import { DirectCommandLifecycle, type DirectProperty } from './direct-command-lifecycle';
 import { DeviceV2TelemetryLease, DeviceV2TelemetryManager, DeviceV2TelemetryOptions,
   validateDeviceV2TelemetryFields } from './telemetry';
-import { CborReader, decodeAckBody, decodeCachedManifest, decodeErrorBody, decodeEventBody, decodeManifestPageBody,
+import { CborReader, decodeAckBody, decodeCommandAckBody, decodeCachedManifest, decodeErrorBody, decodeEventBody, decodeManifestPageBody,
   decodePatchBody, decodeStatePageBody, decodeTelemetryDataBody, decodeTelemetryStatusBody,
   encodeAckBody, encodeCommandBody, encodeManifestAcceptBody, encodeManifestRequestBody,
   encodeStateRequestBody, encodeTelemetryControlBody, hexToBytes } from './codec';
@@ -44,6 +45,7 @@ export class DirectDeviceProtocolError extends Error {
 }
 
 interface PendingRequest {
+  property?: DirectProperty;
   checkWindow?: () => void;
   sequence: number;
   kind: Bbp2MessageKind;
@@ -67,6 +69,8 @@ export class DirectDeviceSession {
   private stateValue: DirectDeviceSessionState = 'ready';
   private pending?: PendingRequest;
   private lastAck?: DeviceV2Ack;
+  private lastAckBody?: Uint8Array;
+  private readonly commands?: DirectCommandLifecycle;
   private operations: Promise<void> = Promise.resolve();
   private closePromise?: Promise<void>;
   private terminalError?: Error;
@@ -81,7 +85,7 @@ export class DirectDeviceSession {
     private readonly channel: DirectDeviceFrameChannel,
     store = new DeviceV2Store(),
     private readonly requestTimeoutMs = 6000,
-    capabilities?: DirectTimeOptions,
+    capabilities?: DirectTimeOptions & { checkCommandAccess?: () => void },
     private manifestCache?: DirectManifestCache,
   ) {
     if (!Number.isInteger(requestTimeoutMs) || requestTimeoutMs < 1) {
@@ -90,6 +94,10 @@ export class DirectDeviceSession {
     this.logicalDeviceId = channel.logicalDeviceId;
     this.store = store;
     this.time = capabilities ? new DirectTimeResponder(capabilities) : undefined;
+    if (capabilities?.checkCommandAccess && (capabilities.permissions & 3) === 3
+      && capabilities.maxFrameSize >= DIRECT_COMMAND_FRAME_BYTES && hasDirectCommandFields(capabilities.features)) {
+      this.commands = new DirectCommandLifecycle(this.logicalDeviceId, store, capabilities.checkCommandAccess);
+    }
     // Capabilities gate optional operations, not authentication. Permissions
     // are the existing Method 2/carrier result; the device rechecks both.
     this.telemetrySupported = !!capabilities && (capabilities.features & DIRECT_FEATURE_TELEMETRY) !== 0;
@@ -182,27 +190,56 @@ export class DirectDeviceSession {
 
   refresh(): Promise<void> {
     return this.enqueue(async () => {
+      const resume = this.commands?.beforeRefresh();
       this.manifestCache = undefined;
       this.invalidateManifest();
       await this.synchronizeTarget();
+      resume?.();
     });
   }
 
+  subscribeCommandFeedback(listener: () => void): () => void {
+    return this.commands?.subscribe(listener) ?? (() => undefined);
+  }
+
+  commandFeedback(key: string): DeviceV2CommandFeedback | undefined {
+    return this.stateValue === 'ready' ? this.commands?.feedback(key) : undefined;
+  }
+
+  retireCommandFeedback(): void {
+    this.commands?.retire();
+  }
+
   command(endpointKey: string, value: unknown): Promise<DeviceV2Ack> {
+    const check = this.commands?.capture();
     return this.enqueue(async () => {
       for (let attempt = 0; attempt < 2; attempt += 1) {
+        check?.();
         await this.synchronizeTarget();
+        check?.();
+        const field = this.field(endpointKey);
+        const selected = this.commands?.prepare(field, value);
+        check?.();
+        if (selected) {
+          // A submitted property can never fall through to the legacy retry.
+          try {
+            const receipt = await this.exchange(Bbp2MessageKind.PropertyCommand,
+              Bbp2FrameFlag.AckRequired | Bbp2FrameFlag.IdMode, selected.body,
+              Bbp2MessageKind.Ack, Bbp2FrameFlag.IsResponse, undefined, selected.property);
+            return decodeCommandAckBody(receipt.body);
+          } finally { this.commands!.finish(selected.property); }
+        }
         try {
           const request = await this.exchange(
             Bbp2MessageKind.Command,
             Bbp2FrameFlag.AckRequired | Bbp2FrameFlag.IdMode,
-            encodeCommandBody(this.field(endpointKey), value),
+            encodeCommandBody(field, value),
             Bbp2MessageKind.Ack,
             Bbp2FrameFlag.IsResponse,
           );
           return decodeAckBody(request.body);
         } catch (error) {
-          if (attempt === 0 && error instanceof DirectDeviceProtocolError
+          if (!this.commands && attempt === 0 && error instanceof DirectDeviceProtocolError
             && (error.code === Bbp2ErrorCode.ManifestConflict
               || error.code === Bbp2ErrorCode.NegotiationRequired)) {
             this.invalidateManifest();
@@ -358,13 +395,16 @@ export class DirectDeviceSession {
     responseKind: Bbp2MessageKind,
     responseFlags: number,
     window?: SynchronizationWindow,
+    property?: DirectProperty,
   ): Promise<Bbp2Frame> {
     window?.check();
     this.assertReady();
     if (this.pending) return Promise.reject(new Error('Device Direct request is already pending'));
     const frame = this.channel.createFrame(kind, flags, body);
+    if (property) this.commands!.begin(property, frame.sequence);
     return new Promise<Bbp2Frame>((resolve, reject) => {
       const pending: PendingRequest = {
+        property,
         checkWindow: window?.check,
         sequence: frame.sequence,
         kind: responseKind,
@@ -373,7 +413,9 @@ export class DirectDeviceSession {
         reject,
       };
       // A lost maintenance receipt needs an authenticated query, never a replay.
-      const maximumAttempts = kind !== Bbp2MessageKind.NetworkMaintenance && (flags & Bbp2FrameFlag.AckRequired) !== 0 ? 2 : 1;
+      const maximumAttempts = !property && !(this.commands && kind === Bbp2MessageKind.Command)
+        && kind !== Bbp2MessageKind.NetworkMaintenance
+        && (flags & Bbp2FrameFlag.AckRequired) !== 0 ? 2 : 1;
       let attempts = 0;
       const send = async (): Promise<void> => {
         attempts += 1;
@@ -393,7 +435,7 @@ export class DirectDeviceSession {
           if (this.pending !== pending) return;
           this.pending = undefined;
           const failure = asError(error, 'Device Direct request send failed');
-          reject(failure);
+          reject(property ? new DeviceV2CommandOutcomeUnknownError('publish-rejected', attempts) : failure);
           this.fail(failure);
           return;
         }
@@ -408,7 +450,7 @@ export class DirectDeviceSession {
           this.pending = undefined;
           // A command write completed on the direct carrier. Losing its reply
           // is different from timing out before sending a command.
-          reject(kind === Bbp2MessageKind.Command
+          reject(property || kind === Bbp2MessageKind.Command
             ? new DeviceV2CommandOutcomeUnknownError('reply-timeout', attempts)
             : error);
           this.fail(error);
@@ -433,6 +475,17 @@ export class DirectDeviceSession {
 
   private async receive(frame: Bbp2Frame): Promise<void> {
     this.assertReady(); // A receive resolving after close must not send a reply.
+    if (this.commands && frame.kind === Bbp2MessageKind.CommandFields) {
+      // Device push, not a Route response. Do not enqueue behind the State
+      // request that the device can still be processing.
+      await this.commands.declare(frame, () => this.channel.send(this.channel.createFrame(
+        Bbp2MessageKind.Ack, Bbp2FrameFlag.IsResponse, encodeAckBody(frame.sequence))));
+      return;
+    }
+    if (this.commands && frame.kind === Bbp2MessageKind.CommandResult) {
+      this.commands.result(frame);
+      return;
+    }
     if (frame.kind === Bbp2MessageKind.TimeRequest) {
       const response = this.time?.reply(frame);
       if (response) await this.channel.send(response);
@@ -473,15 +526,15 @@ export class DirectDeviceSession {
     }
     const pending = this.pending;
     pending?.checkWindow?.();
-    const ack = frame.kind === Bbp2MessageKind.Ack && frame.flags === Bbp2FrameFlag.IsResponse
-      ? decodeAckBody(frame.body) : undefined;
+    const isAck = frame.kind === Bbp2MessageKind.Ack && frame.flags === Bbp2FrameFlag.IsResponse;
     // A reliable request may be retried before its first ACK reaches App.
     // The child then sends a fresh secure record / frame sequence for the
     // same confirmation. Ignore only the last exact ACK body, never a reply
     // for the currently pending sequence or a changed revision/status.
-    if (ack && pending?.sequence !== ack.acknowledgedSequence
-      && this.lastAck?.acknowledgedSequence === ack.acknowledgedSequence
-      && this.lastAck.stateRevision === ack.stateRevision) return;
+    if (isAck && this.lastAck && pending?.sequence !== this.lastAck.acknowledgedSequence
+      && this.lastAckBody?.length === frame.body.length
+      && this.lastAckBody.every((byte, index) => byte === frame.body[index])) return;
+    const ack = isAck ? (pending?.property ? decodeCommandAckBody(frame.body) : decodeAckBody(frame.body)) : undefined;
     if (frame.kind === Bbp2MessageKind.Error) {
       if (frame.flags !== Bbp2FrameFlag.IsResponse || !pending) {
         throw new Error('Device Direct Error does not match a request');
@@ -503,7 +556,9 @@ export class DirectDeviceSession {
       if (ack.acknowledgedSequence !== pending.sequence) {
         throw new Error('Device Direct Ack sequence does not match the request');
       }
+      if (pending.property) this.commands!.accept(pending.property, ack);
       this.lastAck = ack;
+      this.lastAckBody = frame.body.slice();
     } else if (frame.sequence !== pending.sequence) {
       throw new Error('Device Direct response sequence does not match the request');
     }
@@ -585,6 +640,7 @@ export class DirectDeviceSession {
   }
 
   private invalidateManifest(): void {
+    this.commands?.invalidate();
     this.telemetry.reset(true);
     this.store.invalidate(this.logicalDeviceId);
   }
@@ -594,11 +650,14 @@ export class DirectDeviceSession {
     this.terminalError = error;
     this.stateValue = 'closed';
     this.lastAck = undefined;
+    this.lastAckBody = undefined;
+    this.commands?.close();
     this.telemetry.reset();
     const pending = this.pending;
     if (pending) {
       this.settle(pending);
-      pending.reject(error);
+      pending.reject(pending.property ? new DeviceV2CommandOutcomeUnknownError(
+        notify ? 'reply-invalid' : 'session-ended', 1) : error);
     }
     this.store.resetSession();
     this.closePromise = this.channel.close()

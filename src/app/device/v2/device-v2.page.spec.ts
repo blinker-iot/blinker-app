@@ -119,8 +119,8 @@ function harness(
   viewActive = true,
   consoles?: any,
   context?: ReturnType<typeof previewContext>,
-  feedback?: { watchCommandFeedback: (id: string) => Subject<string>;
-    commandFeedback: (id: string, key: string) => DeviceV2CommandFeedback | undefined },
+  feedback?: { watchCommandFeedback: (id: string, carrier: DeviceUiConnectivitySnapshot['activeTransport']) => Subject<string>;
+    commandFeedback: (id: string, key: string, carrier: DeviceUiConnectivitySnapshot['activeTransport']) => DeviceV2CommandFeedback | undefined },
 ) {
   const state = new BehaviorSubject(initial);
   const events = new Subject<DeviceUiEvent>();
@@ -224,7 +224,7 @@ describe('DeviceV2Page UI port lifecycle', () => {
     return panel;
   }
 
-  function cloudSwitch(initial?: DeviceV2CommandFeedback) {
+  function cloudSwitch(initial?: DeviceV2CommandFeedback, source: DeviceUiConnectivitySnapshot['activeTransport'] = 'cloud') {
     const context = previewContext();
     const snap = snapshot();
     const field = snap.endpoints[0];
@@ -232,10 +232,10 @@ describe('DeviceV2Page UI port lifecycle', () => {
     const changes = new Subject<string>();
     let latest = initial;
     const app = harness(snap, undefined, undefined, true, { get: vi.fn().mockResolvedValue(undefined) }, context, {
-      watchCommandFeedback: () => changes,
-      commandFeedback: (id, key) => id === logicalDeviceId && key === field.key ? latest : undefined,
+      watchCommandFeedback: (_, carrier) => carrier === source ? changes : new Subject<string>(),
+      commandFeedback: (id, key, carrier) => carrier === source && id === logicalDeviceId && key === field.key ? latest : undefined,
     });
-    app.connectivity.next({ ...app.connectivity.value, activeTransport: 'cloud', cloudSessionState: 'ready' });
+    app.connectivity.next({ ...app.connectivity.value, activeTransport: source, cloudSessionState: 'ready' });
     return { ...app, changes, field, context,
       publish(next?: DeviceV2CommandFeedback) { latest = next; changes.next(logicalDeviceId); },
       card: () => app.page.panelCards.find(c => c.field.key === 'power')! };
@@ -376,10 +376,11 @@ describe('DeviceV2Page UI port lifecycle', () => {
     } finally { page.ngOnDestroy(); }
   });
 
-  it('reads existing feedback on entry and renders optional outcomes without interpreting missing actual as off', async () => {
-    const { page, field, card, publish, port } = cloudSwitch({ phase: 'accepted', target: true });
+  it.each(['cloud', 'ble', 'lan'] as const)('reads %s feedback on entry and renders optional outcomes without interpreting missing actual as off', async source => {
+    const { page, field, card, publish, port, changes, connectivity } = cloudSwitch({ phase: 'accepted', target: true }, source);
     try {
       await vi.waitFor(() => expect(page.canControl).toBe(true));
+      expect(changes.observed).toBe(true);
       const panel = bindPanel(page);
       const accepted = card();
       expect(accepted.value).toBe(true);
@@ -402,6 +403,10 @@ describe('DeviceV2Page UI port lifecycle', () => {
       publish();
       expect(card().value).toBe(false);
       expect(card().error).toBe('');
+      connectivity.next({ ...connectivity.value, activeTransport: source === 'cloud' ? 'ble' : 'cloud' });
+      expect(changes.observed).toBe(false);
+      publish({ phase: 'accepted', target: true });
+      expect(card().value).toBe(false);
     } finally { page.ngOnDestroy(); }
   });
 
@@ -453,8 +458,8 @@ describe('DeviceV2Page UI port lifecycle', () => {
     expect(changes.observed).toBe(false);
   });
 
-  it('projects only the original mode-1 button, keeping its endpoint identity and rejecting a stale press', async () => {
-    const { page, field, publish, port } = cloudSwitch({ phase: 'accepted', target: true });
+  it.each(['cloud', 'ble', 'lan'] as const)('projects %s feedback only on the original mode-1 button, keeping its endpoint identity and rejecting a stale press', async source => {
+    const { page, field, publish, port } = cloudSwitch({ phase: 'accepted', target: true }, source);
     const board = new OriginalBoardComponent();
     const tile = new OriginalTileComponent();
     const widget = { type: 'btn', mode: 1, key: field.key, x: 0, y: 0, cols: 2, rows: 2, lstyle: 0 };

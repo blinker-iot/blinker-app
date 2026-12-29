@@ -8,10 +8,11 @@ import { BBP2_FEATURE_TIME_SYNC, CborReader, decodeFrame, encodeCanonicalArray a
   encodeCanonicalByteString as b, encodeCanonicalMap as m, encodeCanonicalUnsigned as u, encodeFrame } from '../../protocol/device-v2';
 import { Bbp2FrameFlag, Bbp2MessageKind } from '../../protocol/device-v2/types';
 
-function fixture(capacity: number, accepted?: number, loseAnswer = false, maintenance?: boolean) {
+function fixture(capacity: number, accepted?: number, loseAnswer = false, maintenance?: boolean, commands?: boolean) {
   const proof = new Uint8Array(32).fill(7), payload = new Uint8Array(53);
   payload[0] = 0x81; payload.fill(1, 1, 17); new DataView(payload.buffer).setUint32(17, 15, false); payload.set(proof, 21);
-  const hello = (packet?: number, mode = false) => m([[0, u(0)], [1, a([u(2)])], [2, u(0x22e3 | BBP2_FEATURE_TIME_SYNC | (mode ? 1 << 29 : 0))],
+  const hello = (packet?: number, mode = false, fields = false) => m([[0, u(0)], [1, a([u(2)])],
+    [2, u((0x22e3 | BBP2_FEATURE_TIME_SYNC | (mode ? 1 << 29 : 0) | (fields ? 0xc0000000 : 0)) >>> 0)],
     [3, u(512)], [4, u(512)], [8, a([u(2)])], [9, u(4)],
     ...(packet === undefined ? [] : [[12, u(packet)]] as Array<[number, Uint8Array]>)]);
   const response = (kind: Bbp2MessageKind, sequence: number, body: Uint8Array) => encodeFrame({
@@ -22,9 +23,9 @@ function fixture(capacity: number, accepted?: number, loseAnswer = false, mainte
     .mockResolvedValueOnce(response(Bbp2MessageKind.Hello, 1, hello()))
     .mockResolvedValueOnce(response(Bbp2MessageKind.AuthResult, 2, m([[0, u(2)], [1, u(0)], [2, b(payload)]])))
     .mockResolvedValueOnce(response(Bbp2MessageKind.AuthResult, 3, m([[0, u(2)], [1, u(1)]])));
-  if (capacity > 20 || maintenance !== undefined) {
+  if (capacity > 20 || maintenance !== undefined || commands !== undefined) {
     if (loseAnswer) receive.mockRejectedValueOnce(Error('BLE_DIRECT_RECEIVE_TIMEOUT'));
-    else receive.mockResolvedValueOnce(response(Bbp2MessageKind.Hello, 4, hello(accepted,maintenance)));
+    else receive.mockResolvedValueOnce(response(Bbp2MessageKind.Hello, 4, hello(accepted, maintenance, commands)));
   }
   const link = {
     connect: vi.fn(async () => undefined), disconnect: vi.fn(async () => { rejectPendingReceive?.(Error('closed')); }),
@@ -51,7 +52,7 @@ function fixture(capacity: number, accepted?: number, loseAnswer = false, mainte
     controllerId:credential.controllerId.slice(), controllerSecret:credential.controllerSecret.slice()})),
     captureScope:()=>scope,subscribeChanges:()=>()=>{} };
   const client = new BleDirectClient(link as unknown as BleDirectRecordLink, {} as any, store as any,
-    crypto, undefined, false, undefined, maintenance !== undefined);
+    crypto, undefined, false, commands !== undefined ? vi.fn() : undefined, maintenance !== undefined, commands !== undefined);
   const target = { profile: { mode: BleApplicationMode.Direct } } as BleDirectTarget;
   return { link, secure, client, target, scope, store };
 }
@@ -64,6 +65,24 @@ const appFeatures = (body: Uint8Array) => {
 
 describe('authenticated BLE packet-size activation', () => {
   afterEach(() => { vi.restoreAllMocks(); vi.clearAllMocks(); });
+
+  it.each([true, false])('offers both command bits only after Method 2 even at ATT20 (echo %s)', async echo => {
+    const { client, target, link, secure, scope } = fixture(20, undefined, false, undefined, echo);
+    const session = await client.connect('packet-test', target);
+    try {
+      expect(link.sendRecord).toHaveBeenCalledTimes(4);
+      expect(appFeatures(decodeFrame(link.sendRecord.mock.calls[0][0]).body) >>> 30).toBe(0);
+      expect(appFeatures(decodeFrame(secure.encrypt.mock.calls[0][0]).body) >>> 30).toBe(3);
+      expect(secure.encrypt.mock.invocationCallOrder[0]).toBeGreaterThan(
+        vi.mocked(DirectSecureInitiator.create).mock.invocationCallOrder[0]!);
+      expect(link.applyPacketSize).not.toHaveBeenCalled();
+      if (echo) {
+        scope.mockImplementation(() => { throw Error('retired'); });
+        await expect(session.command('power', true)).rejects.toThrow('retired');
+        expect(link.sendRecord).toHaveBeenCalledTimes(4);
+      }
+    } finally { await session.close(); }
+  });
 
   it.each([true,false])('only enables maintenance after the encrypted answer at ATT20 (echo %s)',async enabled=>{
     const {client,target,link,scope,store} = fixture(20,undefined,false,enabled);

@@ -5,6 +5,7 @@ import { Bbp2Frame, Bbp2FrameFlag as Flag, Bbp2MessageKind as Kind,
   BBP2_FEATURE_TIME_SYNC, encodeTimeRequest, decodeTimeResponse } from '../../protocol/device-v2';
 import { decodeDirectDeviceHelloBody, encodeDirectAppHelloBody } from '../../protocol/device-v2/direct-hello';
 import { DirectDeviceSession } from '../../protocol/device-v2/direct-session';
+import { decodeAckBody, decodePropertyCommandBody } from '../../protocol/device-v2/codec';
 import { LocalAccessAuthorization, SelfLocalAccessRequest } from './client';
 import { openLocalDeviceSession } from './session';
 
@@ -73,6 +74,33 @@ class FakeSecureClient {
 afterEach(() => vi.useRealTimers());
 
 describe('transport-authenticated LAN self BBP session (fake secure byte port)', () => {
+  it.each([1, 2] as const)('accepts a pushed six-key declaration during State on granted LAN profile %i', async securityProfile => {
+    const client = new FakeSecureClient();
+    client.helloBody = hello({features: 0xc00000c3});
+    const respond = client.respond;
+    let token: Uint8Array | undefined;
+    client.respond = frame => {
+      if (frame.kind === Kind.StateRequest) {
+        client.emit(encodeFrame({kind: Kind.CommandFields, sequence: 91, flags: Flag.AckRequired,
+          body: hexToBytes('a6000101010258204c765bdde27719d7beac22883b160c8b592b22d94844cd90911d3ec6c66a9dbf03010402054101')}));
+      }
+      if (frame.kind === Kind.PropertyCommand) {
+        token = decodePropertyCommandBody(frame.body, session.store.snapshot(logicalDeviceId).manifest!.fields).token;
+        client.reply(frame, Kind.Ack, encodeAckBody(frame.sequence, undefined, token));
+      } else respond(frame);
+    };
+    const session = await openLocalDeviceSession(client, {...request, securityProfile}, new AbortController().signal);
+    try {
+      const ack = await session.command('power', true);
+      expect(client.sent.map(frame => frame.kind)).toEqual([
+        Kind.Hello, Kind.ManifestRequest, Kind.ManifestAccept, Kind.StateRequest, Kind.Ack, Kind.PropertyCommand,
+      ]);
+      expect(decodeAckBody(client.sent[4].body)).toEqual({acknowledgedSequence: 91});
+      expect(token).toHaveLength(16);
+      expect(ack.acceptedToken).toEqual(token);
+    } finally { await session.close(); }
+  });
+
   it.each([
     { permissions: 1, features: 0xc3 | BBP2_FEATURE_TIME_SYNC, replies: false },
     { permissions: 3, features: 0xc3 | BBP2_FEATURE_TIME_SYNC, replies: true },
@@ -83,6 +111,8 @@ describe('transport-authenticated LAN self BBP session (fake secure byte port)',
     const session = await openLocalDeviceSession(client,
       { ...request, permissions: test.permissions === 1 ? 3 : 1 }, new AbortController().signal);
     try {
+      expect(client.sent[0].body).toEqual(encodeDirectAppHelloBody('transport', 400, true, undefined,
+        true, false, false, test.permissions === 3));
       const nonce = new Uint8Array(16).fill(7), before = Date.now();
       client.emit(encodeFrame({ kind: Kind.TimeRequest, sequence: 51, flags: 0, body: encodeTimeRequest(nonce) }));
       await session.refresh(); // Barrier after the request; state remains usable even for Observer/old peers.
@@ -166,7 +196,7 @@ describe('transport-authenticated LAN self BBP session (fake secure byte port)',
     try {
       expect(session).toBeInstanceOf(DirectDeviceSession);
       expect(client.sent.map(frame => frame.kind)).toEqual([Kind.Hello, Kind.ManifestRequest, Kind.ManifestAccept, Kind.StateRequest]);
-      expect(client.sent[0]!.body).toEqual(encodeDirectAppHelloBody('transport', 400, true));
+      expect(client.sent[0]!.body).toEqual(encodeDirectAppHelloBody('transport', 400, true, undefined, true, false, false, true));
       expect(session.store.snapshot(logicalDeviceId)).toMatchObject({ manifestAccepted: true, stateFresh: true });
       await expect(session.command('power', true)).resolves.toMatchObject({ stateRevision: 2 });
       expect(client.sent.at(-1)!.flags).toBe(Flag.AckRequired | Flag.IdMode);

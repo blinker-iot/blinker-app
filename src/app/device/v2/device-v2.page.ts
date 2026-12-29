@@ -752,11 +752,11 @@ export class DeviceV2Page implements OnInit, OnChanges, OnDestroy {
   // precede the send Promise, so always re-read it rather than latching an ACK.
   private switchTarget(field: DeviceUiEndpoint) {
     if (field.role !== 'property' || field.valueType !== 'boolean' || !field.readable || typeof field.value !== 'boolean'
-      || !this.canControl || !this.allowedEndpoint(field) || this.activeTransport !== 'cloud'
+      || !this.canControl || !this.allowedEndpoint(field)
       || !this.host.authenticated || this.historySession !== this.host.sessionVersion || this.customMode
       || this.editingOriginal || this.panelEditSession || this.device.config.hiddenEndpointKeys?.includes(field.key)
       || this.endpointsByKey.get(field.key) !== field) return;
-    const feedback = this.deviceUi.commandFeedback?.(this.logicalDeviceId, field.key);
+    const feedback = this.deviceUi.commandFeedback?.(this.logicalDeviceId, field.key, this.activeTransport);
     if (!feedback) return;
     const failed = feedback.phase === 'failed';
     const value = feedback.phase === 'accepted' ? feedback.target
@@ -1836,9 +1836,10 @@ export class DeviceV2Page implements OnInit, OnChanges, OnDestroy {
 
   private observeCommandFeedback(): void {
     this.feedbackWatch?.unsubscribe();
-    if (!this.synchronized || this.activeTransport !== 'cloud' || !this.host.authenticated
+    if (!this.synchronized || !this.host.authenticated
       || this.historySession !== this.host.sessionVersion) return;
-    this.feedbackWatch = this.deviceUi.watchCommandFeedback?.(this.logicalDeviceId).subscribe(() => this.requestRender());
+    this.feedbackWatch = this.deviceUi.watchCommandFeedback?.(this.logicalDeviceId, this.activeTransport)
+      .subscribe(() => this.requestRender());
     this.deviceSubscriptions.add(this.feedbackWatch);
   }
 

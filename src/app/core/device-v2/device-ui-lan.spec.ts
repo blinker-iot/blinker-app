@@ -74,6 +74,35 @@ function successor(h: ReturnType<typeof harness>) {
 }
 
 describe('existing page owner with background LAN candidate and one account MQTT', () => {
+  it.each([1, 3] as const)('reads only the current LAN grant and detaches late feedback on abort (%i)', async permissions => {
+    const h = harness(), update = vi.fn(), detach = vi.fn();
+    let notify: (() => void) | undefined;
+    const feedback = { phase: 'accepted', target: true };
+    const read = vi.fn(() => feedback);
+    Object.assign(h.session, { commandFeedback: read,
+      subscribeCommandFeedback(callback: () => void) { notify = callback; return detach; } });
+    const scope = h.ui.openConnection(id);
+    await scope.ready;
+    await h.promote(permissions);
+    const subscription = h.ui.watchCommandFeedback(id, 'lan').subscribe(update);
+    try {
+      expect(h.ui.commandFeedback(id, 'power', 'cloud')).toBeUndefined();
+      expect(h.ui.commandFeedback(id, 'power', 'ble')).toBeUndefined();
+      expect(h.ui.commandFeedback(id, 'power', 'lan')).toBe(permissions === 3 ? feedback : undefined);
+      expect(read).toHaveBeenCalledTimes(permissions === 3 ? 1 : 0);
+      expect(!!notify).toBe(permissions === 3);
+      notify?.();
+      expect(update).toHaveBeenCalledTimes(permissions === 3 ? 1 : 0);
+      h.data.sessionEpoch++;
+      expect(h.ui.commandFeedback(id, 'power', 'lan')).toBeUndefined();
+      scope.close();
+      await turn();
+      expect(detach).toHaveBeenCalledTimes(permissions === 3 ? 1 : 0);
+      notify?.();
+      expect(update).toHaveBeenCalledTimes(permissions === 3 ? 1 : 0);
+    } finally { scope.close(); subscription.unsubscribe(); }
+  });
+
   it.each([1, 3] as const)('counts a selected live LAN grant %s for card ordering without changing cloud presence', async permissions => {
     const h = harness();
     const device = { ...h.data.getDevice(id), data: { cloudReachable: false } };

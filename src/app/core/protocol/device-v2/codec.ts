@@ -1499,6 +1499,46 @@ export function decodeCommandFieldsBody(body: Uint8Array, manifest: DeviceV2Mani
   return { generation: bytesToHex(generation), epoch, bitmap, enabledIds };
 }
 
+// Device -> authenticated Direct session. There is no broker generation on
+// this wire and a seven-key Delivery must never pass as a device declaration.
+export function decodeDirectCommandFieldsBody(body: Uint8Array, manifest: DeviceV2Manifest):
+  Omit<DeviceV2CommandFields, 'generation'> {
+  const reader = new CborReader(body);
+  const key = (id: number) => {
+    if (reader.readUnsigned(5) !== id) throw Error('DIRECT_COMMAND_FIELDS_KEY');
+  };
+  if (body.length > 89 || reader.readMapSize(6) !== 6) throw Error('DIRECT_COMMAND_FIELDS_SIZE');
+  key(0);
+  if (reader.readUnsigned(1) !== 1) throw Error('DIRECT_COMMAND_FIELDS_VERSION');
+  key(1);
+  if (reader.readUnsigned() !== manifest.revision) throw Error('DIRECT_COMMAND_FIELDS_REVISION');
+  key(2);
+  const fp = reader.readBytes(BBP2_FINGERPRINT_BYTES);
+  if (fp.length !== BBP2_FINGERPRINT_BYTES || bytesToHex(fp) !== manifest.fingerprint) {
+    throw Error('DIRECT_COMMAND_FIELDS_FINGERPRINT');
+  }
+  key(3);
+  const epoch = reader.readUnsigned();
+  key(4);
+  const count = reader.readUnsigned(BBP2_MAX_MANIFEST_FIELDS);
+  key(5);
+  const bitmap = reader.readBytes(Math.ceil(count / 8));
+  if (!reader.finished || !epoch || count !== manifest.fields.length || bitmap.length !== Math.ceil(count / 8)
+    || ((count & 7) && bitmap[bitmap.length - 1] >>> (count & 7))) throw Error('DIRECT_COMMAND_FIELDS_INVALID');
+  const enabledIds = new Set<number>();
+  const ordered = [...manifest.fields].sort((a, b) => a.id - b.id);
+  let previous = 0;
+  for (const [index, field] of ordered.entries()) {
+    if (!Number.isInteger(field.id) || field.id <= previous || field.id > 0xffff) throw Error('DIRECT_COMMAND_FIELDS_ID');
+    previous = field.id;
+    if (!(bitmap[index >> 3] & (1 << (index & 7)))) continue;
+    requireLifecycleProperty(field);
+    if (field.type !== DeviceV2ValueType.Boolean) throw Error('DIRECT_COMMAND_FIELDS_TYPE');
+    enabledIds.add(field.id);
+  }
+  return { epoch, bitmap, enabledIds };
+}
+
 function requireLifecycleProperty(field: DeviceV2ManifestField): void {
   if (field.kind !== DeviceV2EndpointKind.Property || (field.access & 3) !== 3
     || (field.access & ~7) !== 0 || !Number.isInteger(field.id) || field.id < 1 || field.id > 0xffff) {

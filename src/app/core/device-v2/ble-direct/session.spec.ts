@@ -33,7 +33,9 @@ it('does not retry an unanswered network maintenance frame', async () => {
     expect(channel.sent.map(frame=>frame.kind)).toEqual([Bbp2MessageKind.NetworkMaintenance]);
   } finally { vi.useRealTimers(); await session.close(); }
 });
-import { BBP2_FEATURE_TIME_SYNC, encodeTimeRequest, decodeTimeResponse } from '../../protocol/device-v2/codec';
+import { BBP2_FEATURE_TIME_SYNC, encodeTimeRequest, decodeTimeResponse,
+  decodePropertyCommandBody, encodeAckBody, encodeCommandResultBody } from '../../protocol/device-v2/codec';
+import { DeviceV2CommandResultStatus as ResultStatus } from '../../protocol/device-v2/types';
 import {
   ControllerMutationOperation,
   encodeControllerMutationReceipt,
@@ -166,6 +168,200 @@ function installDevice(channel: FakeDirectChannel, rejectCommands = false): void
     }
   };
 }
+
+describe('negotiated self Direct command feedback', () => {
+  // Both properties are writable bools, so matching the type alone is insufficient.
+  const fp = 'ee677af7699c0cacad7cb8959feb1476f73ac77dedf11c9def06397074cab410';
+  const fields = (epoch = 1, mask = 1): Bbp2Frame => ({
+    kind: Bbp2MessageKind.CommandFields, flags: Bbp2FrameFlag.AckRequired, sequence: 70 + epoch,
+    body: concat(hexToBytes('a600010101025820' + fp + '03'), unsigned(epoch), hexToBytes('04020541'), unsigned(mask)),
+  });
+  function fixture(push: 'manifest' | 'state' | 'none' = 'manifest', timeout = 1000) {
+    const channel = new FakeDirectChannel(), check = vi.fn();
+    installDevice(channel);
+    const normal = channel.responder!;
+    const session = new BleDirectSession(channel, undefined, timeout, {
+      features: 0xc00022e3, permissions: 15, maxFrameSize: 512, checkCommandAccess: check,
+    });
+    const manifest = () => session.store.snapshot(logicalDeviceId).manifest!;
+    const commands = () => channel.sent.filter(f =>
+      f.kind === Bbp2MessageKind.Command || f.kind === Bbp2MessageKind.PropertyCommand);
+    const token = (request: Bbp2Frame) => decodePropertyCommandBody(request.body, manifest().fields).token;
+    const accept = (request: Bbp2Frame, receipt = token(request)) => channel.emit({
+      kind: Bbp2MessageKind.Ack, flags: Bbp2FrameFlag.IsResponse, sequence: 150,
+      body: encodeAckBody(request.sequence, undefined, receipt),
+    });
+    const result = (request: Bbp2Frame, actual?: boolean, failed = false, index = 0, idMode = false): Bbp2Frame => ({
+      kind: Bbp2MessageKind.CommandResult, flags: idMode ? Bbp2FrameFlag.IdMode : 0, sequence: 151,
+      body: encodeCommandResultBody(token(request), request.sequence, failed ? ResultStatus.Failed : ResultStatus.Succeeded,
+        { ...(failed ? { reason: 6 } : {}), ...(actual === undefined ? {} : { actual: { field: manifest().fields[index], value: actual } }) },
+        idMode),
+    });
+    channel.responder = request => {
+      if (request.kind === Bbp2MessageKind.ManifestRequest) {
+        channel.emit({ ...request, kind: Bbp2MessageKind.Manifest, flags: Bbp2FrameFlag.IsResponse,
+          body: hexToBytes('a60001015820' + fp + '0200030204020582a50065706f7765720100020003030401a50065616c61726d0100020003030402') });
+      } else if (request.kind === Bbp2MessageKind.StateRequest) {
+        channel.emit({ ...request, kind: Bbp2MessageKind.StatePage, flags: Bbp2FrameFlag.IsResponse | Bbp2FrameFlag.IdMode,
+          body: hexToBytes('a5000201000202030204a201f402f4') });
+        if (push === 'state') channel.emit(fields());
+      } else if (request.kind === Bbp2MessageKind.PropertyCommand) accept(request);
+      else {
+        normal(request);
+        if (push === 'manifest' && request.kind === Bbp2MessageKind.ManifestAccept) channel.emit(fields());
+      }
+    };
+    const feedback = () => session.commandFeedback('power');
+    const confirmations = () => channel.sent.filter(f => f.kind === Bbp2MessageKind.Ack);
+    return { session, channel, commands, confirmations, accept, result, feedback, check };
+  }
+
+  it('handles back-to-back ManifestAccept receipt and declaration, then settles without requiring a Result', async () => {
+    const { session, commands, confirmations, feedback, channel, result } = fixture();
+    try {
+      await session.synchronize();
+      expect(confirmations().map(f => decodeAckBody(f.body).acknowledgedSequence)).toEqual([71]);
+      const ack = await session.command('power', true);
+      expect(ack.acceptedToken).toHaveLength(16);
+      expect(commands()[0].flags).toBe(Bbp2FrameFlag.IdMode | Bbp2FrameFlag.AckRequired);
+      expect(feedback()).toEqual({ phase: 'accepted', target: true });
+      await session.command('alarm', true); // Checked/not claimed.
+      expect(commands().map(f => f.kind)).toEqual([Bbp2MessageKind.PropertyCommand, Bbp2MessageKind.Command]);
+      channel.emit(result(commands()[0], true));
+      await vi.waitFor(() => expect(feedback()).toEqual({ phase: 'succeeded', target: true, actual: true }));
+      expect(session.store.snapshot(logicalDeviceId).values['power'].value).toBe(false);
+    } finally { await session.close(); }
+  });
+
+  it('never sends a bool before a positive or negative declaration, including while its ACK is in flight', async () => {
+    const { session, channel, commands, confirmations } = fixture('state');
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    channel.beforeSend = async f => { if (f.kind === Bbp2MessageKind.Ack) await gate; };
+    try {
+      await session.synchronize();
+      await vi.waitFor(() => expect(confirmations()).toHaveLength(1));
+      for (const key of ['power', 'alarm']) {
+        await expect(session.command(key, true)).rejects.toThrow('DIRECT_COMMAND_FIELDS_UNCONFIRMED');
+      }
+      expect(commands()).toHaveLength(0);
+      release();
+      channel.emit(fields()); // ACKing an identical retry does not change the generation.
+      await vi.waitFor(() => expect(confirmations()).toHaveLength(2));
+      await session.command('power', true);
+      expect(commands().map(f => f.kind)).toEqual([Bbp2MessageKind.PropertyCommand]);
+    } finally { release(); await session.close(); }
+  });
+
+  it('does not guess legacy before the first push or after invalidation, and retires an old epoch', async () => {
+    const { session, channel, confirmations, commands, feedback } = fixture('none');
+    try {
+      await session.synchronize();
+      await expect(session.command('power', true)).rejects.toThrow('DIRECT_COMMAND_FIELDS_UNCONFIRMED');
+      expect(commands()).toHaveLength(0);
+      channel.emit(fields());
+      await vi.waitFor(() => expect(confirmations()).toHaveLength(1));
+      await session.command('power', true);
+      channel.emit(fields(2, 0));
+      await vi.waitFor(() => expect(confirmations()).toHaveLength(2));
+      expect(feedback()).toBeUndefined();
+      await session.command('power', false);
+      expect(commands().map(f => f.kind)).toEqual([Bbp2MessageKind.PropertyCommand, Bbp2MessageKind.Command]);
+      await session.refresh();
+      await session.command('power', false);
+      expect(commands().at(-1)?.kind).toBe(Bbp2MessageKind.Command);
+      session.store.invalidate(logicalDeviceId);
+      await expect(session.command('power', true)).rejects.toThrow('DIRECT_COMMAND_FIELDS_UNCONFIRMED');
+      channel.emit(fields(1));
+      await vi.waitFor(() => expect(session.state).toBe('closed'));
+      expect(confirmations()).toHaveLength(2);
+    } finally { await session.close(); }
+  });
+
+  it('resumes only a confirmed identical schema after manual refresh and cannot retain feedback across revocation', async () => {
+    const { session, channel, feedback, check, commands, confirmations } = fixture('none');
+    try {
+      await session.synchronize();
+      channel.emit(fields());
+      await vi.waitFor(() => expect(confirmations()).toHaveLength(1));
+      await session.command('power', true);
+      expect(feedback()?.phase).toBe('accepted');
+      await session.refresh();
+      expect(feedback()).toBeUndefined();
+      await session.command('power', false);
+      expect(commands().map(frame => frame.kind)).toEqual([Bbp2MessageKind.PropertyCommand, Bbp2MessageKind.PropertyCommand]);
+      check.mockImplementation(() => { throw Error('revoked'); });
+      expect(feedback()).toBeUndefined();
+      await expect(session.command('power', true)).rejects.toThrow('revoked');
+      expect(commands()).toHaveLength(2);
+    } finally { await session.close(); }
+  });
+
+  it('buffers only the first correlated result before acceptance and rejects wrong or extra actual fields', async () => {
+    const { session, channel, feedback, result, accept } = fixture();
+    const changed = vi.fn();
+    session.subscribeCommandFeedback(changed);
+    try {
+      await session.synchronize();
+      channel.responder = request => {
+        if (request.kind !== Bbp2MessageKind.PropertyCommand) return;
+        channel.emit(result(request, false, true, 1)); // Same type, wrong key.
+        const extra = result(request, false, true, 0, true);
+        extra.body = hexToBytes(bytesToHex(extra.body).replace('020103a101f4040605', '020103a201f402f4040605'));
+        channel.emit(extra);
+        channel.emit(result(request, true));
+        channel.emit(result(request, false, true));
+        accept(request);
+      };
+      await session.command('power', true);
+      expect(changed).toHaveBeenCalledOnce();
+      expect(feedback()).toEqual({ phase: 'succeeded', target: true, actual: true });
+      expect(session.store.snapshot(logicalDeviceId).values['power'].value).toBe(false);
+    } finally { await session.close(); }
+  });
+
+  it('ignores A after B, a wrong sequence, duplicate terminals and results on a retired carrier', async () => {
+    const { session, channel, commands, feedback, result, confirmations } = fixture();
+    try {
+      await session.synchronize();
+      await session.command('power', true);
+      await session.command('power', false);
+      const [a, b] = commands();
+      channel.emit(result(a, true));
+      channel.emit(result({ ...b, sequence: a.sequence }, false));
+      channel.emit(result(b, true, true, 0, true));
+      channel.emit(result(b, false));
+      channel.emit(fields());
+      await vi.waitFor(() => expect(confirmations()).toHaveLength(2));
+      expect(feedback()).toEqual({ phase: 'failed', target: false, actual: true, reason: 6 });
+      await session.command('power', true);
+      channel.emit(result(commands()[2], undefined, true));
+      await vi.waitFor(() => expect(feedback()).toEqual({ phase: 'failed', target: true, reason: 6 }));
+      session.retireCommandFeedback();
+      channel.emit(result(commands()[2], true));
+      channel.emit(fields());
+      await vi.waitFor(() => expect(confirmations()).toHaveLength(3));
+      expect(feedback()).toBeUndefined();
+    } finally { await session.close(); }
+  });
+
+  it.each(['timeout', 'token', 'ordinary'] as const)('does not replay an uncertain property receipt (%s)', async fault => {
+    const { session, channel, commands, accept } = fixture('manifest', 100);
+    try {
+      await session.synchronize();
+      channel.responder = request => {
+        if (fault === 'ordinary') channel.emit({ ...request, kind: Bbp2MessageKind.Ack,
+          flags: Bbp2FrameFlag.IsResponse, body: ackBody(request.sequence) });
+        if (fault === 'token') accept(request, new Uint8Array(16).fill(5));
+      };
+      await expect(session.command('power', true)).rejects.toMatchObject({
+        code: 'DEVICE_V2_COMMAND_OUTCOME_UNKNOWN', publishAttempts: 1,
+      });
+      expect(commands().map(f => f.kind)).toEqual([Bbp2MessageKind.PropertyCommand]);
+      expect(session.state).toBe('closed');
+    } finally { await session.close(); }
+  });
+});
 
 describe('Direct Manifest cache negotiation', () => {
   function fixture() {

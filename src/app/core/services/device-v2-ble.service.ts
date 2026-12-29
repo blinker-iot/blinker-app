@@ -116,6 +116,7 @@ interface ActiveBleSession {
   detachState: () => void;
   detachEvents: () => void;
   detachErrors: () => void;
+  detachCommandFeedback?: () => void;
   admission?: BleDirectConnectionAdmission;
 }
 
@@ -229,6 +230,8 @@ export class DeviceV2BleService implements EdgeGatewayChildControl, OnDestroy {
     abort: AbortController; promise: Promise<RegistrationPresenceBinding>; waiters: number;
   }>();
   private readonly credentialChanges = new Subject<string>();
+  private readonly commandChanges = new Subject<string>();
+  readonly commandFeedbackChanges = this.commandChanges.asObservable();
   private readonly subscriptions = new Subscription();
   private readonly adapterEnabled = new BehaviorSubject<boolean | null>(null);
   private adapterMonitoring?: Promise<void>;
@@ -320,6 +323,7 @@ export class DeviceV2BleService implements EdgeGatewayChildControl, OnDestroy {
     this.subscriptions.unsubscribe();
     this.resetAccountSession();
     this.credentialChanges.complete();
+    this.commandChanges.complete();
     this.modeChanged.complete();
   }
 
@@ -1842,11 +1846,24 @@ export class DeviceV2BleService implements EdgeGatewayChildControl, OnDestroy {
     }
   }
 
+  commandFeedback(logicalDeviceId: string, key: string) {
+    const active = this.active;
+    if (active?.logicalDeviceId !== logicalDeviceId || active.admission || !this.appActive
+      || active.session.state !== 'ready' || !this.isCurrentAccount(active.context)
+      || this.isGatewayChild(logicalDeviceId)) return;
+    return active.session.commandFeedback?.(key);
+  }
+
+  retireCommandFeedback(logicalDeviceId: string): void {
+    if (this.active?.logicalDeviceId === logicalDeviceId) this.active.session.retireCommandFeedback?.();
+  }
+
   private client(
     link: BleDirectRecordLink = new CapacitorBleDirectRecordLink(),
     context: DeviceV2AccountContext = this.accountContext(),
     normalActive = false,
     maintenanceEnabled = false,
+    commandFieldsEnabled = false,
   ): BleDirectClient {
     return new BleDirectClient(
       link, this.accountBoundApi(context), this.credentialStore(context),
@@ -1857,6 +1874,7 @@ export class DeviceV2BleService implements EdgeGatewayChildControl, OnDestroy {
       this.admittedTypedTasks === true && normalActive,
       () => { this.assertAccount(context); if (!this.appActive) throw Error('ADMIN_TASK_PRIVATE_RETIRED'); },
       maintenanceEnabled,
+      commandFieldsEnabled,
     );
   }
 
@@ -2377,7 +2395,10 @@ export class DeviceV2BleService implements EdgeGatewayChildControl, OnDestroy {
         const cancelLink = () => { void link.disconnect().catch(() => undefined); };
         signal.addEventListener('abort', cancelLink, { once: true });
         try {
-          const client = this.client(link, context, !!taskBinding, !taskBootstrap);
+          const device = this.data.getDevice(logicalDeviceId);
+          const selfControl = !taskBootstrap && !admission && !!device && !isGatewayRoutedDevice(device)
+            && device.deviceType !== 'edge-hub' && !device.config?.disabled && !device.config?.isPreview;
+          const client = this.client(link, context, !!taskBinding, !taskBootstrap, selfControl);
           session = await client.connect(logicalDeviceId, target, taskBootstrap);
           this.taskClients.set(session, client);
           this.trackSession(session, link);
@@ -2444,6 +2465,9 @@ export class DeviceV2BleService implements EdgeGatewayChildControl, OnDestroy {
       this.setConnection(logicalDeviceId, 'stopped');
     });
     this.active = active;
+    active.detachCommandFeedback = session.subscribeCommandFeedback?.(() => {
+      if (this.active === active && this.isCurrentAccount(context)) this.commandChanges.next(logicalDeviceId);
+    });
     publish(session.store.snapshot(logicalDeviceId));
   }
 
@@ -2462,6 +2486,7 @@ export class DeviceV2BleService implements EdgeGatewayChildControl, OnDestroy {
       for (const listener of this.stateListeners) listener(active.logicalDeviceId, snapshot);
     }).then(() => { if (this.closing === task) this.closing = undefined; });
     this.closing = task;
+    this.commandChanges.next(active.logicalDeviceId);
     // Keep a rejected closing barrier: a new account/scope cannot turn unknown
     // physical capacity into a fresh scan. onClosed retires the caller early;
     // it is deliberately NOT an SDK-release notification.
@@ -2487,6 +2512,7 @@ export class DeviceV2BleService implements EdgeGatewayChildControl, OnDestroy {
   }
 
   private detach(active: ActiveBleSession): void {
+    active.detachCommandFeedback?.();
     active.detachState();
     active.detachEvents();
     active.detachErrors();

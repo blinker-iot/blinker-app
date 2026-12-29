@@ -41,6 +41,25 @@ const result = (tail: string, count = 4) => bytes(`a${count}00010150${tokenHex}$
 const accepted = (tail = '', count = 3) => bytes(`a${count}000702010350${tokenHex}${tail}`);
 
 describe('command lifecycle codec v1', () => {
+  it('separates six-key local declarations from broker deliveries and ranks sparse ids including disabled entries', () => {
+    const fingerprint = '41'.repeat(32);
+    const manifest = { revision: 1, fingerprint,
+      fields: [field({ id: 65535 }), field({ id: 1, key: 'other', access: 1 }), field({ id: 4096, key: 'checked' })] };
+    const body = (tail = '03010403054104') => bytes('a600010101025820' + fingerprint + tail);
+    const decode = (data: Uint8Array) => codec.decodeDirectCommandFieldsBody(data, manifest);
+    expect([...decode(body()).enabledIds]).toEqual([65535]);
+    expect(decode(body('03010403054100')).enabledIds.size).toBe(0);
+    expect(() => codec.decodeCommandFieldsBody(body(), manifest)).toThrow();
+    const cloud = bytes('a700010101025820' + fingerprint + '0301040305410406480000000000000001');
+    expect(() => decode(cloud)).toThrow();
+    for (const bad of ['03000403054104', '03010403054101', '03010403054108', '03010402054104', '0301040305410400']) {
+      expect(() => decode(body(bad))).toThrow();
+    }
+    expect(() => codec.decodeDirectCommandFieldsBody(body(), { ...manifest, fingerprint: '40'.repeat(32) })).toThrow();
+    expect(() => codec.decodeDirectCommandFieldsBody(body(), { ...manifest, revision: 2 })).toThrow();
+    manifest.fields[0].id = 4096;
+    expect(() => decode(body())).toThrow();
+  });
   it.each([
     ['property_command.id.true', () => lifecycle.encodePropertyCommandBody(field(), true, token()),
       'a3000101500102030405060708090a0b0c0d0e0f1002a101f5'],

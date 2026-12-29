@@ -8,6 +8,22 @@ const hello = (packet?: number) => m([
   ...(packet === undefined ? [] : [[12, u(packet)]] as Array<[number, Uint8Array]>),
 ]);
 describe('optional Direct BLE ATT limit', () => {
+  it('requires a solicited command declaration pair and full device frame budget', () => {
+    const device = (features: number, limit = 99) => m([
+      [0,u(0)], [1,a([u(2)])], [2,u((0x22e3 | features) >>> 0)], [3,u(limit)], [4,u(limit)], [8,a([u(2)])], [9,u(4)],
+    ]);
+    const decode = (bits: number, size?: number) =>
+      decodeDirectDeviceHelloBody(device(bits, size), 'controller', false, false, true);
+    expect(decode(0xc0000000).features).toBe(0xc00022e3);
+    expect(decode(0).features).toBe(0x22e3);
+    expect(() => decode(0x80000000)).toThrow();
+    expect(() => decode(0xc0000000, 98)).toThrow();
+    expect(() => decodeDirectDeviceHelloBody(device(0xc0000000), 'controller')).toThrow();
+    expect(encodeDirectAppHelloBody('transport', 98, false, undefined, true, false, false, true))
+      .toEqual(encodeDirectAppHelloBody('transport', 98));
+    expect(encodeDirectAppHelloBody('precloud-controller', 512, false, undefined, true, false, false, true))
+      .toEqual(encodeDirectAppHelloBody('precloud-controller', 512));
+  });
   it('requires explicit controller negotiation and enough room for the signed mode result', () => {
     const mode = 1 << 29;
     const device = (limit: number) => m([

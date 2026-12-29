@@ -319,6 +319,41 @@ describe('DeviceV2BleService presence identity', () => {
     expect(internal.opening).toBeUndefined();
   });
 
+  it('exposes command feedback only from the current active self session and account', async () => {
+    const source = { ...data, getDevice: () => ({ deviceType: 'ble', config: {} }) };
+    const service = createService({}, { save: vi.fn() }, source), internal = service as any;
+    const update = vi.fn(), detach = vi.fn(), retire = vi.fn();
+    let notify!: () => void;
+    const feedback = { phase: 'accepted', target: true };
+    const session = { state: 'ready', close: vi.fn(async () => undefined),
+      store: { subscribe: () => () => undefined, subscribeEvents: () => () => undefined,
+        snapshot: () => ({ manifestAccepted: false }) },
+      subscribeErrors: () => () => undefined,
+      subscribeCommandFeedback(callback: () => void) { notify = callback; return detach; },
+      retireCommandFeedback: retire, commandFeedback: () => feedback };
+    internal.attach('ble_one', session, internal.accountContext());
+    const subscription = service.commandFeedbackChanges.subscribe(update);
+    try {
+      expect(service.commandFeedback('ble_other', 'power')).toBeUndefined();
+      expect(service.commandFeedback('ble_one', 'power')).toBe(feedback);
+      notify();
+      expect(update).toHaveBeenCalledExactlyOnceWith('ble_one');
+      service.retireCommandFeedback('ble_other');
+      expect(retire).not.toHaveBeenCalled();
+      service.retireCommandFeedback('ble_one');
+      expect(retire).toHaveBeenCalledOnce();
+      source.sessionEpoch++;
+      notify();
+      expect(service.commandFeedback('ble_one', 'power')).toBeUndefined();
+      expect(update).toHaveBeenCalledOnce();
+      await internal.closeActive();
+      expect(detach).toHaveBeenCalledOnce();
+      update.mockClear();
+      notify();
+      expect(update).not.toHaveBeenCalled();
+    } finally { subscription.unsubscribe(); service.ngOnDestroy(); }
+  });
+
   it('late native snapshots and events cannot populate a successor account or its Manifest cache', () => {
     const source = { ...data }, cache = { save: vi.fn() };
     const service = createService({} as any, cache as any, source as any), internal = service as any;

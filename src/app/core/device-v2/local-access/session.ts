@@ -1,6 +1,6 @@
 import { Bbp2Frame, Bbp2FrameFlag, Bbp2MessageKind, DeviceV2Store, decodeFrame, encodeFrame, isLogicalDeviceId } from '../../protocol/device-v2';
 import { DirectDeviceFrameChannel, DirectDeviceSession } from '../../protocol/device-v2/direct-session';
-import { decodeDirectDeviceHelloBody, encodeDirectAppHelloBody } from '../../protocol/device-v2/direct-hello';
+import { decodeDirectDeviceHelloBody, DIRECT_COMMAND_FRAME_BYTES, encodeDirectAppHelloBody } from '../../protocol/device-v2/direct-hello';
 import { LocalAccessClient, SelfLocalAccessRequest } from './client';
 
 type SecureClient = Pick<LocalAccessClient, 'maxFrameSize' | 'open' | 'send' | 'receive' | 'close'>;
@@ -98,17 +98,22 @@ export async function openLocalDeviceSession(client: SecureClient, input: SelfLo
     if (!isLogicalDeviceId(request.recipientLogicalDeviceId)) throw new Error('LOCAL_ACCESS_IDENTITY_INVALID');
     const authorization = await client.open(request, signal);
     channel.assertOpen();
+    // Both supported self profiles are authorized by open(). Discovery and
+    // requested permissions alone do not establish a controlling grant.
+    const offer = authorization.permissions === 3 && request.targetLogicalDeviceId === ''
+      && request.accessEpoch === 0 && request.topologyVersion === 0 && channel.maxFrameSize >= DIRECT_COMMAND_FRAME_BYTES;
     deadline = setTimeout(() => { void channel.close(); }, 15000);
     const hello = channel.createFrame(Bbp2MessageKind.Hello, 0,
-      encodeDirectAppHelloBody('transport', channel.maxFrameSize, true));
+      encodeDirectAppHelloBody('transport', channel.maxFrameSize, true, undefined, true, false, false, offer));
     await channel.send(hello);
     const response = await channel.receive();
     if (response.kind !== Bbp2MessageKind.Hello || response.flags !== Bbp2FrameFlag.IsResponse
       || response.sequence !== hello.sequence) throw new Error('LOCAL_ACCESS_HELLO_MISMATCH');
-    const peer = decodeDirectDeviceHelloBody(response.body, 'transport');
+    const peer = decodeDirectDeviceHelloBody(response.body, 'transport', false, false, offer);
     channel.maxFrameSize = Math.min(channel.maxFrameSize, peer.maxFrameSize, peer.maxReassemblySize);
     session = new DirectDeviceSession(channel, store, 6000, {
       permissions: authorization.permissions, features: peer.features, maxFrameSize: channel.maxFrameSize,
+      checkCommandAccess: offer ? () => channel.assertOpen() : undefined,
     });
     await session.synchronize();
     channel.assertOpen();

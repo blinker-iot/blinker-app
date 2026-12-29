@@ -1,4 +1,5 @@
-import { BBP2_FEATURE_TIME_SYNC, CborReader, bytesToHex, encodeCanonicalArray, encodeCanonicalMap, encodeCanonicalUnsigned } from './codec';
+import { BBP2_FEATURE_TIME_SYNC, BBP2_FEATURE_COMMAND_FIELDS, BBP2_FEATURE_COMMAND_LIFECYCLE,
+  CborReader, bytesToHex, encodeCanonicalArray, encodeCanonicalMap, encodeCanonicalUnsigned } from './codec';
 import { DeviceV2Manifest } from './types';
 import { DIRECT_TIME_MAX_FRAME_BYTES } from './direct-time';
 
@@ -16,6 +17,12 @@ export const DIRECT_FEATURE_ADMIN_TASK_TYPED_GRANT = 1 << 28;
 export const DIRECT_FEATURE_NETWORK_MAINTENANCE = 1 << 29;
 export const DIRECT_ADMIN_TASK_FEATURES = DIRECT_FEATURE_ADMIN_TASKS | DIRECT_FEATURE_ADMIN_TASK_DEVICE_PROOF | DIRECT_FEATURE_ADMIN_TASK_TYPED_GRANT;
 const REQUIRED_FEATURES = FEATURE_MANIFEST | FEATURE_ENDPOINT_IDS | FEATURE_RELIABLE | FEATURE_STATE_REVISION;
+// Direct carries the device's complete six-key declaration (89 bytes + header).
+export const DIRECT_COMMAND_FRAME_BYTES = 99;
+const COMMAND_FEATURES = (BBP2_FEATURE_COMMAND_FIELDS | BBP2_FEATURE_COMMAND_LIFECYCLE) >>> 0;
+export function hasDirectCommandFields(features: number): boolean {
+  return ((features & COMMAND_FEATURES) >>> 0) === COMMAND_FEATURES;
+}
 const CONTROLLER_FEATURES = REQUIRED_FEATURES | FEATURE_AUTHENTICATION
   | FEATURE_CONTROLLER_CONTROL | FEATURE_PRESENCE_KEY_CONTROL;
 
@@ -35,7 +42,8 @@ export interface DeviceDirectHello {
 }
 
 export function encodeDirectAppHelloBody(security: DirectHelloSecurity, maxFrameSize = 512, timeResponder = false,
-  blePacketSize?: number, telemetryRequested = true, typedAdminTasksRequested = false, maintenanceRequested = false): Uint8Array {
+  blePacketSize?: number, telemetryRequested = true, typedAdminTasksRequested = false, maintenanceRequested = false,
+  commandFieldsRequested = false): Uint8Array {
   if (!Number.isInteger(maxFrameSize) || maxFrameSize < 10 || maxFrameSize > 0xffff)
     throw new Error('DIRECT_APP_HELLO_LIMIT_INVALID');
   const precloud = security === 'precloud-controller';
@@ -44,11 +52,12 @@ export function encodeDirectAppHelloBody(security: DirectHelloSecurity, maxFrame
       | (telemetryRequested ? DIRECT_FEATURE_TELEMETRY : 0)
       | (timeResponder && maxFrameSize >= DIRECT_TIME_MAX_FRAME_BYTES ? BBP2_FEATURE_TIME_SYNC : 0)
       | (security === 'controller' && typedAdminTasksRequested === true && maxFrameSize >= 212 ? DIRECT_ADMIN_TASK_FEATURES : 0)
-      | (security === 'controller' && maintenanceRequested && maxFrameSize >= 127 ? DIRECT_FEATURE_NETWORK_MAINTENANCE : 0);
+      | (security === 'controller' && maintenanceRequested && maxFrameSize >= 127 ? DIRECT_FEATURE_NETWORK_MAINTENANCE : 0)
+      | (commandFieldsRequested && maxFrameSize >= DIRECT_COMMAND_FRAME_BYTES ? COMMAND_FEATURES : 0);
   const fields: Array<[number, Uint8Array]> = [
     [0, encodeCanonicalUnsigned(1)],
     [1, encodeCanonicalArray([encodeCanonicalUnsigned(2)])],
-    [2, encodeCanonicalUnsigned(features)],
+    [2, encodeCanonicalUnsigned(features >>> 0)],
     [3, encodeCanonicalUnsigned(maxFrameSize)],
     [4, encodeCanonicalUnsigned(maxFrameSize)],
   ];
@@ -63,7 +72,7 @@ export function encodeDirectAppHelloBody(security: DirectHelloSecurity, maxFrame
 }
 
 export function decodeDirectDeviceHelloBody(body: Uint8Array, security: DirectHelloSecurity, typedAdminTasksRequested = false,
-  maintenanceRequested = false): DeviceDirectHello {
+  maintenanceRequested = false, commandFieldsRequested = false): DeviceDirectHello {
   const reader = new CborReader(body);
   const count = reader.readMapSize(10);
   let role: number | undefined;
@@ -102,6 +111,7 @@ export function decodeDirectDeviceHelloBody(body: Uint8Array, security: DirectHe
     || methods?.length !== 1 || methods[0] !== 2 || reliableWindowField !== undefined
     || manifestRevision !== undefined || manifestFingerprint !== undefined;
   const knownFeatures = 0x2eff | BBP2_FEATURE_TIME_SYNC
+    | (commandFieldsRequested && !precloud ? COMMAND_FEATURES : 0)
     | (security === 'controller' ? DIRECT_FEATURE_NETWORK_MAINTENANCE : 0)
     | (security === 'controller' && typedAdminTasksRequested === true ? DIRECT_ADMIN_TASK_FEATURES : 0);
   if (role !== 0 || !versions?.includes(2) || features === undefined
@@ -116,11 +126,15 @@ export function decodeDirectDeviceHelloBody(body: Uint8Array, security: DirectHe
     throw new Error('DIRECT_DEVICE_HELLO_INVALID');
   }
   if (blePacketSize !== undefined && blePacketSize < 20) throw new Error('DIRECT_DEVICE_HELLO_INVALID');
+  if ((features & BBP2_FEATURE_COMMAND_FIELDS) &&
+    (!hasDirectCommandFields(features) || maxFrameSize < DIRECT_COMMAND_FRAME_BYTES)) {
+    throw new Error('DIRECT_COMMAND_FIELDS_INVALID');
+  }
   if (typedAdminTasksRequested && (security !== 'controller' || (features & DIRECT_ADMIN_TASK_FEATURES) !== DIRECT_ADMIN_TASK_FEATURES
     || maxFrameSize < 212 || maxReassemblySize < 212)) throw Error('ADMIN_TASK_TYPED_NEGOTIATION_REQUIRED');
   // An unsolicited bit on the cleartext greeting cannot grant access.
   if (!maintenanceRequested || maxFrameSize < 127) features &= ~DIRECT_FEATURE_NETWORK_MAINTENANCE;
-  return { features, maxFrameSize, maxReassemblySize, reliableWindow,
+  return { features: features >>> 0, maxFrameSize, maxReassemblySize, reliableWindow,
     ...(blePacketSize === undefined ? {} : { blePacketSize }),
     ...(manifestRevision === undefined ? {} : {
       manifest: { revision: manifestRevision, fingerprint: bytesToHex(manifestFingerprint!) },

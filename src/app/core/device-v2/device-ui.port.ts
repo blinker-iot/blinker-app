@@ -1,6 +1,6 @@
 import { Injectable, NgZone } from '@angular/core';
 import { directTaskCard, isGatewayRoutedDevice } from './device-routing';
-import { BehaviorSubject, filter, Observable, Subject, Subscription } from 'rxjs';
+import { BehaviorSubject, EMPTY, filter, Observable, Subject, Subscription } from 'rxjs';
 import type { BlinkerDevice } from '../model/device.model';
 
 import {
@@ -211,6 +211,7 @@ export class DeviceUiPort {
   private readonly offlineOpportunity = new BleOfflineOpportunity();
   private readonly commandGate = new EndpointCommandGate();
   private readonly lanChanges = new Subject<string>();
+  private readonly lanCommandChanges = new Subject<string>();
   private active = true;
 
   constructor(
@@ -559,6 +560,12 @@ export class DeviceUiPort {
       cache(id, session.store.snapshot(id));
 
       const detachCache = session.store.subscribe(cache);
+      if (permissions === 3) {
+        const detachCommands = session.subscribeCommandFeedback?.(() => {
+          if (this.lanSession(id) === session) this.lanCommandChanges.next(id);
+        });
+        if (detachCommands) entry.controller.signal.addEventListener('abort', detachCommands, { once: true });
+      }
 
       entry.controller.signal.addEventListener('abort', detachCache, { once: true });
       this.lanChanges.next(id);
@@ -1043,6 +1050,8 @@ export class DeviceUiPort {
       let detachLan = () => undefined;
 
       const invalidate = () => {
+        this.ble.retireCommandFeedback?.(logicalDeviceId);
+        this.lanSession(logicalDeviceId)?.retireCommandFeedback?.();
         this.zone.run(() => {
           subscriber.next({ accessInvalidated: true, manifestAccepted: false,
             manifestFingerprint: null, manifestRevision: null, stateRevision: null,
@@ -1144,12 +1153,24 @@ export class DeviceUiPort {
 
   /** Re-read commandFeedback on each notification, including invalidation.
    * Never replace the original endpoint passed to controls or history. */
-  watchCommandFeedback(logicalDeviceId: string): Observable<string> {
-    return this.deviceV2.commandFeedbackChanges.pipe(filter(id => id === logicalDeviceId));
+  watchCommandFeedback(logicalDeviceId: string, carrier = this.transport(logicalDeviceId).value): Observable<string> {
+    if (this.isGatewayChild(logicalDeviceId)) return EMPTY;
+    const changes = carrier === 'lan' ? this.lanCommandChanges
+      : carrier === 'ble' ? this.ble.commandFeedbackChanges : this.deviceV2.commandFeedbackChanges;
+    return changes?.pipe(filter(id => id === logicalDeviceId && this.transport(id).value === carrier)) ?? EMPTY;
   }
 
-  commandFeedback(logicalDeviceId: string, endpointKey: string): DeviceV2CommandFeedback | undefined {
-    if (this.transport(logicalDeviceId).value !== 'cloud' || this.isGatewayChild(logicalDeviceId)) return;
+  commandFeedback(logicalDeviceId: string, endpointKey: string, expected?: DeviceUiTransport): DeviceV2CommandFeedback | undefined {
+    const selected = this.transport(logicalDeviceId).value;
+    if ((expected && selected !== expected) || this.isGatewayChild(logicalDeviceId)
+      || this.manifestCache?.canDisplay?.(logicalDeviceId) === false) return;
+    if (selected === 'ble') return this.ble.commandFeedback?.(logicalDeviceId, endpointKey);
+    if (selected === 'lan') {
+      const entry = this.connections.get(logicalDeviceId)?.lan;
+      if (entry?.permissions !== 3) return;
+      try { assertDeviceV2AccountContext(this.data, entry.account); } catch { return; }
+      return this.lanSession(logicalDeviceId)?.commandFeedback?.(endpointKey);
+    }
     return this.deviceV2.commandFeedback(logicalDeviceId, endpointKey);
   }
 
@@ -1307,6 +1328,8 @@ export class DeviceUiPort {
 
     if (transport.value !== value) {
       this.deviceV2.retireCommandFeedback?.(logicalDeviceId);
+      if (transport.value === 'ble') this.ble.retireCommandFeedback?.(logicalDeviceId);
+      if (transport.value === 'lan') this.lanSession(logicalDeviceId)?.retireCommandFeedback?.();
       transport.next(value);
     }
   }
