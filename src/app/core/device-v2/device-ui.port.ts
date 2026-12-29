@@ -1,9 +1,11 @@
 import { Injectable, NgZone } from '@angular/core';
 import { directTaskCard, isGatewayRoutedDevice } from './device-routing';
-import { BehaviorSubject, Observable, Subject, Subscription } from 'rxjs';
+import { BehaviorSubject, filter, Observable, Subject, Subscription } from 'rxjs';
 import type { BlinkerDevice } from '../model/device.model';
 
 import {
+  DeviceV2Ack,
+  DeviceV2CommandFeedback,
   DeviceV2EndpointAccess,
   DeviceV2EndpointKind,
   DeviceV2Event,
@@ -1140,13 +1142,24 @@ export class DeviceUiPort {
     });
   }
 
-  async sendCommand(logicalDeviceId: string, endpointKey: string, value: unknown): Promise<void> {
+  /** Re-read commandFeedback on each notification, including invalidation.
+   * Never replace the original endpoint passed to controls or history. */
+  watchCommandFeedback(logicalDeviceId: string): Observable<string> {
+    return this.deviceV2.commandFeedbackChanges.pipe(filter(id => id === logicalDeviceId));
+  }
+
+  commandFeedback(logicalDeviceId: string, endpointKey: string): DeviceV2CommandFeedback | undefined {
+    if (this.transport(logicalDeviceId).value !== 'cloud' || this.isGatewayChild(logicalDeviceId)) return;
+    return this.deviceV2.commandFeedback(logicalDeviceId, endpointKey);
+  }
+
+  async sendCommand(logicalDeviceId: string, endpointKey: string, value: unknown): Promise<DeviceV2Ack | void> {
     const key = JSON.stringify([API.BASE_URL, this.data.auth?.uuid, this.data.sessionEpoch,
       logicalDeviceId, endpointKey]);
     return this.commandGate.run(key, () => this.dispatchCommand(logicalDeviceId, endpointKey, value));
   }
 
-  private async dispatchCommand(logicalDeviceId: string, endpointKey: string, value: unknown): Promise<void> {
+  private async dispatchCommand(logicalDeviceId: string, endpointKey: string, value: unknown): Promise<DeviceV2Ack | void> {
     if (this.manifestCache?.canDisplay?.(logicalDeviceId) === false) throw new Error('设备已移除或暂无访问权限');
     const device = this.data.getDevice(logicalDeviceId);
     if (device?.config?.isShared && (device.data?.canCommand !== true
@@ -1168,8 +1181,7 @@ export class DeviceUiPort {
       // Observe-only/endpoint-filtered sharing keeps writes on the original
       // ACL-enforcing cloud route BEFORE sending anything, not after failure.
       if (this.connections.get(logicalDeviceId)?.lan?.permissions !== 3) {
-        await this.deviceV2.command(logicalDeviceId, endpointKey, value);
-
+        await this.deviceV2.command(logicalDeviceId, endpointKey, value, true);
         return;
       }
 
@@ -1189,7 +1201,7 @@ export class DeviceUiPort {
     if (this.transport(logicalDeviceId).value === 'ble') {
       await this.ble.command(logicalDeviceId, endpointKey, value);
     } else {
-      await this.deviceV2.command(logicalDeviceId, endpointKey, value);
+      return this.deviceV2.command(logicalDeviceId, endpointKey, value);
     }
   }
 
@@ -1293,7 +1305,10 @@ export class DeviceUiPort {
   private selectTransport(logicalDeviceId: string, value: DeviceUiTransport): void {
     const transport = this.transport(logicalDeviceId);
 
-    if (transport.value !== value) transport.next(value);
+    if (transport.value !== value) {
+      this.deviceV2.retireCommandFeedback?.(logicalDeviceId);
+      transport.next(value);
+    }
   }
 
   private mapSnapshot(snapshot: DeviceV2TargetSnapshot): DeviceUiSnapshot {

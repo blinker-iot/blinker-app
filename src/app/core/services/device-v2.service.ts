@@ -7,6 +7,7 @@ import { getServiceRegion, type ServiceRegion } from '../../configs/service-regi
 import { assertDeviceV2AccountContext, captureDeviceV2AccountContext } from '../device-v2/account-scope';
 import { base64UrlEncode } from '../device-v2/base64url';
 import { DeviceV2AccountClient, DeviceV2AccountState, DeviceV2AccountSuspendedError } from '../device-v2/account-client';
+import { isGatewayRoutedDevice } from '../device-v2/device-routing';
 import { wiFiProvCloudBoundary } from '../device-v2/provisioning/wifiprov-cloud-boundary';
 import { openMqttDeviceV2Channel } from '../device-v2/mqtt-channel';
 import { GATEWAY_NO_AUTH_REPLAY } from '../injectable/server.interceptor';
@@ -14,6 +15,8 @@ import { AccountConnectionResponse, GatewayHttpError } from '../model/response.m
 import {
   BBP2_MAX_FRAME_BYTES,
   DeviceV2Ack,
+  DeviceV2CommandFeedback,
+  DeviceV2CommandScope,
   DeviceV2EndpointAccess,
   DeviceV2EndpointKind,
   DeviceV2Manifest,
@@ -60,6 +63,8 @@ interface BrokerSnapshotState extends BrokerSnapshotResource {
 export class DeviceV2Service implements OnDestroy {
   readonly state = new BehaviorSubject<DeviceV2AccountState>('idle');
   readonly store: DeviceV2Store;
+  private readonly commandChanges = new Subject<string>();
+  readonly commandFeedbackChanges = this.commandChanges.asObservable();
   private readonly client: DeviceV2AccountClient;
   private accountId?: string;
   private inventoryReset?: Promise<void>;
@@ -90,6 +95,28 @@ export class DeviceV2Service implements OnDestroy {
     this.client = new DeviceV2AccountClient(
       signal => this.readConnectionCredential(signal),
       (response, signal) => openMqttDeviceV2Channel(response.mqtt, undefined, signal),
+      {
+        // This callback only supplies the local access fence. The session
+        // requests the actual field bitmap from the negotiated physical route.
+        commandAccess: ({ account }): DeviceV2CommandScope | undefined => {
+          if (!account?.accountId || account.accountId !== data.auth?.uuid) return;
+          const authority = API.BASE_URL;
+          const epoch = data.sessionEpoch;
+          return (id, _fingerprint, key) => {
+            if (authority !== API.BASE_URL || epoch !== data.sessionEpoch || account.accountId !== data.auth?.uuid
+              || wiFiProvCloudBoundary.blocked || !manifestCache.canDisplay(id)) return;
+            const device = data.getDevice(id);
+            if (device?.config?.mode !== 'bbp2' || !device.cloudEnabled || device.deviceType === 'edge-hub'
+              || isGatewayRoutedDevice(device) || device.config.disabled || device.config.isPreview) return;
+            if (device.config.isShared && (device.data?.canCommand !== true
+              || (device.data.commandEndpointKeys !== null && (!Array.isArray(device.data.commandEndpointKeys)
+                || !device.data.commandEndpointKeys.includes(key))))) return;
+            const grant = manifestCache.scope(id);
+            return grant ? { grant, device } : undefined;
+          };
+        },
+        onCommandFeedback: id => zone.run(() => this.commandChanges.next(id)),
+      },
     );
     this.store = this.client.store;
     // The account store outlives individual device grants. Presence updates
@@ -189,6 +216,7 @@ export class DeviceV2Service implements OnDestroy {
     this.unsubscribeAccess();
     this.cancelCloudWork('stop');
     this.cancelReads.complete();
+    this.commandChanges.complete();
     this.unsubscribeBoundary();
     void this.client.stop().catch(() => undefined);
   }
@@ -323,8 +351,16 @@ export class DeviceV2Service implements OnDestroy {
     return this.client.reserveDirectPriority(logicalDeviceId, signal);
   }
 
-  command(logicalDeviceId: string, endpointKey: string, value: unknown): Promise<DeviceV2Ack> {
-    return this.client.command(logicalDeviceId, endpointKey, value);
+  command(logicalDeviceId: string, endpointKey: string, value: unknown, legacyOnly = false): Promise<DeviceV2Ack> {
+    return this.client.command(logicalDeviceId, endpointKey, value, legacyOnly);
+  }
+
+  commandFeedback(id: string, key: string): DeviceV2CommandFeedback | undefined {
+    return this.client.commandFeedback(id, key);
+  }
+
+  retireCommandFeedback(id: string): void {
+    this.client.retireCommandFeedback(id);
   }
 
   openTelemetry(

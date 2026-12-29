@@ -159,6 +159,7 @@
         @if (!menuOpen && !infoOpen) {
           <app-original-board [style.--plain-caption-ink]="imageReady ? null : '#333'"
             [chartLookup]="chartLookup" [cells]="cells" [endpoints]="endpoints" [hiddenKeys]="hiddenKeys" [pending]="pending"
+            [switchTargets]="devicePage && controlEnabled && !editing ? switchTargets : undefined"
             [offline]="devicePage && !connected" [editing]="editing" [showKeys]="showKeys && !choosingSkin"
             [enabled]="canControl" [controlScope]="controlScope" (command)="emit($event.item, $event.value)"
             (press)="beginPress($event)" (inspect)="select($event.item, $event.event)" />
@@ -202,6 +203,7 @@
         </nav>
       } @else if (!editing) {
         @for (msg of controlErrors(); track msg) { <p class="hint" role="status">{{ msg }}</p> }
+        @for (msg of switchNotices(); track $index) { <p class="hint" role="status">{{ msg }}</p> }
         @if (devicePage) {
           <ng-content select="[originalFooter]" />
         } @else if (record.previewOnly) { <p class="hint">仅供查看，未连接设备。</p> }

@@ -5,7 +5,7 @@ import { ThemeLinkService } from '../../core/services/theme-link';
 import type { NativeOriginalContext, OriginalLayoutContext } from '../imported-layout/original-draft';
 import { SessionLayoutPreviews } from './session-layout-previews';
 import { readDevicePanelMode } from '../device-panel-mode';
-import { formatValue, numericDraft } from './widgets/widget-kit';
+import { formatValue, numericDraft, variantOf } from './widgets/widget-kit';
 import { DeviceConsoleService, cloudConsole, consoleLayout, consoleWriteConflict, installConsole, installedConsoleRevision, canEditConsole } from '../../core/services/device-console.service';
 import { DEVICE_CONSOLE_HOST, DeviceConsoleHost } from '../../core/device-v2/console-host';
 import { CustomPanelFrameComponent } from '../custom-panel/custom-panel-frame.component';
@@ -52,6 +52,7 @@ import { Subscription } from 'rxjs';
 import { LegacyImportService } from '../../core/services/legacy-import.service';
 import { LegacyImportRecord, hasLegacyLayout, legacyImportPath } from '../../core/model/legacy-import.model';
 import { ImportedLayoutComponent } from '../imported-layout/imported-layout';
+import type { SwitchTargetDisplay } from '../imported-layout/original-board';
 import { readOriginalDocument } from '../imported-layout/imported-document';
 import { acceptsOriginalCommand, isPublicDebugText, originalReadings, type ImportedCommand } from '../imported-layout/original-binding';
 import { BlinkerDevice } from '../../core/model/device.model';
@@ -384,6 +385,19 @@ export class DeviceV2Page implements OnInit, OnChanges, OnDestroy {
     return originalReadings(fields, key => this.telemetryFields.get(key)?.value);
   }
 
+  // Only the mode-1 button consumes these projections. Keep the exact State
+  // objects for the command guard, simultaneous text bindings and charts.
+  get originalSwitchTargets(): ReadonlyMap<DeviceUiEndpoint, SwitchTargetDisplay> {
+    const targets = new Map<DeviceUiEndpoint, SwitchTargetDisplay>();
+    if (!this.showOriginal || this.savedCanvasReadOnly || this.legacyRecord?.previewOnly
+      || this.legacyRecord?.snapshot.disabled) return targets;
+    for (const field of this.snapshot.endpoints) {
+      const target = this.switchTarget(field);
+      if (target) targets.set(field, target);
+    }
+    return targets;
+  }
+
   protected debugOpen = false;
   // The layout may retain a previous panel across a disconnect or a cached
   // schema emission. Only a live State observation can enable this readout.
@@ -461,6 +475,10 @@ export class DeviceV2Page implements OnInit, OnChanges, OnDestroy {
       || scope !== this.controlScope || current !== field || this.pending.has(field.key)
       || this.device.config.hiddenEndpointKeys?.includes(field.key) || !this.allowedEndpoint(field)
       || !acceptsOriginalCommand(widget, field, value)) return;
+    if (widget.type === 'btn' && Number(widget['mode']) === 1) {
+      const target = this.switchTarget(field);
+      if (target && (target.value === undefined || value === target.value)) return;
+    }
     void this.send(field, value, scope);
   }
   readonly legacyPath = legacyImportPath;
@@ -586,6 +604,7 @@ export class DeviceV2Page implements OnInit, OnChanges, OnDestroy {
   private endpointsByKey = new Map<string, DeviceUiEndpoint>();
   private readonly subscriptions = new Subscription();
   private deviceSubscriptions = new Subscription();
+  private feedbackWatch?: Subscription;
 
   constructor(
     private readonly deviceUi: DeviceUiPort,
@@ -729,8 +748,37 @@ export class DeviceV2Page implements OnInit, OnChanges, OnDestroy {
       && this.snapshot.manifestAccepted && !this.snapshot.accessInvalidated;
   }
 
-  get panelCards(): PanelCard[] {
+  // The port owns the association with a command. Even an optional result can
+  // precede the send Promise, so always re-read it rather than latching an ACK.
+  private switchTarget(field: DeviceUiEndpoint) {
+    if (field.role !== 'property' || field.valueType !== 'boolean' || !field.readable || typeof field.value !== 'boolean'
+      || !this.canControl || !this.allowedEndpoint(field) || this.activeTransport !== 'cloud'
+      || !this.host.authenticated || this.historySession !== this.host.sessionVersion || this.customMode
+      || this.editingOriginal || this.panelEditSession || this.device.config.hiddenEndpointKeys?.includes(field.key)
+      || this.endpointsByKey.get(field.key) !== field) return;
+    const feedback = this.deviceUi.commandFeedback?.(this.logicalDeviceId, field.key);
+    if (!feedback) return;
+    const failed = feedback.phase === 'failed';
+    const value = feedback.phase === 'accepted' ? feedback.target
+      : failed ? feedback.actual : feedback.actual ?? feedback.target;
+    const state = value ? '开' : '关';
+    const result = failed ? (value === undefined ? '执行失败，状态未知' : '执行失败，返回' + state)
+      : feedback.phase === 'accepted' ? '已接受，目标' + state : '指令成功，结果' + state;
+    // A rejected or uncertain send can leave the previous command's feedback
+    // in the port, including a later result for that earlier command.
+    const previous = this.fieldErrors.has(field.key);
+    return { value, label: previous ? '此前：' + result : result, failed, previous,
+      accepted: feedback.phase === 'accepted' };
+  }
+
+  private panelSwitchTarget(widget: PageLayoutWidget, field: DeviceUiEndpoint) {
+    if (widget.type !== 'switch' || variantOf(widget) === 'hold') return;
+    return this.switchTarget(field);
+  }
+
+  get panelCards(): (PanelCard & { switchNotice?: string })[] {
     const widgets = this.widgets;
+    const announced = new Set<string>();
     return widgets.flatMap(widget => {
       const field = this.endpoint(widget);
       let error = field ? this.fieldError(field) : '';
@@ -743,14 +791,37 @@ export class DeviceV2Page implements OnInit, OnChanges, OnDestroy {
         if (widget !== owner) error = '';
       }
 
-      const alarmInbox = !!field && this.offersAlarmInbox(field);
-      return field ? [{ widget: { ...widget, title: this.fieldTitle(widget, field) }, field,
+      if (!field) return [];
+      const alarmInbox = this.offersAlarmInbox(field);
+      const target = this.panelSwitchTarget(widget, field);
+      const unknown = !!target && target.value === undefined;
+      const presented = { ...widget, title: this.fieldTitle(widget, field) };
+      let switchNotice: string | undefined;
+      if (target) {
+        // A slide uses the opposite label for its next action. Override only
+        // the visible state, and only on this rendering of the saved widget.
+        const variant = variantOf(widget);
+        presented.options = { ...widget.options, ...(variant === 'toggle'
+          ? { caption: target.label } : target.value ? { onText: target.label } : { offText: target.label }) };
+        if (target.previous && error) error = '本次：' + error;
+        if (target.failed && !target.previous) error = target.label;
+        const hidden = (variant === 'tile' && widget.options?.showState === false)
+          || (variant === 'slide' && widget.options?.showTitle === false);
+        if (hidden && (!target.failed || target.previous) && !announced.has(field.key)) {
+          announced.add(field.key);
+          switchNotice = [presented.title || field.key, target.label + (target.accepted ? '（执行未确认）' : ''),
+            '设备上报' + (field.value ? '开' : '关')].join(' · ');
+        }
+      }
+      const available = !unknown && this.canControl && this.allowedEndpoint(field);
+      return [{ widget: presented, field,
+        ...(switchNotice ? { switchNotice } : {}),
         ...(alarmInbox ? { alarmInbox } : {}),
-        value: this.value(field), extras: this.extras(widget),
+        value: target ? target.value : this.value(field), extras: this.extras(widget),
         history: this.history?.points(field.key),
-        display: this.display(field), draft: this.draft(field), error,
-        disabled: !alarmInbox && !this.readOnly && (this.pending.has(field.key) || !this.canControl || !this.allowedEndpoint(field)),
-        controlScope: this.controlScope, controlAvailable: this.canControl && this.allowedEndpoint(field) }] : [];
+        display: target?.label ?? this.display(field), draft: this.draft(field), error,
+        disabled: !alarmInbox && !this.readOnly && (this.pending.has(field.key) || !available),
+        controlScope: this.controlScope, controlAvailable: available }];
     });
   }
 
@@ -773,7 +844,11 @@ export class DeviceV2Page implements OnInit, OnChanges, OnDestroy {
       if ((action.kind === 'toggle' || action.kind === 'invoke') && this.pending.has(field.key)) return;
       if (action.kind === 'toggle') {
         const current = this.endpointsByKey.get(field.key);
-        if (!current || rendered.on !== (this.value(current) === true)) return;
+        if (!current) return;
+        const widget = this.widgets.find(w => w.widgetId === action.widgetId && w.endpointKey === current.key);
+        const target = widget && this.panelSwitchTarget(widget, current);
+        const on = target ? target.value : this.value(current) === true;
+        if (on === undefined || rendered.on !== on) return;
       }
     }
 
@@ -1135,6 +1210,7 @@ export class DeviceV2Page implements OnInit, OnChanges, OnDestroy {
     // Token renewal in the same session is not an account change.
     this.deviceSubscriptions.add(this.host.sessionChanges?.subscribe(() => {
       if (this.host.authenticated && this.historySession === this.host.sessionVersion) return;
+      this.feedbackWatch?.unsubscribe();
       this.debugOpen = false;
       this.requestRender();
       if (this.previews && cloudConsole(this.device)
@@ -1227,6 +1303,7 @@ export class DeviceV2Page implements OnInit, OnChanges, OnDestroy {
             this.holdEpoch += 1;
             this.retireCommandRoute();
             this.activeTransport = carrier;
+            this.observeCommandFeedback();
             this.releaseTelemetry();
             this.refreshTelemetry();
             this.requestRender();
@@ -1757,6 +1834,14 @@ export class DeviceV2Page implements OnInit, OnChanges, OnDestroy {
     }
   }
 
+  private observeCommandFeedback(): void {
+    this.feedbackWatch?.unsubscribe();
+    if (!this.synchronized || this.activeTransport !== 'cloud' || !this.host.authenticated
+      || this.historySession !== this.host.sessionVersion) return;
+    this.feedbackWatch = this.deviceUi.watchCommandFeedback?.(this.logicalDeviceId).subscribe(() => this.requestRender());
+    this.deviceSubscriptions.add(this.feedbackWatch);
+  }
+
   private synchronize(): Promise<void> {
     const logicalDeviceId = this.logicalDeviceId;
 
@@ -1796,6 +1881,7 @@ export class DeviceV2Page implements OnInit, OnChanges, OnDestroy {
       this.holdEpoch += 1;
       this.retireCommandRoute();
       this.synchronized = false;
+      this.feedbackWatch?.unsubscribe();
       this.liveDebugState = false;
 
       this.requestRender();
@@ -1810,6 +1896,7 @@ export class DeviceV2Page implements OnInit, OnChanges, OnDestroy {
         if (previous && previous !== connection) this.retireCommands(true);
         this.connection = connection;
         this.synchronized = true;
+        this.observeCommandFeedback();
         this.slowConnection = false;
 
         previous?.close();
@@ -1844,6 +1931,7 @@ export class DeviceV2Page implements OnInit, OnChanges, OnDestroy {
   }
 
   private cancelSynchronization(): void {
+    this.feedbackWatch?.unsubscribe();
     if (this.debugOpen) this.requestRender();
     this.debugOpen = false;
     this.liveDebugState = false;

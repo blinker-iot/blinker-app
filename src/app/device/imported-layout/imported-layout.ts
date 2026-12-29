@@ -1,7 +1,7 @@
 import { exportOriginalConfig } from './original-config-export';
 import type { ChartLookup } from './original-history';
 import { ChangeDetectorRef, Component, ElementRef, EventEmitter, HostListener, Input, OnChanges, OnDestroy, Output, SimpleChanges, ViewChild, inject } from '@angular/core';
-import { OriginalBoardComponent, cell, positions, type Cell } from './original-board';
+import { OriginalBoardComponent, cell, positions, type Cell, type SwitchTargetDisplay } from './original-board';
 import { OriginalWidgetEditorComponent } from './original-widget-editor.component';
 import { OriginalBackgroundPickerComponent } from './original-background-picker.component';
 import { OriginalBackdropDirective } from './original-backdrop.directive';
@@ -225,6 +225,7 @@ export class ImportedLayoutComponent implements OnChanges, OnDestroy {
   }
   infoOpen = false;
   @Input() endpoints: readonly DeviceUiEndpoint[] = [];
+  @Input() switchTargets?: ReadonlyMap<DeviceUiEndpoint, SwitchTargetDisplay>;
   @Input() capabilityNames?: readonly CapabilityDisplayMetadata[];
   @Input() generationScope = '';
   @Input() generationActive = false;
@@ -694,7 +695,36 @@ export class ImportedLayoutComponent implements OnChanges, OnDestroy {
   }
 
   controlErrors(): string[] {
-    return Array.from(new Set(this.cells.map(({widget}) => this.errors.get(widget.key)).filter(Boolean))) as string[];
+    const previous = new Set(Array.from(this.switchTargets?.keys() ?? [], field => field.key));
+    return Array.from(new Set(this.cells.map(({widget}) => {
+      const error = this.errors.get(widget.key);
+      return error && previous.has(widget.key) ? widget.key + ' · 本次：' + error : error;
+    }).filter(Boolean))) as string[];
+  }
+
+  switchNotices(): string[] {
+    if (!this.devicePage || !this.controlEnabled || !this.switchTargets?.size) return [];
+    // Include visible siblings without feedback when resolving duplicate titles.
+    const titles = new Map<DeviceUiEndpoint, string>();
+    const owners = new Map<string, string>();
+    const conflicts = new Set<string>();
+    for (const { widget } of this.cells) {
+      if (widget.type !== 'btn' || Number(widget['mode']) !== 1) continue;
+      const field = this.field(widget);
+      if (!field) continue;
+      const title = String(widget['t0'] || field.key).trim() || field.key;
+      if (owners.has(title) && owners.get(title) !== field.key) conflicts.add(title);
+      owners.set(title, field.key);
+      if (!titles.has(field)) titles.set(field, title);
+    }
+    const notices: string[] = [];
+    for (const [field, title] of titles) {
+      const target = this.switchTargets.get(field);
+      if (!target || this.pending.has(field.key)) continue;
+      const name = conflicts.has(title) ? title + '（' + field.key + '）' : title;
+      notices.push(name + ' · ' + target.label);
+    }
+    return notices;
   }
 
   enabled(w: OriginalWidget, field?: DeviceUiEndpoint): boolean {
