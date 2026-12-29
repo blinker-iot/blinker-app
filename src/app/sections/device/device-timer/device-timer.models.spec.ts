@@ -6,6 +6,8 @@ describe('Bluetooth task authorization failures', () => {
     ['TASK_BLE_AUTHORITY_CHANGED', '先核对当前设备的绑定'],
     ['TASK_IN_FLIGHT', '仍在处理中'],
     ['TASK_ISSUER_UNAVAILABLE', '暂时无法确认蓝牙定时授权'],
+    ['TASK_BLE_RATE_LIMITED', '请求过于频繁，请稍后手动查询任务结果，勿重复下发'],
+    ['TASK_BOOTSTRAP_RATE_LIMITED', '查询过于频繁，请稍后手动查询当前任务'],
     ['TASK_BLE_AUTH_SERVICE_UNAVAILABLE', '无法访问此设备的蓝牙定时授权服务'],
     ['TASK_BOOTSTRAP_STATUS_UNAVAILABLE', '手机联网'],
     ['TASK_BOOTSTRAP_STATUS_INVALID', '未通过核对'],

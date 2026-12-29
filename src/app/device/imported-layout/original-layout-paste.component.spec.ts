@@ -76,6 +76,16 @@ describe('original layout paste preview and confirmation', () => {
     expect(localStorage.length).toBe(0);
   });
 
+  it('keeps zero and cleared 2.0 titles in the ZIPSON checklist instead of substituting binding keys', async () => {
+    const t = await mount();
+    t.input('|{´type´´tex´´key´´counter´´t0´¤0}{´type´´btn´´key´´relay´´tex´´´´t0´´旧标题´}{´type´´num´´key´´level´}÷');
+    t.click('.parse-paste');
+    const names = Array.from(t.root.querySelectorAll('.paste-list li'), row => row.textContent!.split('·')[0].trim());
+    expect(names).toEqual(['0', '', 'level']);
+    expect(t.confirmed).not.toHaveBeenCalled();
+    expect(localStorage.length).toBe(0);
+  });
+
   it('draws a read-only ZIPSON board using the exact editor projection and discards it on cancel', async () => {
     const t = await mount();
     const layout = '{¨dashboard¨|{¨type¨¨tex¨¨key¨¨temp¨¨t0¨¨当前温度¨¨cols¨Í¨rows¨Ê´x´É´y´É}÷}';

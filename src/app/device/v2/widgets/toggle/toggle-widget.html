@@ -9,5 +9,9 @@
   }
 </span>
 
-<button type="button" class="sw" [class.sm]="options.size === 'sm'" [class.lg]="options.size === 'lg'" [class.on]="on" role="switch"
-  [attr.aria-checked]="on" [attr.aria-label]="title" [disabled]="card.disabled" (click)="toggle()"><i></i></button>
+@for (key of buttonKeys; track key.id) {
+  <button type="button" class="sw" [class.sm]="options.size === 'sm'" [class.lg]="options.size === 'lg'" [class.on]="on" role="switch"
+    [attr.aria-checked]="on" [attr.aria-label]="title" [disabled]="card.disabled"
+    (keydown)="buttonDown($event)" (keyup.space)="spaceOn = undefined" (blur)="spaceOn = undefined"
+    (click)="toggle()"><i></i></button>
+}

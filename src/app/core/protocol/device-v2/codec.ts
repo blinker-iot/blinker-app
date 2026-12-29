@@ -18,6 +18,9 @@ import {
   Bbp2RoutePeerKind,
   Bbp2ServerHello,
   DeviceV2Ack,
+  DeviceV2CommandFields,
+  DeviceV2CommandResult,
+  DeviceV2CommandResultStatus,
   DeviceV2EndpointAccess,
   DeviceV2EndpointKind,
   DeviceV2ErrorBody,
@@ -28,6 +31,7 @@ import {
   DeviceV2Patch,
   DeviceV2Presence,
   DeviceV2PresenceOperation,
+  DeviceV2PropertyCommand,
   DeviceV2StatePage,
   DeviceV2TelemetryControl,
   DeviceV2TelemetryData,
@@ -47,7 +51,7 @@ const MAX_ITEMS = 32;
 const MAX_DEPTH = 6;
 const MAX_HELLO_VERSIONS = 4;
 const MAX_RELIABLE_RECEIVE_WINDOW = 16;
-const KNOWN_FEATURES = 0x1fb3eff;
+const KNOWN_FEATURES = (0x1fb3eff | (1 << 30) | 0x80000000) >>> 0;
 const FEATURE_MANIFEST = 1 << 0;
 const FEATURE_ENDPOINT_IDS = 1 << 1;
 const FEATURE_RELIABLE_DELIVERY = 1 << 6;
@@ -66,6 +70,11 @@ export const BBP2_FEATURE_MANIFEST_CHANGED = 1 << 22;
 export const BBP2_FEATURE_STATE_RECOVERY = 1 << 23;
 // Recognized, but not advertised by default until a responder is installed.
 export const BBP2_FEATURE_TIME_SYNC = 1 << 24;
+// Recognized for explicit negotiation; not part of the default App HELLO.
+export const BBP2_FEATURE_COMMAND_LIFECYCLE = 1 << 30;
+export const BBP2_FEATURE_COMMAND_FIELDS = 0x80000000;
+// Full CommandFields Delivery with the maximum 256-field bitmap and uint32 revisions.
+export const BBP2_COMMAND_FIELDS_FRAME_BYTES = 154;
 
 const REQUIRED_APP_FEATURES = FEATURE_MANIFEST | FEATURE_ENDPOINT_IDS
   | FEATURE_RELIABLE_DELIVERY | FEATURE_STATE_REVISION | FEATURE_ROUTING;
@@ -81,6 +90,9 @@ const ROUTED_KINDS = new Set<number>([
   Bbp2MessageKind.StateRequest,
   Bbp2MessageKind.Patch,
   Bbp2MessageKind.Command,
+  Bbp2MessageKind.PropertyCommand,
+  Bbp2MessageKind.CommandResult,
+  Bbp2MessageKind.CommandFields,
   Bbp2MessageKind.Event,
   Bbp2MessageKind.Ack,
   Bbp2MessageKind.Error,
@@ -103,7 +115,14 @@ const ROUTED_KINDS = new Set<number>([
 ]);
 
 const textEncoder = new TextEncoder();
-const textDecoder = new TextDecoder('utf-8', { fatal: true });
+// CBOR strings are length-delimited. An initial U+FEFF is data, even in field keys.
+const textDecoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
+
+export function isDeviceV2FieldKey(value: unknown): value is string {
+  if (typeof value !== 'string' || !value || value.length > 64 || value.includes('\0')) return false;
+  const bytes = textEncoder.encode(value);
+  return bytes.length <= 64 && textDecoder.decode(bytes) === value;
+}
 
 function concat(...parts: Uint8Array[]): Uint8Array {
   const size = parts.reduce((total, part) => total + part.length, 0);
@@ -675,7 +694,11 @@ export function decodeFrame(payload: Uint8Array): Bbp2Frame {
   };
 }
 
-export function encodeAppHelloBody(maxFrameSize = 512, reliableWindow = 4): Uint8Array {
+export function encodeAppHelloBody(maxFrameSize = 512, reliableWindow = 4, offerCommandLifecycle = false,
+  offerCommandFields = false): Uint8Array {
+  if (offerCommandFields && (!offerCommandLifecycle || maxFrameSize < BBP2_COMMAND_FIELDS_FRAME_BYTES)) {
+    throw new Error('CommandFields requires Command Lifecycle and a full declaration budget');
+  }
   if (!Number.isInteger(maxFrameSize) || maxFrameSize < BBP2_HEADER_BYTES || maxFrameSize > 0xffff
     || !Number.isInteger(reliableWindow) || reliableWindow < 1 || reliableWindow > 16) {
     throw new Error('App HELLO limits are invalid');
@@ -683,7 +706,8 @@ export function encodeAppHelloBody(maxFrameSize = 512, reliableWindow = 4): Uint
   return encodeUnsignedMap([
     [0, encodeUnsigned(1)],
     [1, concat(encodeHead(4, 1), encodeUnsigned(2))],
-    [2, encodeUnsigned(APP_FEATURES)],
+    [2, encodeUnsigned((APP_FEATURES | (offerCommandLifecycle ? BBP2_FEATURE_COMMAND_LIFECYCLE : 0)
+      | (offerCommandFields ? BBP2_FEATURE_COMMAND_FIELDS : 0)) >>> 0)],
     [3, encodeUnsigned(maxFrameSize)],
     [4, encodeUnsigned(maxFrameSize)],
     [9, encodeUnsigned(reliableWindow)],
@@ -734,6 +758,9 @@ export function decodeServerHelloBody(body: Uint8Array): Bbp2ServerHello {
     || maxFrameSize < BBP2_HEADER_BYTES || maxReassemblySize < maxFrameSize
     || reliableReceiveWindow === undefined || reliableReceiveWindow === 0) {
     throw new Error('Server HELLO negotiation is invalid');
+  }
+  if ((features & BBP2_FEATURE_COMMAND_FIELDS) && !(features & BBP2_FEATURE_COMMAND_LIFECYCLE)) {
+    throw new Error('CommandFields requires Command Lifecycle');
   }
   if ((features & FEATURE_TELEMETRY) !== 0
     && (features & (FEATURE_MANIFEST | FEATURE_ENDPOINT_IDS))
@@ -1345,22 +1372,46 @@ export function decodePresenceBody(body: Uint8Array): DeviceV2Presence {
 }
 
 export function decodeAckBody(body: Uint8Array): DeviceV2Ack {
+  return decodeAcknowledgement(body, false);
+}
+
+// The caller must already have negotiated Command Lifecycle for this request.
+// Ordinary sessions keep using decodeAckBody, which rejects the new fields.
+export function decodeCommandAckBody(body: Uint8Array): DeviceV2Ack {
+  return decodeAcknowledgement(body, true);
+}
+
+function decodeAcknowledgement(body: Uint8Array, commandLifecycle: boolean): DeviceV2Ack {
   const reader = new CborReader(body);
-  const count = reader.readMapSize(2);
-  if (count < 1 || reader.readUnsigned(1) !== 0) throw new Error('Ack body is invalid');
-  const acknowledgedSequence = reader.readUnsigned(0xffff);
+  const count = reader.readMapSize(commandLifecycle ? 4 : 2);
+  let acknowledgedSequence = 0;
   let stateRevision: number | undefined;
-  if (count === 2) {
-    if (reader.readUnsigned(1) !== 1) throw new Error('Ack keys are not canonical');
-    stateRevision = reader.readUnsigned();
+  let accepted = false;
+  let acceptedToken: Uint8Array | undefined;
+  let previous = -1;
+  for (let index = 0; index < count; index += 1) {
+    const key = reader.readUnsigned(commandLifecycle ? 3 : 1);
+    if (key <= previous) throw new Error('Ack keys are not canonical');
+    previous = key;
+    if (key === 0) acknowledgedSequence = reader.readUnsigned(0xffff);
+    else if (key === 1) stateRevision = reader.readUnsigned();
+    else if (key === 2) {
+      if (reader.readUnsigned(1) !== 1) throw new Error('Ack acceptance stage is invalid');
+      accepted = true;
+    } else acceptedToken = readCommandToken(reader);
   }
-  if (!reader.finished || acknowledgedSequence === 0) throw new Error('Ack body is invalid');
-  return stateRevision === undefined ? { acknowledgedSequence } : { acknowledgedSequence, stateRevision };
+  if (!reader.finished || acknowledgedSequence === 0 || accepted !== (acceptedToken !== undefined)) {
+    throw new Error('Ack body is invalid');
+  }
+  return { acknowledgedSequence,
+    ...(stateRevision === undefined ? {} : { stateRevision }),
+    ...(acceptedToken === undefined ? {} : { acceptedToken }) };
 }
 
 export function encodeAckBody(
   acknowledgedSequence: number,
   stateRevision?: number,
+  acceptedToken?: Uint8Array,
 ): Uint8Array {
   if (!Number.isInteger(acknowledgedSequence)
     || acknowledgedSequence < 1 || acknowledgedSequence > 0xffff
@@ -1368,15 +1419,194 @@ export function encodeAckBody(
       || stateRevision < 0 || stateRevision > 0xffffffff))) {
     throw new Error('Ack body is invalid');
   }
-  return stateRevision === undefined
-    ? concat(encodeHead(5, 1), encodeUnsigned(0), encodeUnsigned(acknowledgedSequence))
-    : concat(
-      encodeHead(5, 2),
-      encodeUnsigned(0),
-      encodeUnsigned(acknowledgedSequence),
-      encodeUnsigned(1),
-      encodeUnsigned(stateRevision),
-    );
+  if (acceptedToken !== undefined) validateCommandToken(acceptedToken);
+  return concat(encodeHead(5, 1 + (stateRevision === undefined ? 0 : 1) + (acceptedToken === undefined ? 0 : 2)),
+    encodeUnsigned(0), encodeUnsigned(acknowledgedSequence),
+    ...(stateRevision === undefined ? [] : [encodeUnsigned(1), encodeUnsigned(stateRevision)]),
+    ...(acceptedToken === undefined ? [] : [encodeUnsigned(2), encodeUnsigned(1),
+      encodeUnsigned(3), encodeBytes(acceptedToken)]));
+}
+
+function validateCommandToken(token: Uint8Array): void {
+  if (!(token instanceof Uint8Array) || token.length !== 16 || !token.some(value => value !== 0)) {
+    throw new Error('Command token is invalid');
+  }
+}
+
+function readCommandToken(reader: CborReader): Uint8Array {
+  const token = reader.readBytes(16);
+  validateCommandToken(token);
+  return token;
+}
+
+// 0x41 query uses the upcoming property's token, but its own Route requestId.
+// No property value is transmitted until the complete declaration is checked.
+export function encodeCommandFieldsQuery(revision: number, fingerprint: string, token: Uint8Array): Uint8Array {
+  validateCommandToken(token);
+  if (!Number.isInteger(revision) || revision < 0 || revision > 0xffffffff || !/^[0-9a-f]{64}$/.test(fingerprint)) {
+    throw new Error('Invalid CommandFields manifest');
+  }
+  return encodeUnsignedMap([
+    [0, encodeUnsigned(1)], [1, encodeUnsigned(revision)], [2, encodeBytes(hexToBytes(fingerprint))],
+    [3, encodeBytes(token)],
+  ]);
+}
+
+export function decodeCommandFieldsBody(body: Uint8Array, manifest: DeviceV2Manifest): DeviceV2CommandFields {
+  const reader = new CborReader(body);
+  const key = (id: number) => {
+    if (reader.readUnsigned(6) !== id) throw new Error('CommandFields keys are not canonical');
+  };
+  if (reader.readMapSize(7) !== 7) throw new Error('Incomplete CommandFields');
+  key(0);
+  if (reader.readUnsigned(1) !== 1) throw new Error('Unsupported CommandFields version');
+  key(1);
+  if (reader.readUnsigned() !== manifest.revision) throw new Error('Stale CommandFields revision');
+  key(2);
+  const fp = reader.readBytes(BBP2_FINGERPRINT_BYTES);
+  if (fp.length !== BBP2_FINGERPRINT_BYTES || bytesToHex(fp) !== manifest.fingerprint) {
+    throw new Error('Stale CommandFields fingerprint');
+  }
+  key(3);
+  const epoch = reader.readUnsigned();
+  key(4);
+  const count = reader.readUnsigned(BBP2_MAX_MANIFEST_FIELDS);
+  key(5);
+  const bitmap = reader.readBytes(Math.ceil(count / 8));
+  key(6);
+  const generation = reader.readBytes(8);
+  if (!reader.finished || !epoch || generation.length !== 8 || generation[0] >= 128 || !generation.some(Boolean)
+    || count !== manifest.fields.length || bitmap.length !== Math.ceil(count / 8)
+    || ((count & 7) && (bitmap[bitmap.length - 1] >>> (count & 7)))) {
+    throw new Error('Invalid CommandFields snapshot');
+  }
+  // Rank *all* fields by numeric ID, including disabled/non-property fields.
+  // Do not reorder the canonical Manifest itself or use a sparse ID as a bit index.
+  const ordered = [...manifest.fields].sort((a, b) => a.id - b.id);
+  const enabledIds = new Set<number>();
+  let previous = 0;
+  for (let rank = 0; rank < count; ++rank) {
+    const field = ordered[rank];
+    if (!Number.isInteger(field.id) || field.id <= previous || field.id > 0xffff) {
+      throw new Error('Invalid or duplicate CommandFields ID');
+    }
+    previous = field.id;
+    if (!(bitmap[rank >> 3] & (1 << (rank & 7)))) continue;
+    requireLifecycleProperty(field);
+    if (field.type !== DeviceV2ValueType.Boolean) throw new Error('CommandFields must be boolean properties');
+    enabledIds.add(field.id);
+  }
+  return { generation: bytesToHex(generation), epoch, bitmap, enabledIds };
+}
+
+function requireLifecycleProperty(field: DeviceV2ManifestField): void {
+  if (field.kind !== DeviceV2EndpointKind.Property || (field.access & 3) !== 3
+    || (field.access & ~7) !== 0 || !Number.isInteger(field.id) || field.id < 1 || field.id > 0xffff) {
+    throw new Error('Command Lifecycle requires a readable writable property');
+  }
+}
+
+function readLifecycleValue(reader: CborReader, fields: DeviceV2ManifestField[], idMode: boolean): Record<string, DeviceV2Value> {
+  if (reader.readMapSize(1) !== 1) throw new Error('Command Lifecycle requires exactly one property');
+  const identity = idMode ? reader.readUnsigned(0xffff) : reader.readText(64);
+  if (typeof identity === 'string' && !identity.length) throw new Error('Command Lifecycle property key is empty');
+  const field = fields.find(candidate => idMode ? candidate.id === identity : candidate.key === identity);
+  if (!field) throw new Error('Command Lifecycle property is unknown');
+  requireLifecycleProperty(field);
+  const values: Record<string, DeviceV2Value> = Object.create(null);
+  values[field.key] = decodeEndpointValue(field, reader.readEncodedValue());
+  return values;
+}
+
+function encodeLifecycleValue(field: DeviceV2ManifestField, value: unknown, idMode: boolean): Uint8Array {
+  const encoded = encodeCommandBody(field, value);
+  if (idMode) return encoded;
+  if (typeof field.key !== 'string' || !field.key.length || textEncoder.encode(field.key).length > 64) {
+    throw new Error('Command Lifecycle property key is invalid');
+  }
+  const reader = new CborReader(encoded);
+  reader.readMapSize(1);
+  reader.readUnsigned(0xffff);
+  return concat(encodeHead(5, 1), encodeText(field.key), reader.readEncodedValue());
+}
+
+export function encodePropertyCommandBody(
+  field: DeviceV2ManifestField,
+  value: unknown,
+  token: Uint8Array,
+  idMode = true,
+): Uint8Array {
+  requireLifecycleProperty(field);
+  validateCommandToken(token);
+  return concat(encodeHead(5, 3), encodeUnsigned(0), encodeUnsigned(1),
+    encodeUnsigned(1), encodeBytes(token), encodeUnsigned(2), encodeLifecycleValue(field, value, idMode));
+}
+
+export function decodePropertyCommandBody(
+  body: Uint8Array, fields: DeviceV2ManifestField[], idMode = true,
+): DeviceV2PropertyCommand {
+  const reader = new CborReader(body);
+  if (reader.readMapSize(3) !== 3 || reader.readUnsigned(2) !== 0 || reader.readUnsigned(1) !== 1
+    || reader.readUnsigned(2) !== 1) throw new Error('PropertyCommand envelope is invalid');
+  const token = readCommandToken(reader);
+  if (reader.readUnsigned(2) !== 2) throw new Error('PropertyCommand keys are not canonical');
+  const values = readLifecycleValue(reader, fields, idMode);
+  if (!reader.finished) throw new Error('PropertyCommand has trailing data');
+  return { token, values };
+}
+
+export function encodeCommandResultBody(
+  token: Uint8Array,
+  commandSequence: number,
+  status: DeviceV2CommandResultStatus,
+  options: { actual?: { field: DeviceV2ManifestField; value: unknown }; reason?: number } = {},
+  idMode = true,
+): Uint8Array {
+  validateCommandToken(token);
+  if (!Number.isInteger(commandSequence) || commandSequence < 1 || commandSequence > 0xffff
+    || (status !== DeviceV2CommandResultStatus.Succeeded && status !== DeviceV2CommandResultStatus.Failed)
+    || (status === DeviceV2CommandResultStatus.Succeeded && options.reason !== undefined)
+    || (status === DeviceV2CommandResultStatus.Failed && (!Number.isInteger(options.reason)
+      || options.reason! < 1 || options.reason! > 0xffff))) throw new Error('CommandResult outcome is invalid');
+  if (options.actual) requireLifecycleProperty(options.actual.field);
+  const actual = options.actual && encodeLifecycleValue(options.actual.field, options.actual.value, idMode);
+  return concat(encodeHead(5, 4 + (actual === undefined ? 0 : 1) + (options.reason === undefined ? 0 : 1)),
+    encodeUnsigned(0), encodeUnsigned(1), encodeUnsigned(1), encodeBytes(token), encodeUnsigned(2), encodeUnsigned(status),
+    ...(actual === undefined ? [] : [encodeUnsigned(3), actual]),
+    ...(options.reason === undefined ? [] : [encodeUnsigned(4), encodeUnsigned(options.reason)]),
+    encodeUnsigned(5), encodeUnsigned(commandSequence));
+}
+
+export function decodeCommandResultBody(
+  body: Uint8Array, fields: DeviceV2ManifestField[], idMode = true,
+): DeviceV2CommandResult {
+  const reader = new CborReader(body);
+  const count = reader.readMapSize(6);
+  if (count < 4 || reader.readUnsigned(5) !== 0 || reader.readUnsigned(1) !== 1
+    || reader.readUnsigned(5) !== 1) throw new Error('CommandResult envelope is invalid');
+  const token = readCommandToken(reader);
+  if (reader.readUnsigned(5) !== 2) throw new Error('CommandResult keys are not canonical');
+  const status = reader.readUnsigned(1) as DeviceV2CommandResultStatus;
+  let actual: Record<string, DeviceV2Value> | undefined;
+  let reason: number | undefined;
+  let commandSequence = 0;
+  let previous = 2;
+  for (let index = 3; index < count; index += 1) {
+    const key = reader.readUnsigned(5);
+    if (key <= previous) throw new Error('CommandResult keys are not canonical');
+    previous = key;
+    if (key === 3) actual = readLifecycleValue(reader, fields, idMode);
+    else if (key === 4) reason = reader.readUnsigned(0xffff);
+    else if (key === 5) commandSequence = reader.readUnsigned(0xffff);
+    else throw new Error('CommandResult key is invalid');
+  }
+  if (!reader.finished || commandSequence === 0 || (status === DeviceV2CommandResultStatus.Succeeded && reason !== undefined)
+    || (status === DeviceV2CommandResultStatus.Failed && (reason === undefined || reason === 0))) {
+    throw new Error('CommandResult outcome is invalid');
+  }
+  return status === DeviceV2CommandResultStatus.Succeeded
+    ? { token, commandSequence, status, ...(actual === undefined ? {} : { actual }) }
+    : { token, commandSequence, status, reason: reason!, ...(actual === undefined ? {} : { actual }) };
 }
 
 export function decodeErrorBody(body: Uint8Array): DeviceV2ErrorBody {

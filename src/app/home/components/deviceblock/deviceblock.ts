@@ -20,10 +20,16 @@ import {
 import type { HomeCardBinding } from '../../device-card-preferences';
 import type { HomeCardControlIntent, HomeCardControlStatus } from '../../device-card-control.models';
 import { canWriteDeviceEndpoint, deviceUiRange, validateDeviceUiControlValue } from '../../../core/device-v2/endpoint-control';
+import { quantize } from '../../../device/v2/widgets/widget-kit';
 
 const classicArtwork = { image: 'img/legacy-import/devices/diyarduino.png' };
 
 type DeviceCardStatus = 'offline' | 'unknown' | 'reachable' | 'ready';
+interface ControlFrame {
+  snapshot?: DeviceUiSnapshot;
+  route: DeviceUiConnectivitySnapshot['activeTransport'];
+  fresh: boolean;
+}
 interface RangeInteraction {
   binding: HomeCardBinding;
   fingerprint: string | null;
@@ -407,14 +413,21 @@ export class Deviceblock implements AfterViewInit {
 
   stopControlEvent(event: Event): void { event.preventDefault(); event.stopPropagation(); }
 
-  activateControl(metric: DeviceCardMetric, event: Event): void {
+  get controlFrame(): ControlFrame {
+    return { snapshot: this.snapshot, route: this.connectivity.activeTransport, fresh: this.canControl };
+  }
+
+  activateControl(metric: DeviceCardMetric, event: Event, frame: ControlFrame): void {
     this.stopControlEvent(event);
-    if (this.classicHome) return;
+    // Never give a button from the previous render a newer State witness.
+    // For toggles that could invert the opposite of what was visible.
+    if (this.destroyed || this.classicHome || frame.snapshot !== this.snapshot
+      || frame.route !== this.connectivity.activeTransport || frame.fresh !== this.canControl) return;
     if (this.editing) { this.configure.emit(metric.key); return; }
     if (!this.canInteract(metric)) return;
-    this.control.emit({ binding: { ...metric.binding }, manifestFingerprint: this.snapshot?.manifestFingerprint ?? null,
-      stateRevision: this.snapshot?.stateRevision ?? null,
-      stateFresh: this.canControl && (metric.mode !== 'toggle' || this.hasToggleValue(metric)) });
+    this.control.emit({ binding: { ...metric.binding }, manifestFingerprint: frame.snapshot?.manifestFingerprint ?? null,
+      stateRevision: frame.snapshot?.stateRevision ?? null,
+      stateFresh: frame.fresh && (metric.mode !== 'toggle' || this.hasToggleValue(metric)) });
   }
 
   rangeLimits(metric: DeviceCardMetric) { return metric.field ? deviceUiRange(metric.field) : undefined; }
@@ -482,13 +495,30 @@ export class Deviceblock implements AfterViewInit {
   }
 
   private rangeNumber(metric: DeviceCardMetric): number | undefined {
-    if (metric.mode !== 'range' || !metric.field || !this.rangeLimits(metric)) return undefined;
+    if (metric.mode !== 'range' || !metric.field) return undefined;
+    const range = this.rangeLimits(metric);
+    if (!range) return undefined;
     const value = metric.field.value;
     if (typeof value === 'bigint' && (![1, 2].includes(metric.field.manifestType!)
       || value < BigInt(Number.MIN_SAFE_INTEGER) || value > BigInt(Number.MAX_SAFE_INTEGER))) return undefined;
     const number = typeof value === 'bigint' ? Number(value) : typeof value === 'number' ? value : undefined;
     if (number === undefined) return undefined;
-    try { validateDeviceUiControlValue(metric.field, number); return number; } catch { return undefined; }
+    let start = number;
+    if (metric.field.manifestType === 3 && Number.isFinite(number) && Math.fround(number) === number) {
+      // Even a reading exactly on the grid may encode multiple decimal steps.
+      const { minimum, maximum, step } = range;
+      if (number < minimum || number > maximum) return undefined;
+      const candidate = quantize(number, minimum, maximum, step);
+      if (candidate === undefined || Math.fround(candidate) !== number) return undefined;
+      for (const adjacent of [candidate - step, candidate + step]) {
+        if (adjacent === candidate) return undefined;
+        // At either end quantize returns the same step if there is no neighbour.
+        const neighbour = quantize(adjacent, minimum, maximum, step);
+        if (neighbour === undefined || neighbour !== candidate && Math.fround(neighbour) === number) return undefined;
+      }
+      start = candidate;
+    }
+    try { validateDeviceUiControlValue(metric.field, start); return start; } catch { return undefined; }
   }
 
   private inputValue(metric: DeviceCardMetric, event: Event): number | undefined {
@@ -499,7 +529,9 @@ export class Deviceblock implements AfterViewInit {
   }
 
   private startRange(metric: DeviceCardMetric, source: RangeInteraction['source'], event: Event): boolean {
-    if (!this.canInteract(metric) || !this.rangeReady(metric) || !this.rangeFits) return false;
+    if (this.destroyed || !this.canInteract(metric) || !this.rangeReady(metric) || !this.rangeFits
+      || homeCardBindingField(this.snapshot, metric.binding) !== metric.field
+      || !this.visibleMetrics.some(item => item.key === metric.key && item.mode === 'range')) return false;
     if (this.rangeInteraction) return this.rangeInteraction.binding.key === metric.key;
     const value = this.rangeNumber(metric)!;
     const element = event.currentTarget as HTMLInputElement | null;
@@ -553,7 +585,12 @@ export class Deviceblock implements AfterViewInit {
     if (width === this.measuredWidth && minimum === this.tileMinimum) return false;
     this.measuredWidth = width;
     this.tileMinimum = minimum;
-    if (!this.rangeFits) this.cancelRange();
+    // A range can fit on its own but get pushed into More by preceding
+    // controls. Release the parent gesture before its input leaves the DOM.
+    const drag = this.rangeInteraction;
+    if (drag && !this.visibleMetrics.some(item => item.key === drag.binding.key && item.mode === 'range')) {
+      this.cancelRange();
+    }
     return true;
   }
 

@@ -140,6 +140,33 @@ describe('device list edit interactions (production list template and editor; So
     expect(writes).not.toHaveBeenCalled();
   });
 
+  it.each(['folded', 'replaced'] as const)('does not edit a %s card after pointerdown', async change => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const row = first();
+    const projection = change === 'folded'
+      ? vi.spyOn(fixture.componentInstance, 'deviceDataList', 'get').mockReturnValue(['b']) : undefined;
+    if (change === 'replaced') data.device.dict.a = { ...data.device.dict.a };
+    try {
+      row.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true }));
+      expect(editor.editing()).toBe(false);
+      projection?.mockReturnValue(['a', 'b']);
+      data.deviceDataLoader.next(true);
+      fixture.detectChanges();
+      pointer(first(), 'pointerdown');
+      projection?.mockReturnValue(['b']);
+      if (change === 'replaced') data.device.dict.a = { ...data.device.dict.a };
+      await vi.advanceTimersByTimeAsync(450);
+      expect(editor.editing()).toBe(false);
+      expect(navigate).not.toHaveBeenCalled();
+      expect(writes).not.toHaveBeenCalled();
+    } finally { projection?.mockRestore(); }
+    data.deviceDataLoader.next(true);
+    fixture.detectChanges();
+    first().dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true }));
+    expect(editor.editing()).toBe(true);
+    expect(editor.selectedId()).toBe('a');
+  });
+
   it('opens the shared settings from an edit click and locks drag while the panel is open', () => {
     editor.begin(undefined, ['a', 'b'], 'a'); fixture.detectChanges();
     first().click(); fixture.detectChanges();
@@ -327,6 +354,36 @@ describe('device list edit interactions (production list template and editor; So
     expect(swipe).toHaveBeenLastCalledWith(true); expect(refresh).toHaveBeenLastCalledWith(true);
     active.next(true);
     expect(swipe).toHaveBeenLastCalledWith(true); expect(refresh).toHaveBeenLastCalledWith(true);
+  });
+
+  it('ignores the old BLE node as soon as it folds into the cloud card, before the next render', () => {
+    const old = first();
+    const card = fixture.debugElement.query(By.directive(CardStub)).componentInstance as CardStub;
+    const projection = vi.spyOn(fixture.componentInstance, 'deviceDataList', 'get').mockReturnValue(['b']);
+    try {
+      expect(data.device.dict.a).toBe(card.device);
+      old.click();
+      old.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+      card.control.emit({ binding: { key: 'power', kind: 0, type: 0, mode: 'toggle' },
+        manifestFingerprint: 'manifest', stateRevision: 1, stateFresh: true });
+      expect(navigate).not.toHaveBeenCalled();
+      expect(send).not.toHaveBeenCalled();
+    } finally { projection.mockRestore(); }
+  });
+
+  it('requires a refreshed row before opening or controlling a replacement with the same ID', () => {
+    const old = first();
+    const card = fixture.debugElement.query(By.directive(CardStub)).componentInstance as CardStub;
+    data.device.dict.a = { ...data.device.dict.a };
+    old.click();
+    card.control.emit({ binding: { key: 'power', kind: 0, type: 0, mode: 'toggle' },
+      manifestFingerprint: 'manifest', stateRevision: 1, stateFresh: true });
+    expect(navigate).not.toHaveBeenCalled();
+    expect(send).not.toHaveBeenCalled();
+    data.deviceDataLoader.next(true);
+    fixture.detectChanges();
+    first().click();
+    expect(navigate).toHaveBeenCalledExactlyOnceWith(['/device', 'a']);
   });
 
   it('does not let Enter on a native control activate the enclosing card link', () => {

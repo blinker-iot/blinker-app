@@ -1,0 +1,70 @@
+<ion-header>
+  <ion-toolbar>
+    <ion-buttons slot="start"><ion-button (click)="closeDetail.emit()">关闭</ion-button></ion-buttons>
+    <ion-title>{{ item.name }}</ion-title>
+  </ion-toolbar>
+</ion-header>
+<ion-content>
+  <main [attr.aria-busy]="busy()">
+    <div class="actions">
+      <button type="button" [disabled]="busy()" (click)="copy()">
+        <i class="fa-light fa-copy" aria-hidden="true"></i>复制ZIPSON
+      </button>
+      <button type="button" [disabled]="busy() || !!applied()" (click)="create()">
+        <i class="fa-light fa-plus" aria-hidden="true"></i>加载到设备列表
+      </button>
+      <button type="button" [disabled]="busy() || !!applied()" (click)="existing()">
+        <i class="fa-light fa-mobile-screen" aria-hidden="true"></i>加载到现成设备
+      </button>
+    </div>
+    @if (busy() || message()) {
+      <p role="status">{{ busy() ? '处理中…' : message() }}</p>
+    }
+    @if (applied()) {
+      <button type="button" class="primary" [disabled]="busy()" (click)="reopen()">打开设备</button>
+    } @else if (pending(); as choice) {
+      <section>
+        <h2>加载到「{{ choice.name }}」</h2>
+        <p>此设备将切换到旧版 2.0 界面。模板只保存在本机，3.0 布局保留。</p>
+        @if (choice.plan.replacing) {
+          <p class="warn">将覆盖这台设备现有的旧版布局和背景。</p>
+        }
+        <div class="confirmation">
+          <button type="button" [disabled]="busy()" (click)="cancelChoice()">取消</button>
+          <button type="button" class="primary" [disabled]="busy()" (click)="apply()">
+            {{ choice.plan.replacing ? '确认覆盖并加载' : '确认切换并加载' }}
+          </button>
+        </div>
+      </section>
+    } @else if (choices(); as cards) {
+      <section class="choose">
+        <h2>选择设备</h2>
+        @for (card of cards; track card.deviceName) {
+          <button type="button" [disabled]="busy()" (click)="choose(card)">
+            <span>{{ card.config.customName || card.deviceName }}</span>
+            <small>{{ card.deviceName }}</small>
+          </button>
+        } @empty {
+          <p>暂无可编辑旧版界面的自有设备，可选择「加载到设备列表」新建设备。</p>
+        }
+        <button type="button" [disabled]="busy()" (click)="cancelChoice()">取消</button>
+      </section>
+    }
+    <h2>界面预览</h2>
+    <button type="button" class="picture" aria-label="放大界面截图" [disabled]="busy()" (click)="enlargePicture(item.screenshot)">
+      <img [src]="item.screenshot.path" [alt]="item.name + '界面截图'" loading="lazy" decoding="async" />
+    </button>
+    @if (item.projectImages.length) {
+      <h2>官方案例</h2>
+      @for (picture of item.projectImages; track picture.path) {
+        <button type="button" class="picture" aria-label="放大案例图" [disabled]="busy()" (click)="enlargePicture(picture)">
+          <img [src]="picture.path" [alt]="item.name + '案例'" [attr.width]="picture.width" [attr.height]="picture.height"
+            loading="lazy" decoding="async" />
+        </button>
+        @if (picture.caption) {
+          <p class="picture-caption">{{ picture.caption }}</p>
+        }
+      }
+    }
+  </main>
+</ion-content>

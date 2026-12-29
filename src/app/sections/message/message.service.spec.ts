@@ -11,11 +11,19 @@ import { Component, NgZone } from '@angular/core';
 import { TestBed } from '@angular/core/testing';
 import { BehaviorSubject, Subject } from 'rxjs';
 import { API, isGatewayUrl } from 'src/app/configs/api.config';
+import { getServiceRegion, setServiceRegion } from 'src/app/configs/service-region.config';
+import { removeDeviceCatalog } from 'src/app/core/device-v2/device-catalog-cache';
+import { wiFiProvCloudBoundary } from 'src/app/core/device-v2/provisioning/wifiprov-cloud-boundary';
+import type { CurrentUser } from 'src/app/core/model/response.model';
 import { AppVisibilityService } from 'src/app/core/services/app-visibility.service';
 import { DataService } from 'src/app/core/services/data.service';
+import { DeviceV2SharingService } from 'src/app/core/services/device-v2-sharing.service';
 import { NtfyService } from 'src/app/core/services/ntfy.service';
+import { ReceivedShareRefreshService } from 'src/app/core/services/received-share-refresh.service';
 import { MessageItem, MessagePage, UnreadSummary } from './message.model';
 import { MessageService } from './message.service';
+import { bindAuthSessionScope, captureAuthSessionScope } from '../../core/services/auth-session-scope';
+import { DOT_STORAGE_KEY, LocalMessageDots, unreadSnapshot } from './message-local-dots';
 
 @Component({ template: '{{ inbox.items[0]?.title }}|{{ inbox.unreadTotal }}' })
 class InboxPreviewComponent {
@@ -210,9 +218,10 @@ describe('MessageService', () => {
       const fresh = service.refresh();
       flushFirstPage([message('live')], null, { total: 1, categories: { system: 1 }, beforeCursor: 'old' });
       await fresh;
-      const bulk = service.markAllRead();
-      httpTesting.expectOne(API.MESSAGE.UNREAD_SUMMARY).flush(envelope({ total: 1, categories: {}, beforeCursor: 5 }));
-      await expect(bulk).rejects.toBeTruthy();
+      const invalid = service.refresh();
+      flushFirstPage([message('live')], null, { total: 1, categories: {}, beforeCursor: 5 as never });
+      await invalid;
+      expect(await service.markAllRead()).toBeNull();
       expect(service.unreadUnavailable).toBe(true);
       httpTesting.expectNone(API.MESSAGE.MARK_ALL_READ);
     } finally {
@@ -472,126 +481,242 @@ describe('MessageService', () => {
     expect(service.nextCursor).toBeNull();
   });
 
-  it('uses the summary snapshot for mark-all and refreshes newer messages', async () => {
-    const first = service.loadFirst();
-    flushFirstPage(
-      [message('old-message')],
-      null,
-      { total: 1, categories: { device_sharing: 1 }, beforeCursor: 'snapshot-1' },
-    );
-    await first;
-
-    const pending = service.markAllRead();
-    const snapshotRequest = httpTesting.expectOne(API.MESSAGE.UNREAD_SUMMARY);
-    snapshotRequest.flush(envelope<UnreadSummary>({
-      total: 1,
-      categories: { device_sharing: 1 },
-      beforeCursor: 'live-snapshot',
-    }));
-    await settleAsync();
-    const markAllRequest = httpTesting.expectOne(API.MESSAGE.MARK_ALL_READ);
-    expect(markAllRequest.request.method).toBe('POST');
-    expect(markAllRequest.request.body).toEqual({ beforeCursor: 'live-snapshot' });
-    markAllRequest.flush(envelope({ marked: 1, readAt: 300 }));
-    await settleAsync();
-
-    flushFirstPage(
-      [
-        message('new-message'),
-        message('old-message', { unread: false, readAt: 300 }),
-      ],
-      null,
-      { total: 1, categories: { device_sharing: 1 }, beforeCursor: 'snapshot-2' },
-    );
-    await expect(pending).resolves.toEqual({ marked: 1, readAt: 300 });
-    expect(service.items[0]).toMatchObject({ id: 'new-message', unread: true });
-    expect(service.unreadTotal).toBe(1);
-    expect(service.summary.beforeCursor).toBe('snapshot-2');
-  });
-
-  it('preserves the mark-all snapshot when a push refreshes the badge before the snapshot returns', async () => {
-    const first = service.init();
-    const before = { total: 1, categories: { device_sharing: 1 }, beforeCursor: 'first' };
-    flushFirstPage([message('old')], null, before);
-    await first;
-    const marked = service.markAllRead();
-    const snapshot = httpTesting.expectOne(API.MESSAGE.UNREAD_SUMMARY);
-    ntfyMessageIds.next('new');
-    await settleAsync();
-    flushFirstPage([message('new'), message('old')], null, {
-      total: 2, categories: { device_sharing: 2 }, beforeCursor: 'new',
+  describe('device-local message dots', () => {
+    const count = (total: number, beforeCursor: string | null): UnreadSummary =>
+      ({ total, categories: { device_sharing: total }, beforeCursor });
+    const login = (uuid = 'local-dot-owner') => {
+      dataService.sessionEpoch++;
+      dataService.auth = { uuid };
+      Object.assign(dataService, { isAuthCommitted: true });
+      bindAuthSessionScope(dataService.auth as never, captureAuthSessionScope(), () => true);
+    };
+    const load = async (rows: MessageItem[], total = rows.length, newest = rows[0]?.id ?? null) => {
+      const pending = service.loadFirst();
+      flushFirstPage(rows, null, count(total, newest));
+      await pending;
+    };
+    const unreadPage = () => httpTesting.expectOne(req => req.method === 'GET'
+      && req.url === API.MESSAGE.COLLECTION && req.params.get('unread') === 'true'
+      && req.params.get('limit') === '50' && !req.params.has('category'));
+    let saved: string | null;
+    beforeEach(() => {
+      saved = localStorage.getItem(DOT_STORAGE_KEY);
+      localStorage.removeItem(DOT_STORAGE_KEY);
+      login();
     });
-    await settleAsync();
-    snapshot.flush(envelope({ ...before, beforeCursor: 'user-action' }));
-    await settleAsync();
-    expect(service.unreadTotal).toBe(2);
-    const post = httpTesting.expectOne(API.MESSAGE.MARK_ALL_READ);
-    expect(post.request.body).toEqual({ beforeCursor: 'user-action' });
-    post.flush(envelope({ marked: 1, readAt: 5 }));
-    await settleAsync();
-    flushFirstPage([message('new'), message('old', { unread: false, readAt: 5 })], null,
-      { ...before, beforeCursor: 'new' });
-    await marked;
-    expect(service.items.map(x => x.unread)).toEqual([true, false]);
-    expect(service.unreadTotal).toBe(1);
-  });
+    afterEach(() => {
+      vi.restoreAllMocks();
+      if (saved === null) localStorage.removeItem(DOT_STORAGE_KEY);
+      else localStorage.setItem(DOT_STORAGE_KEY, saved);
+      httpTesting.expectNone(API.MESSAGE.MARK_ALL_READ);
+    });
 
-  it('keeps receiving pushes when mark-all overtakes the first page and a queued delivery', async () => {
-    const initial = service.init();
-    const late = httpTesting.expectOne(req => req.url === API.MESSAGE.COLLECTION);
-    const summary = { total: 1, categories: { device_sharing: 1 }, beforeCursor: 'old' };
-    httpTesting.expectOne(API.MESSAGE.UNREAD_SUMMARY).flush(envelope(summary));
+    it('deducts seen rows once, leaves grey actionable and never changes the wire unread flag', async () => {
+      await load([message('first'), message('older')]);
+      const epoch = service.sessionEpoch;
+      const [first, older] = service.items;
+      service.markVisible([first, first], epoch);
+      expect(service.unreadTotal).toBe(1);
+      expect(service.summary.categories['device_sharing']).toBe(1);
+      service.markVisible([older], epoch);
+      expect(service.unreadTotal).toBe(0);
+      expect(service.dotTotal).toBe(2);
+      expect(await service.markAllRead()).toBe(2);
+      service.markVisible([first], epoch);
+      expect(service.localMarks.get(first.id)).toBe('dismissed');
+      expect(service.dotTotal).toBe(0);
+      expect(service.items.every(row => row.unread && row.readAt === null)).toBe(true);
+      expect(localStorage.getItem(DOT_STORAGE_KEY)).not.toContain('body-');
+      httpTesting.expectNone(() => true);
+    });
 
-    // A notification detail can be read and closed while the list is slow.
-    // Its confirmed counter enables the mark-all button before the first page.
-    const detail = service.getMessage('open');
-    httpTesting.expectOne(API.MESSAGE.DETAIL('open')).flush(envelope(message('open')));
-    await detail;
-    const read = service.markRead('open');
-    httpTesting.expectOne(API.MESSAGE.READ('open')).flush(envelope({ id: 'open', readAt: 10 }));
-    await settleAsync();
-    httpTesting.expectOne(API.MESSAGE.UNREAD_SUMMARY).flush(envelope(summary));
-    await read;
-    expect(service.hasLoaded).toBe(false);
-    expect(service.loading).toBe(true);
-    expect(service.unreadTotal).toBe(1);
+    it('deducts only IDs still unread after remote reads, replacement and expiry', async () => {
+      await load([message('a'), message('b')]);
+      service.markVisible(service.items, service.sessionEpoch);
+      await load([message('fresh'), message('a', { unread: false, readAt: 10 })], 1);
+      expect(service.unreadTotal).toBe(1);
+      expect(service.dotTotal).toBe(1);
+      expect(service.localMarks.has('fresh')).toBe(false);
+      const fresh = service.items[0];
+      service.markVisible([fresh], service.sessionEpoch);
+      const deleting = service.deleteMessage('fresh');
+      httpTesting.expectOne(API.MESSAGE.DETAIL('fresh')).flush(envelope({ id: 'fresh', deletedAt: 20 }));
+      await settleAsync();
+      httpTesting.expectOne(API.MESSAGE.UNREAD_SUMMARY).flush(envelope(count(0, null)));
+      await deleting;
+      expect(service.unreadTotal).toBe(0);
+      expect(service.dotTotal).toBe(0);
+    });
 
-    const marked = service.markAllRead();
-    httpTesting.expectOne(API.MESSAGE.UNREAD_SUMMARY).flush(envelope(summary));
-    await settleAsync();
-    const post = httpTesting.expectOne(API.MESSAGE.MARK_ALL_READ);
-    expect(post.request.body).toEqual({ beforeCursor: 'old' });
-    ntfyMessageIds.next('during');
-    await settleAsync();
-    httpTesting.expectNone(() => true);
-    post.flush(envelope({ marked: 1, readAt: 20 }));
-    await settleAsync();
-    flushFirstPage([message('during')], null, { ...summary, beforeCursor: 'during' });
-    await marked;
-    late.flush(envelope({ items: [message('old')], nextCursor: null }));
-    await initial;
-    expect(service.items.map(item => item.id)).toEqual(['during']);
+    it('restores only the same authority, region and UUID while retiring old epochs, including same-UUID relogin', async () => {
+      const region = getServiceRegion();
+      try {
+        await load([message('a'), message('b')]);
+        const old = service.items;
+        const epoch = service.sessionEpoch;
+        service.markVisible([old[0]], epoch);
+        const pending = service.markAllRead();
+        login();
+        await expect(pending).resolves.toBeNull();
+        await load([message('a'), message('b')]);
+        service.markVisible([old[1]], epoch);
+        expect(service.localMarks.get('a')).toBe('seen');
+        expect(service.unreadTotal).toBe(1);
+        login('other-dot-owner');
+        await load([message('a')]);
+        expect(service.unreadTotal).toBe(1);
+        setServiceRegion(region === 'China' ? 'Global' : 'China');
+        login();
+        await load([message('a')]);
+        expect(service.unreadTotal).toBe(1);
+        setServiceRegion(region);
+        login();
+        await load([message('a')]);
+        expect(service.unreadTotal).toBe(0);
+      } finally { setServiceRegion(region); }
+    });
 
-    ntfyMessageIds.next('later');
-    await settleAsync();
-    flushFirstPage([message('later'), message('during')], null,
-      { total: 2, categories: { device_sharing: 2 }, beforeCursor: 'later' });
-    await settleAsync();
-    expect(service.items.map(item => item.id)).toEqual(['later', 'during']);
-    expect(service.unreadTotal).toBe(2);
-  });
+    it('rejects late viewport and snapshot updates across a region switch even without an epoch bump', async () => {
+      const region = getServiceRegion();
+      try {
+        await load([message('a')], 2);
+        const pending = service.markAllRead();
+        const call = unreadPage();
+        setServiceRegion(region === 'China' ? 'Global' : 'China');
+        service.markVisible(service.items, service.sessionEpoch);
+        call.flush(envelope({ items: [message('a'), message('b')], nextCursor: null }));
+        await expect(pending).resolves.toBeNull();
+        expect(service.localMarks.size).toBe(0);
+        expect(localStorage.getItem(DOT_STORAGE_KEY)).toBeNull();
+      } finally { setServiceRegion(region); }
+    });
 
-  it('does not commit an older mark-all request after a newer action took its place', async () => {
-    const older = service.markAllRead();
-    const previous = httpTesting.expectOne(API.MESSAGE.UNREAD_SUMMARY);
-    const latest = service.markAllRead();
-    const current = httpTesting.expectOne(API.MESSAGE.UNREAD_SUMMARY);
-    current.flush(envelope({ total: 0, categories: {}, beforeCursor: null }));
-    await latest;
-    previous.flush(envelope({ total: 1, categories: { device_sharing: 1 }, beforeCursor: 'old' }));
-    await expect(older).resolves.toBeNull();
-    httpTesting.expectNone(API.MESSAGE.MARK_ALL_READ);
-    expect(service.unreadTotal).toBe(0);
+    it('keeps a newer push blue when a saved snapshot finishes late, including across pages', async () => {
+      const first = service.init();
+      flushFirstPage([message('old')], 'old', count(2, 'old'));
+      await first;
+      const marked = service.markAllRead();
+      const snapshot = unreadPage();
+      ntfyMessageIds.next('new');
+      await settleAsync();
+      flushFirstPage([message('new'), message('old'), message('oldest')], null, count(3, 'new'));
+      await settleAsync();
+      snapshot.flush(envelope({ items: [message('new'), message('old')], nextCursor: 'old' }));
+      await settleAsync();
+      const tail = unreadPage();
+      expect(tail.request.params.get('cursor')).toBe('old');
+      tail.flush(envelope({ items: [message('oldest')], nextCursor: null }));
+      await expect(marked).resolves.toBe(2);
+      expect(service.items.map(x => x.unread)).toEqual([true, true, true]);
+      expect([...service.localMarks.keys()]).toEqual(['old', 'oldest']);
+      expect(service.unreadTotal).toBe(1);
+      expect(service.dotTotal).toBe(1);
+      expect(service.summary.beforeCursor).toBe('new');
+    });
+
+    it('does not discard a pending list or its queued push when a detail enabled the local action first', async () => {
+      const initial = service.init();
+      const late = httpTesting.expectOne(req => req.url === API.MESSAGE.COLLECTION);
+      httpTesting.expectOne(API.MESSAGE.UNREAD_SUMMARY).flush(envelope(count(1, 'old')));
+      const read = service.markRead('open');
+      httpTesting.expectOne(API.MESSAGE.READ('open')).flush(envelope({ id: 'open', readAt: 10 }));
+      await settleAsync();
+      httpTesting.expectOne(API.MESSAGE.UNREAD_SUMMARY).flush(envelope(count(1, 'old')));
+      await read;
+      const marked = service.markAllRead();
+      const page = unreadPage();
+      ntfyMessageIds.next('during');
+      await settleAsync();
+      httpTesting.expectNone(() => true);
+      page.flush(envelope({ items: [message('old')], nextCursor: null }));
+      await marked;
+      late.flush(envelope({ items: [message('old')], nextCursor: null }));
+      await initial;
+      await settleAsync();
+      flushFirstPage([message('during'), message('old')], null, count(2, 'during'));
+      await settleAsync();
+      expect(service.items.map(item => item.id)).toEqual(['during', 'old']);
+      expect(service.unreadTotal).toBe(1);
+      ntfyMessageIds.next('later');
+      await settleAsync();
+      flushFirstPage([message('later'), message('during'), message('old')], null, count(3, 'later'));
+      await settleAsync();
+      expect(service.unreadTotal).toBe(2);
+    });
+
+    it('retires a superseded bulk lookup and reconciles an off-page mark without opening any detail', async () => {
+      await load([message('a')], 2);
+      const older = service.markAllRead();
+      const first = unreadPage();
+      const newer = service.markAllRead();
+      const result = envelope({ items: [message('a'), message('b')], nextCursor: null });
+      unreadPage().flush(result);
+      expect(await newer).toBe(2);
+      first.flush(result);
+      await expect(older).resolves.toBeNull();
+      await load([message('a')], 2);
+      expect(service.dotTotal).toBe(0);
+      httpTesting.expectNone(() => true);
+      login();
+      await load([message('a')], 2);
+      expect(service.unreadUnavailable).toBe(true);
+      unreadPage().flush(result);
+      await settleAsync();
+      expect(service.dotTotal).toBe(0);
+      expect(service.unreadTotal).toBe(0);
+    });
+
+    it('does not partially dismiss when the next page fails, a cursor repeats or storage rejects', async () => {
+      await load([message('a')], 2);
+      service.markVisible(service.items, service.sessionEpoch);
+      const before = localStorage.getItem(DOT_STORAGE_KEY);
+      for (const reason of ['offline', 'duplicate', 'quota']) {
+        const pending = service.markAllRead();
+        unreadPage().flush(envelope({ items: [message('a')], nextCursor: 'a' }));
+        await settleAsync();
+        const tail = unreadPage();
+        if (reason === 'offline') tail.flush({}, { status: 503, statusText: 'offline' });
+        else {
+          if (reason === 'quota') vi.spyOn(localStorage, 'setItem').mockImplementationOnce(() => { throw new Error('quota'); });
+          tail.flush(envelope({ items: [message(reason === 'duplicate' ? 'a' : 'b')], nextCursor: null }));
+        }
+        await expect(pending).rejects.toBeTruthy();
+        expect(localStorage.getItem(DOT_STORAGE_KEY)).toBe(before);
+        expect(service.localMarks.get('a')).toBe('seen');
+        expect(service.dotTotal).toBe(2);
+      }
+    });
+
+    it('keeps a full day of IDs across 50-row pages without reviving earlier dismissals', async () => {
+      const rows = Array.from({ length: 8640 }, (_, i) => message('alarm-' + i));
+      let start = 0;
+      const ids = await unreadSnapshot(count(rows.length, rows[0].id), new Map(), async cursor => {
+        expect(cursor).toBe(rows[start - 1]?.id);
+        const items = rows.slice(start, start + 50);
+        start += items.length;
+        return { items, nextCursor: start < rows.length ? items.at(-1)!.id : null };
+      });
+      const dots = new LocalMessageDots();
+      dots.bind('fixture');
+      dots.update('fixture', [...ids.keys()], 'dismissed');
+      dots.update('fixture', ['new'], 'seen');
+      const restored = new LocalMessageDots();
+      restored.bind('fixture');
+      expect(restored.marks().size).toBe(8641);
+      expect(restored.marks().get('alarm-0')).toBe('dismissed');
+      expect(restored.marks().get('alarm-8639')).toBe('dismissed');
+    });
+
+    it('rejects a nonterminal tail even at the expected count and keeps both local kinds intact', async () => {
+      await load([message('a')], 2);
+      service.markVisible(service.items, service.sessionEpoch);
+      const marking = service.markAllRead();
+      unreadPage().flush(envelope({ items: [message('a'), message('b')], nextCursor: 'b' }));
+      await expect(marking).rejects.toBeTruthy();
+      expect(service.localMarks.get('a')).toBe('seen');
+      expect(service.localMarks.has('b')).toBe(false);
+      expect(service.dotTotal).toBe(2);
+    });
   });
 
   it('keeps an externally read detail out of an in-flight unread page and its stale badge', async () => {
@@ -1176,6 +1301,416 @@ describe('MessageService', () => {
     listRequest.flush(envelope<MessagePage>({ items, nextCursor }));
     summaryRequest.flush(envelope(summary));
   }
+});
+
+describe('MessageService received share hints', () => {
+  const account = 'inbox-share-fixture';
+  const lamp = {
+    logicalDeviceId: 'shared-lamp', name: 'Lamp', tenantId: 'fixture', deviceType: 'diy',
+    cloudEnabled: true, cloudReachable: null, cloudLastSeenAt: null, manifestRevision: null,
+    manifestFingerprint: null, manifestUpdatedAt: null,
+    share: { shareId: 'grant', role: 'operator', state: 'active', version: 1, commandEndpointKeys: null,
+      createdAt: 1, updatedAt: 1, revokedAt: null },
+  } as const;
+  const alarm = message('alarm', { category: 'device_alarm', type: 'device.alarm', action: null });
+  let ids: Subject<string>;
+  let recovered: Subject<() => boolean>;
+  let active: BehaviorSubject<boolean>;
+  let data: DataService;
+  let inbox: MessageService;
+  let http: HttpTestingController;
+
+  function signIn() {
+    data.auth = { uuid: account, accessToken: 'fixture', refreshToken: 'fixture-refresh', tokenType: 'Bearer' };
+    data.loadGatewayData({ id: account } as CurrentUser, [], [lamp]);
+  }
+
+  function flushAlarms() {
+    const list = http.expectOne(req => req.url === API.MESSAGE.COLLECTION);
+    expect(list.request.params.get('category')).toBe('device_alarm');
+    list.flush(envelope({ items: [alarm], nextCursor: 'older' }));
+    http.expectOne(API.MESSAGE.UNREAD_SUMMARY).flush(envelope({
+      total: 1, categories: { device_alarm: 1 }, beforeCursor: alarm.id,
+    }));
+  }
+
+  beforeEach(async () => {
+    ids = new Subject<string>();
+    recovered = new Subject<() => boolean>();
+    active = new BehaviorSubject(true);
+    TestBed.configureTestingModule({ providers: [
+      provideHttpClient(), provideHttpClientTesting(),
+      { provide: AppVisibilityService, useValue: { active } },
+      { provide: NtfyService, useValue: { messageIds$: ids, inboxRecovered$: recovered } },
+      // The lightweight JIT runner doesn't emit Angular constructor metadata.
+      { provide: DeviceV2SharingService, useFactory: (client: HttpClient) =>
+        new DeviceV2SharingService(client), deps: [HttpClient] },
+      { provide: MessageService, useFactory: (...args: unknown[]) => Reflect.construct(MessageService, args),
+        deps: [HttpClient, DataService, AppVisibilityService, NtfyService, NgZone, ReceivedShareRefreshService] },
+    ] });
+    http = TestBed.inject(HttpTestingController);
+    data = TestBed.inject(DataService);
+    vi.spyOn(data as any, 'persistAuthData').mockResolvedValue(undefined);
+    data.authRestoreCompleted.next(true);
+    signIn();
+    inbox = TestBed.inject(MessageService);
+    await inbox.init({ deferList: true });
+    const loaded = inbox.loadFirst({ category: 'device_alarm' });
+    flushAlarms();
+    await loaded;
+  });
+
+  afterEach(() => {
+    removeDeviceCatalog({ authority: API.BASE_URL, accountId: account });
+    vi.restoreAllMocks();
+    http.verify();
+  });
+
+  it('checks an off-filter revoke without taking over an open detail or marking anything read', async () => {
+    const open = inbox.getMessage(alarm.id);
+    const pending = http.expectOne(API.MESSAGE.DETAIL(alarm.id));
+    ids.next('revoked');
+    await settleAsync();
+    flushAlarms();
+    const details = http.match({ method: 'GET', url: API.MESSAGE.DETAIL('revoked') });
+    for (const detail of details) {
+      // A server-visible read message stays a hint even if the local clock is ahead.
+      detail.flush(envelope(message('revoked', { type: 'share.revoked', unread: false, readAt: 2, expiresAt: 3 })));
+    }
+    await settleAsync();
+    const reads = http.match({ method: 'GET', url: API.DEVICE_V2.RECEIVED_SHARES });
+    expect({ details: details.length, received: reads.length }).toEqual({ details: 1, received: 1 });
+    expect(data.device.list).toEqual([lamp.logicalDeviceId]);
+    reads[0].flush(envelope({ devices: [] }));
+    await settleAsync();
+    expect(data.device.list).toEqual([]);
+    expect(data.share.received).toEqual([]);
+    pending.flush(envelope(alarm));
+    await expect(open).resolves.toMatchObject({ id: alarm.id, unread: true });
+    expect(inbox.categoryFilter).toBe('device_alarm');
+    expect(inbox.nextCursor).toBe('older');
+    expect(inbox.items).toEqual([alarm]);
+    expect(inbox.unreadTotal).toBe(1);
+  });
+
+  it('coalesces the same hint and changes permissions only from the authenticated directory', async () => {
+    ids.next('change');
+    ids.next('change');
+    await settleAsync();
+    flushAlarms();
+    const detail = http.expectOne(API.MESSAGE.DETAIL('change'));
+    detail.flush(envelope(message('change', { type: 'share.permission_changed' })));
+    await settleAsync();
+    expect(data.getDevice(lamp.logicalDeviceId)?.data?.canCommand).toBe(true);
+    http.expectOne(API.DEVICE_V2.RECEIVED_SHARES).flush(envelope({ devices: [
+      { ...lamp, share: { ...lamp.share, role: 'viewer', version: 2, updatedAt: 2 } },
+    ] }));
+    await settleAsync();
+    expect(data.getDevice(lamp.logicalDeviceId)?.data?.canCommand).toBe(false);
+    expect(data.share.received[0].share.role).toBe('viewer');
+  });
+
+  it('drops an earlier detail when the same user signs in again, without losing the new hint', async () => {
+    const hint = vi.spyOn(TestBed.inject(ReceivedShareRefreshService), 'hint');
+    ids.next('same');
+    await settleAsync();
+    flushAlarms();
+    const old = http.expectOne(API.MESSAGE.DETAIL('same'));
+    const epoch = data.sessionEpoch;
+    // The HTTP response already resolved, but its Promise continuation is still queued.
+    old.flush(envelope(message('same', { type: 'share.revoked' })));
+    signIn();
+    expect(data.sessionEpoch).toBeGreaterThan(epoch);
+    ids.next('same');
+    await settleAsync();
+    http.expectOne(req => req.url === API.MESSAGE.COLLECTION).flush(envelope({ items: [], nextCursor: null }));
+    http.expectOne(API.MESSAGE.UNREAD_SUMMARY).flush(envelope({ total: 0, categories: {}, beforeCursor: null }));
+    // A current 404 must not consume the coordinator's id dedupe slot and mask a stale call.
+    http.expectOne(API.MESSAGE.DETAIL('same')).flush(null, { status: 404, statusText: 'Not Found' });
+    await settleAsync();
+    expect(hint).not.toHaveBeenCalled();
+    http.expectNone(API.DEVICE_V2.RECEIVED_SHARES);
+    expect(data.device.list).toEqual([lamp.logicalDeviceId]);
+  });
+
+  it.each(['missing', 'status', 'id', 'category', 'type', 'expiry'])(
+    'ignores an inconclusive hint without disturbing the visible retry (%s)', async kind => {
+      ids.next('change');
+      await settleAsync();
+      flushAlarms();
+      const detail = http.expectOne(API.MESSAGE.DETAIL('change'));
+      const open = inbox.getMessage(alarm.id);
+      http.expectOne(API.MESSAGE.DETAIL(alarm.id)).flush(null, { status: 503, statusText: 'Unavailable' });
+      await expect(open).rejects.toBeTruthy();
+      expect(inbox.retryTarget).toEqual({ detailId: alarm.id });
+      const row = message('change', { type: 'share.revoked' });
+      if (kind === 'missing') detail.flush(null, { status: 404, statusText: 'Not Found' });
+      else {
+        if (kind === 'id') row.id = 'other';
+        if (kind === 'category') row.category = 'device_alarm';
+        if (kind === 'type') row.type = 'share.accepted';
+        if (kind === 'expiry') row.expiresAt = -1;
+        detail.flush({ status: kind === 'status' ? 403 : 200, data: row });
+      }
+      await settleAsync();
+      http.expectNone(API.DEVICE_V2.RECEIVED_SHARES);
+      expect(inbox.retryTarget).toEqual({ detailId: alarm.id });
+      expect(data.device.list).toEqual([lamp.logicalDeviceId]);
+    },
+  );
+
+  it('rechecks once for out-of-order hints outside page one without applying an older absence', async () => {
+    function flushFirstPage() {
+      const page = http.expectOne(req => req.url === API.MESSAGE.COLLECTION);
+      expect(page.request.params.has('category')).toBe(false);
+      page.flush(envelope({ items: [alarm], nextCursor: 'older' }));
+      http.expectOne(API.MESSAGE.UNREAD_SUMMARY).flush(envelope({
+        total: 1, categories: { device_alarm: 1 }, beforeCursor: alarm.id,
+      }));
+    }
+    const firstPage = inbox.loadFirst({ limit: 1 });
+    flushFirstPage();
+    await firstPage;
+    ids.next('first');
+    ids.next('second');
+    await settleAsync();
+    flushFirstPage();
+    const first = http.expectOne(API.MESSAGE.DETAIL('first'));
+    const second = http.expectOne(API.MESSAGE.DETAIL('second'));
+    second.flush(envelope(message('second', { type: 'share.permission_changed' })));
+    await settleAsync();
+    const earlier = http.expectOne(API.DEVICE_V2.RECEIVED_SHARES);
+    first.flush(envelope(message('first', { type: 'share.revoked' })));
+    await settleAsync();
+    http.expectNone(API.DEVICE_V2.RECEIVED_SHARES);
+    earlier.flush(envelope({ devices: [] }));
+    await settleAsync();
+    expect(data.device.list).toEqual([lamp.logicalDeviceId]);
+    http.expectOne(API.DEVICE_V2.RECEIVED_SHARES).flush(envelope({ devices: [lamp] }));
+    await settleAsync();
+    expect(data.device.list).toEqual([lamp.logicalDeviceId]);
+    expect(inbox.items).toEqual([alarm]);
+    expect(inbox.nextCursor).toBe('older');
+  });
+
+  it('does not retire an authenticated message ID with an earlier stream recovery', async () => {
+    let connected = true;
+    recovered.next(() => connected);
+    ids.next('delivered');
+    await settleAsync();
+    flushAlarms();
+    const delivery = http.expectOne(API.MESSAGE.DETAIL('delivered'));
+    connected = false;
+    delivery.flush(envelope(message('delivered', { type: 'share.revoked' })));
+    await settleAsync();
+    http.expectOne(API.DEVICE_V2.RECEIVED_SHARES).flush(envelope({ devices: [] }));
+    await settleAsync();
+    expect(data.device.list).toEqual([]);
+  });
+
+  it('classifies a hidden delivery once on foreground even with the alarm filter and no redelivery', async () => {
+    active.next(false);
+    ids.next('hidden');
+    ids.next('hidden');
+    ids.next('unrelated');
+    await settleAsync();
+    http.expectNone(() => true);
+    active.next(true);
+    await settleAsync();
+    flushAlarms();
+    http.expectOne(API.MESSAGE.DETAIL('unrelated')).flush(envelope(message('unrelated')));
+    http.expectOne(API.MESSAGE.DETAIL('hidden')).flush(envelope(message('hidden', { type: 'share.revoked' })));
+    await settleAsync();
+    expect(data.device.list).toEqual([lamp.logicalDeviceId]);
+    http.expectOne(API.DEVICE_V2.RECEIVED_SHARES).flush(envelope({ devices: [] }));
+    await settleAsync();
+    expect(data.device.list).toEqual([]);
+    expect(inbox.categoryFilter).toBe('device_alarm');
+  });
+
+  it('discards hidden IDs across Local even when no detail request was ever started', async () => {
+    active.next(false);
+    ids.next('before-local');
+    await settleAsync();
+    http.expectNone(() => true);
+    const local = wiFiProvCloudBoundary.enter();
+    try {
+      http.expectNone(() => true);
+    } finally {
+      await local.retire(async () => undefined);
+    }
+    active.next(true);
+    await settleAsync();
+    flushAlarms();
+    http.expectNone(API.MESSAGE.DETAIL('before-local'));
+    await settleAsync();
+    http.expectNone(API.DEVICE_V2.RECEIVED_SHARES);
+    expect(data.device.list).toEqual([lamp.logicalDeviceId]);
+
+    ids.next('after-local');
+    await settleAsync();
+    flushAlarms();
+    http.expectOne(API.MESSAGE.DETAIL('after-local')).flush(envelope(message('after-local', { type: 'share.revoked' })));
+    await settleAsync();
+    http.expectOne(API.DEVICE_V2.RECEIVED_SHARES).flush(envelope({ devices: [] }));
+    await settleAsync();
+    expect(data.device.list).toEqual([]);
+  });
+
+  it('retires hidden IDs before the same account returns with a new epoch', async () => {
+    active.next(false);
+    ids.next('retired');
+    const epoch = data.sessionEpoch;
+    signIn();
+    expect(data.sessionEpoch).toBeGreaterThan(epoch);
+    await settleAsync();
+    http.expectNone(() => true);
+    active.next(true);
+    await settleAsync();
+    http.expectOne(req => req.url === API.MESSAGE.COLLECTION).flush(envelope({ items: [], nextCursor: null }));
+    http.expectOne(API.MESSAGE.UNREAD_SUMMARY).flush(envelope({ total: 0, categories: {}, beforeCursor: null }));
+    await settleAsync();
+    http.expectNone(API.MESSAGE.DETAIL('retired'));
+    expect(data.device.list).toEqual([lamp.logicalDeviceId]);
+  });
+
+  it('does not reserve a dedupe slot for a delivery in a mismatched region', async () => {
+    const region = getServiceRegion();
+    try {
+      setServiceRegion(region === 'Global' ? 'China' : 'Global');
+      ids.next('region');
+      await settleAsync();
+      flushAlarms();
+      http.expectNone(API.MESSAGE.DETAIL('region'));
+    } finally {
+      setServiceRegion(region);
+    }
+    ids.next('region');
+    await settleAsync();
+    flushAlarms();
+    http.expectOne(API.MESSAGE.DETAIL('region')).flush(envelope(message('region', { type: 'share.revoked' })));
+    await settleAsync();
+    http.expectOne(API.DEVICE_V2.RECEIVED_SHARES).flush(envelope({ devices: [] }));
+    await settleAsync();
+    expect(data.device.list).toEqual([]);
+  });
+
+  it('rechecks an interrupted detail but ignores the old response and a changed authority', async () => {
+    const hint = vi.spyOn(TestBed.inject(ReceivedShareRefreshService), 'hint');
+    const authority = API.BASE_URL;
+    ids.next('background');
+    await settleAsync();
+    flushAlarms();
+    const late = http.expectOne(API.MESSAGE.DETAIL('background'));
+    late.flush(envelope(message('background', { type: 'share.revoked' })));
+    active.next(false);
+    active.next(true);
+    ids.next('authority');
+    await settleAsync();
+    flushAlarms();
+    expect(hint).not.toHaveBeenCalled();
+    http.expectOne(API.MESSAGE.DETAIL('background')).flush(envelope(message('background')));
+    await settleAsync();
+    const other = http.expectOne(API.MESSAGE.DETAIL('authority'));
+    try {
+      Object.assign(API, { BASE_URL: 'https://elsewhere.example' });
+      other.flush(envelope(message('authority', { type: 'share.revoked' })));
+      await settleAsync();
+      expect(hint).not.toHaveBeenCalled();
+      expect(data.device.list).toEqual([lamp.logicalDeviceId]);
+    } finally {
+      Object.assign(API, { BASE_URL: authority });
+    }
+  });
+
+  it('cancels both pending details before every resume and only rechecks unfinished IDs', async () => {
+    ids.next('one');
+    ids.next('two');
+    for (let visit = 0; visit < 3; visit++) {
+      await settleAsync();
+      flushAlarms();
+      const a = http.expectOne(API.MESSAGE.DETAIL('one'));
+      const b = http.expectOne(API.MESSAGE.DETAIL('two'));
+      expect([a.cancelled, b.cancelled]).toEqual([false, false]);
+      active.next(false);
+      expect([a.cancelled, b.cancelled]).toEqual([true, true]);
+      http.expectNone(() => true);
+      active.next(true);
+    }
+    await settleAsync();
+    flushAlarms();
+    http.expectOne(API.MESSAGE.DETAIL('one')).flush(envelope(message('one')));
+    const unfinished = http.expectOne(API.MESSAGE.DETAIL('two'));
+    await settleAsync();
+    active.next(false);
+    expect(unfinished.cancelled).toBe(true);
+    active.next(true);
+    await settleAsync();
+    flushAlarms();
+    http.expectNone(API.MESSAGE.DETAIL('one'));
+    http.expectOne(API.MESSAGE.DETAIL('two')).flush(envelope(message('two', { type: 'share.revoked' })));
+    await settleAsync();
+    http.expectOne(API.DEVICE_V2.RECEIVED_SHARES).flush(envelope({ devices: [] }));
+    await settleAsync();
+    expect(data.device.list).toEqual([]);
+  });
+
+  it.each(['reset', 'login', 'region', 'local'] as const)(
+    'cancels outstanding details and discards queued IDs on %s', async reason => {
+      ids.next('first');
+      ids.next('second');
+      ids.next('queued');
+      await settleAsync();
+      flushAlarms();
+      const a = http.expectOne(API.MESSAGE.DETAIL('first'));
+      const b = http.expectOne(API.MESSAGE.DETAIL('second'));
+      const region = getServiceRegion();
+      const local = reason === 'local' ? wiFiProvCloudBoundary.enter() : undefined;
+      try {
+        if (reason === 'reset') inbox.reset();
+        if (reason === 'login') signIn();
+        if (reason === 'region') {
+          setServiceRegion(region === 'Global' ? 'China' : 'Global');
+          ids.next('different-region');
+        }
+        expect([a.cancelled, b.cancelled]).toEqual([true, true]);
+      } finally {
+        if (reason === 'region') setServiceRegion(region);
+        if (local) await local.retire(async () => undefined);
+      }
+      await settleAsync();
+      if (reason === 'login') {
+        http.expectOne(req => req.url === API.MESSAGE.COLLECTION).flush(envelope({ items: [], nextCursor: null }));
+        http.expectOne(API.MESSAGE.UNREAD_SUMMARY).flush(envelope({ total: 0, categories: {}, beforeCursor: null }));
+      }
+      if (reason === 'region') flushAlarms();
+      await settleAsync();
+      http.expectNone(() => true);
+      expect(data.device.list).toEqual([lamp.logicalDeviceId]);
+    },
+  );
+
+  it('bounds detail concurrency and releases slots after timeout without removing a card', async () => {
+    vi.useFakeTimers();
+    try {
+      ids.next('slow-a');
+      ids.next('slow-b');
+      ids.next('third');
+      await vi.advanceTimersByTimeAsync(0);
+      flushAlarms();
+      const first = http.expectOne(API.MESSAGE.DETAIL('slow-a'));
+      const second = http.expectOne(API.MESSAGE.DETAIL('slow-b'));
+      http.expectNone(API.MESSAGE.DETAIL('third'));
+      await vi.advanceTimersByTimeAsync(15000);
+      expect(first.cancelled && second.cancelled).toBe(true);
+      http.expectOne(API.MESSAGE.DETAIL('third')).flush(envelope(message('third')));
+      await vi.advanceTimersByTimeAsync(0);
+      http.expectNone(API.DEVICE_V2.RECEIVED_SHARES);
+      expect(data.device.list).toEqual([lamp.logicalDeviceId]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });
 
 function envelope<T>(data: T): { status: number; data: T } {

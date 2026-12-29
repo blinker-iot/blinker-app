@@ -1,29 +1,42 @@
 import { HttpClient, HttpErrorResponse, HttpParams, HttpResponse } from '@angular/common/http';
-import { Injectable, NgZone, signal } from '@angular/core';
-import { filter, firstValueFrom, Subject, take, tap, timeout, TimeoutError } from 'rxjs';
+import { computed, Injectable, NgZone, OnDestroy, signal } from '@angular/core';
+import { filter, firstValueFrom, Subject, take, takeUntil, tap, timeout, TimeoutError } from 'rxjs';
 import { API } from 'src/app/configs/api.config';
+import { wiFiProvCloudBoundary } from 'src/app/core/device-v2/provisioning/wifiprov-cloud-boundary';
 import {
   AilyResponse,
   GatewayHttpError,
 } from 'src/app/core/model/response.model';
 import { AppVisibilityService } from 'src/app/core/services/app-visibility.service';
+import { getAuthSessionBinding, isAuthSessionScopeCurrent } from 'src/app/core/services/auth-session-scope';
 import { DataService } from 'src/app/core/services/data.service';
+import { normalizeMessageId } from 'src/app/core/services/message-deep-link';
 import { NtfyService } from 'src/app/core/services/ntfy.service';
+import { ReceivedShareRefreshService } from 'src/app/core/services/received-share-refresh.service';
 import { environment } from 'src/environments/environment';
 import {
   MessageDeleteResult,
   MessageItem,
   MessageListFilters,
-  MessageMarkAllReadResult,
   MessagePage,
   MessageReadResult,
   UnreadSummary,
   parseMessageAction,
 } from './message.model';
 
+import { completeUnread, dotCounts, LocalMessageDots, unreadRows, unreadSnapshot } from './message-local-dots';
+
 interface RequestContext {
   sessionEpoch: number;
   generation: number;
+}
+
+interface ShareHints {
+  scope: string;
+  seen: Set<string>;
+  pending: Set<string>;
+  reading: Set<string>;
+  stop: Subject<void>;
 }
 
 class InvalidUnreadSummary extends Error {}
@@ -34,12 +47,18 @@ function validReceiptTime(value: number): boolean {
 }
 
 @Injectable({ providedIn: 'root' })
-export class MessageService {
+export class MessageService implements OnDestroy {
   get available(): boolean { return environment.deployment.messages; }
   // Native push callbacks can run outside Angular. Notify the list and badge
   // independently, including when the screen is idle and no tap follows.
   private readonly currentItems = signal<MessageItem[]>([]);
   private readonly currentSummary = signal<UnreadSummary>(this.emptySummary());
+  private readonly dots = new LocalMessageDots();
+  private readonly knownUnread = signal<ReadonlyMap<string, string>>(new Map());
+  private readonly counts = computed(() => dotCounts(this.currentSummary(), this.knownUnread(), this.dots.marks()));
+  private localScope?: string;
+  private readonly checkingDots = signal(false);
+  private dotLookupId = 0;
   private readonly summaryUnavailable = signal(false);
   private readonly summaryReceived = signal(false);
   private currentNextCursor: string | null = null;
@@ -49,7 +68,7 @@ export class MessageService {
   // Dismissing the linked detail must leave the first page retry available.
   private firstPageFailure: string | null = null;
   // The visible filter is committed only after its first page succeeds.
-  // A mark-all acknowledgement can arrive while a different one is loading.
+  // A local dismissal must not take ownership of an in-flight category change.
   private pendingFilters?: MessageListFilters;
   private get firstPageLoading(): boolean { return this.pendingFilters !== undefined; }
   private nextPageLoading = false;
@@ -85,6 +104,8 @@ export class MessageService {
   private restoredEpoch?: number | null;
   private lifecycleRefreshQueued?: { context: RequestContext; current?: () => boolean; deferred?: boolean };
   private foregroundListId?: number;
+  private shareHints?: ShareHints;
+  private readonly unsubscribeLocal?: () => void;
 
   constructor(
     private readonly http: HttpClient,
@@ -92,9 +113,21 @@ export class MessageService {
     private readonly appVisibility: AppVisibilityService,
     private readonly ntfyService: NtfyService,
     private readonly zone?: NgZone,
+    private readonly receivedShares?: ReceivedShareRefreshService,
   ) {
     this.observedSessionEpoch = this.dataService.sessionEpoch;
+    // Local also retires IDs received while hidden, before a GET exists.
+    if (receivedShares) {
+      this.unsubscribeLocal = wiFiProvCloudBoundary.subscribe(blocked => {
+        if (blocked) this.retireShareHints();
+      });
+    }
     this.observeLifecycle();
+  }
+
+  ngOnDestroy(): void {
+    this.unsubscribeLocal?.();
+    this.retireShareHints();
   }
 
   get items(): readonly MessageItem[] {
@@ -116,7 +149,17 @@ export class MessageService {
 
   get summary(): Readonly<UnreadSummary> {
     this.syncSession();
-    return this.currentSummary();
+    return this.counts().badge;
+  }
+
+  get localMarks() {
+    this.syncSession();
+    return this.dots.marks();
+  }
+
+  get dotTotal(): number {
+    this.syncSession();
+    return this.counts().remaining;
   }
 
   get categoryFilter(): string | undefined {
@@ -183,8 +226,10 @@ export class MessageService {
 
   get unreadUnavailable(): boolean {
     this.syncSession();
-    return this.summaryUnavailable();
+    return this.summaryUnavailable() || this.checkingDots();
   }
+
+  get checkingLocalDots(): boolean { return this.checkingDots(); }
 
   get hasMore(): boolean {
     // The visible rows still belong to the last successful category. Infinite
@@ -225,6 +270,13 @@ export class MessageService {
     return error?.retry && 'filters' in error.retry ? error : null;
   }
 
+  // A row request can finish after the user has left its detail and failed
+  // to switch categories or load older rows. Keep that list retry actionable.
+  private get listRetry() {
+    const retry = this.currentError?.retry;
+    return retry && !('detailId' in retry) ? retry : undefined;
+  }
+
   private async loadFirstPage(filters: MessageListFilters, preserveSwitchRetry = false): Promise<void> {
     this.syncSession();
     if (!this.available || !this.dataService.auth) return;
@@ -242,7 +294,7 @@ export class MessageService {
     this.firstPageFailure = null;
     this.nextPageLoading = false;
     // Once a switch fails, only an explicit retry should select that category.
-    // Push and mark-all can update the visible page without dismissing its retry.
+    // A push can update the visible page without dismissing its retry.
     const retained = preserveSwitchRetry ? this.failedSwitch : null;
     this.currentError = retained;
 
@@ -266,10 +318,11 @@ export class MessageService {
       this.acceptNextCursor(page.nextCursor);
       if (summaryRequestId === this.summaryRequestId) {
         this.summaryUnavailable.set(!summary);
-        if (summary) {
-          this.currentSummary.set(summary);
-          this.summaryReceived.set(true);
-        }
+        if (summary) this.acceptSummary(summary);
+        else this.bindDots();
+      } else if (this.summaryReceived()) {
+        // A more recent receipt supplied the totals while this list was in flight.
+        this.acceptSummary(this.currentSummary());
       }
       this.currentFilters = normalizedFilters;
       this.loaded = true;
@@ -318,6 +371,12 @@ export class MessageService {
 
       const page = this.responseData(response);
       this.currentItems.update(items => this.dedupe(items, page.items, this.currentFilters));
+      const known = new Map(this.knownUnread());
+      for (const row of this.currentItems()) {
+        if (row.unread) known.set(row.id, row.category);
+        else known.delete(row.id);
+      }
+      this.knownUnread.set(known);
       this.acceptNextCursor(page.nextCursor, cursor);
       this.scheduleExpiration();
     } catch (error) {
@@ -372,7 +431,7 @@ export class MessageService {
         // Another client may have read it. Reconcile without sending a duplicate POST.
         this.applyRead(item.id, item.readAt, item);
         if (listed?.unread || this.firstPageLoading || this.nextPageLoading
-          || (!listed && this.unreadTotal > 0)) void this.bestEffortUnreadSummary();
+          || (!listed && this.currentSummary().total > 0)) void this.bestEffortUnreadSummary();
       } else {
         this.replaceLocalItem(item);
       }
@@ -384,7 +443,7 @@ export class MessageService {
         await this.bestEffortUnreadSummary();
         return null;
       }
-      this.currentError = { message: this.errorMessageFor(error), retry: { detailId: messageId } };
+      if (!this.listRetry) this.currentError = { message: this.errorMessageFor(error), retry: { detailId: messageId } };
       throw error;
     } finally {
       if (this.pendingDetail === pending) this.pendingDetail = undefined;
@@ -419,53 +478,119 @@ export class MessageService {
         await this.bestEffortUnreadSummary(owner);
         return null;
       }
-      if (owner === this.detailRevision) this.currentError = { message: this.errorMessageFor(error) };
+      if (owner === this.detailRevision && !this.listRetry) this.currentError = { message: this.errorMessageFor(error) };
       throw error;
     }
   }
 
-  async markAllRead(): Promise<MessageMarkAllReadResult | null> {
+  private dotScope(): string | undefined {
+    const auth = this.dataService.auth;
+    if (!this.available || !auth?.uuid || !this.dataService.isAuthCommitted) return;
+    try {
+      const binding = getAuthSessionBinding(auth);
+      if (!binding?.isCurrent() || !isAuthSessionScopeCurrent(binding.scope)) return;
+      return JSON.stringify([binding.scope.authority, binding.scope.region, auth.uuid]);
+    } catch { return; }
+  }
+
+  private bindDots(): void {
+    this.localScope = this.dotScope();
+    this.dots.bind(this.localScope);
+  }
+
+  private acceptSummary(summary: UnreadSummary): void {
+    this.currentSummary.set(summary);
+    this.summaryReceived.set(true);
+    this.bindDots();
+    const rows = this.currentItems();
+    const visible = unreadRows(rows);
+    // Keep a previously verified off-page set across a filter change or
+    // prepend, but only while it still fits the exact server counts and head.
+    const previous = this.knownUnread();
+    if (this.localMarks.size && previous.size && visible.size < summary.total) {
+      const merged = new Map(previous);
+      for (const row of rows) {
+        if (row.unread) merged.set(row.id, row.category);
+        else merged.delete(row.id);
+      }
+      this.knownUnread.set(completeUnread(summary, merged) ? merged : visible);
+    } else {
+      this.knownUnread.set(visible);
+    }
+    this.reconcileDots(summary);
+  }
+
+  private reconcileDots(summary: UnreadSummary): void {
+    const revision = ++this.dotLookupId;
+    this.checkingDots.set(false);
+    const scope = this.localScope;
+    const marks = this.localMarks;
+    const known = this.knownUnread();
+    if (!scope || !marks.size) return;
+    if (completeUnread(summary, known)) {
+      try { this.dots.prune(scope, known); } catch { /* Pruning is optional. */ }
+      return;
+    }
+    if (!summary.total || (known.size < summary.total && [...marks.keys()].every(id => known.has(id)))) return;
+    const context = this.requestContext();
+    const current = () => this.isCurrent(context) && scope === this.dotScope()
+      && revision === this.dotLookupId && summary === this.currentSummary() && this.canRefreshInBackground();
+    // Hide the number, not the inbox, while verifying IDs outside this page.
+    // A failed lookup cannot re-light a dismissed badge or hide a fresh alert.
+    this.checkingDots.set(true);
+    void this.collectUnread(summary, current).then(ids => {
+      if (!current()) return;
+      this.knownUnread.set(ids);
+      try { this.dots.prune(scope, ids); } catch { /* Pruning is optional. */ }
+    }).catch(() => {
+      if (revision === this.dotLookupId && this.currentSummary() === summary) this.summaryUnavailable.set(true);
+    }).finally(() => {
+      if (revision === this.dotLookupId && this.currentSummary() === summary) this.checkingDots.set(false);
+    });
+  }
+
+  private collectUnread(summary: UnreadSummary, current: () => boolean) {
+    return unreadSnapshot(summary, this.knownUnread(), async cursor => {
+      if (!current() || wiFiProvCloudBoundary.blocked) throw new InvalidUnreadSummary();
+      const response = await firstValueFrom(this.http.get<AilyResponse<MessagePage>>(
+        API.MESSAGE.COLLECTION, { params: this.listParams({ unread: true, limit: 50 }, cursor) },
+      ).pipe(timeout(15000)));
+      if (!current() || response?.status !== 200 || response.errorCode != null || !response.data) {
+        throw new InvalidUnreadSummary();
+      }
+      return response.data;
+    });
+  }
+
+  markVisible(rows: readonly MessageItem[], epoch: number): void {
     this.syncSession();
-    if (!this.available || !this.dataService.auth) return null;
+    const scope = this.localScope;
+    if (!scope || scope !== this.dotScope() || epoch !== this.sessionEpoch || !this.canRefreshInBackground()) return;
+    const listed = this.currentItems();
+    const ids = rows.filter(row => row.unread && !this.localMarks.has(row.id) && listed.includes(row)).map(row => row.id);
+    if (ids.length) this.dots.update(scope, ids, 'seen');
+  }
+
+  // Explicit bulk dismissal is device-local too. Only opening a detail can POST a read.
+  async markAllRead(): Promise<number | null> {
+    this.syncSession();
+    const scope = this.localScope;
+    if (!this.canRefreshInBackground() || this.unreadUnavailable || !this.dotTotal) return null;
+    if (!scope || scope !== this.dotScope()) throw new InvalidUnreadSummary();
     const context = this.requestContext();
     const requestId = ++this.markAllRequestId;
-    const snapshot = await this.refreshUnreadSummary();
-    if (!snapshot || !this.isCurrent(context) || requestId !== this.markAllRequestId || !this.dataService.auth) return null;
-    const beforeCursor = snapshot.beforeCursor;
-    if (!beforeCursor) {
-      if (this.loaded) await this.loadFirstPage(this.pendingFilters ?? this.currentFilters, true);
-      return null;
-    }
-
-    if (!this.failedSwitch) this.currentError = null;
+    const snapshot = this.currentSummary();
+    const current = () => this.isCurrent(context) && requestId === this.markAllRequestId
+      && scope === this.dotScope() && this.canRefreshInBackground();
     try {
-      const response = await firstValueFrom(
-        this.http.post<AilyResponse<MessageMarkAllReadResult>>(
-          API.MESSAGE.MARK_ALL_READ,
-          { beforeCursor },
-          { observe: 'response' },
-        ),
-      );
-      if (!this.isCurrent(context)) return null;
-      const result = this.confirmReceipt(response, data =>
-        Number.isSafeInteger(data.marked) && data.marked >= 0 && validReceiptTime(data.readAt));
-      // A detail receipt can enable mark-all before the first page arrives.
-      // Its retired request cannot apply that page or service any queued push.
-      const refreshList = this.loaded || (this.foregroundListId === this.listRequestId && this.canRefreshInBackground());
-      const filters = this.pendingFilters ?? this.currentFilters;
-      this.invalidateEarlierStateRequests();
-      try {
-        if (refreshList) await this.loadFirstPage(filters, true);
-        else await this.refreshUnreadSummary();
-      } catch {
-        // The mutation succeeded. Keep its result and expose the refresh error in state.
-      }
-      return this.isCurrent(context) ? result : null;
+      const ids = await this.collectUnread(snapshot, current);
+      if (!current()) return null;
+      this.dots.update(scope, [...ids.keys()], 'dismissed');
+      if (this.currentSummary() === snapshot) this.knownUnread.set(ids);
+      else this.reconcileDots(this.currentSummary());
+      return ids.size;
     } catch (error) {
-      if (!this.isCurrent(context)) return null;
-      this.currentError = this.failedSwitch
-        ? { message: '请重试切换分类。全部已读状态待确认。', retry: this.failedSwitch.retry }
-        : { message: this.errorMessageFor(error) };
+      if (!current()) return null;
       throw error;
     }
   }
@@ -474,6 +599,7 @@ export class MessageService {
     this.syncSession();
     if (!this.available || !this.dataService.auth) return null;
     const context = this.requestContext();
+    const owner = this.detailRevision;
     this.currentError = null;
 
     try {
@@ -485,22 +611,23 @@ export class MessageService {
       const result = this.confirmReceipt(response, data =>
         data.id === messageId && validReceiptTime(data.deletedAt));
       this.removeLocalItem(messageId);
-      await this.bestEffortUnreadSummary();
+      await this.bestEffortUnreadSummary(owner);
       return this.isCurrent(context) ? result : null;
     } catch (error) {
       if (!this.isCurrent(context)) return null;
       if (this.messageMissing(error)) {
         this.removeLocalItem(messageId);
-        await this.bestEffortUnreadSummary();
+        await this.bestEffortUnreadSummary(owner);
         return null;
       }
-      this.currentError = { message: this.errorMessageFor(error) };
+      if (owner === this.detailRevision && !this.listRetry) this.currentError = { message: this.errorMessageFor(error) };
       throw error;
     }
   }
 
   reset(): void {
     this.generation += 1;
+    this.retireShareHints();
     this.lifecycleRefreshQueued = undefined;
     this.foregroundListId = undefined;
     this.stopExpiration();
@@ -512,6 +639,10 @@ export class MessageService {
     this.summaryRequestId += 1;
     this.observedSessionEpoch = this.dataService.sessionEpoch;
     this.currentItems.set([]);
+    this.localScope = undefined;
+    this.dots.bind(undefined);
+    this.knownUnread.set(new Map());
+    this.checkingDots.set(false);
     this.currentSummary.set(this.emptySummary());
     this.summaryReceived.set(false);
     this.summaryUnavailable.set(false);
@@ -532,11 +663,15 @@ export class MessageService {
     this.dataService.userDataLoader.subscribe(loaded => {
       if (!subscriptionsReady) return;
       this.syncSession();
-      if (loaded) this.queueLifecycleRefresh();
+      if (loaded) {
+        this.queueLifecycleRefresh();
+        this.readQueuedShareHints();
+      }
     });
     this.appVisibility.active.subscribe(active => {
       if (!active) {
-        // The next foreground must not wait for a read on the old network.
+        // Native IDs will not be redelivered. Keep them, not the old network reads.
+        if (this.shareHints?.reading.size) this.retireShareHints(true);
         this.lifecycleRefreshQueued = undefined;
         this.foregroundListId = undefined;
         this.stopExpiration();
@@ -544,15 +679,109 @@ export class MessageService {
         this.expirationChecks.clear();
         this.lastExpiration = undefined;
       }
-      if (subscriptionsReady && active) this.queueLifecycleRefresh();
+      if (subscriptionsReady && active) {
+        this.queueLifecycleRefresh();
+        this.readQueuedShareHints();
+      }
     });
-    this.ntfyService.messageIds$.subscribe(() => {
-      if (subscriptionsReady) this.queueLifecycleRefresh();
+    this.ntfyService.messageIds$.subscribe(id => {
+      if (!subscriptionsReady) return;
+      this.queueLifecycleRefresh();
+      this.queueShareHint(id);
     });
     this.ntfyService.inboxRecovered$.subscribe(current => {
       if (subscriptionsReady) this.queueLifecycleRefresh(current);
     });
     subscriptionsReady = true;
+  }
+
+  private retireShareHints(keepPending = false): void {
+    const batch = this.shareHints;
+    if (!batch) return;
+    // Invalidate queued Promise continuations before synchronously unsubscribing HTTP.
+    this.shareHints = keepPending && batch.scope === this.shareHintScope()
+      ? { ...batch, reading: new Set(), stop: new Subject<void>() } : undefined;
+    batch.stop.next();
+    batch.stop.complete();
+  }
+
+  // The revoke may be outside the visible category or page. Never open the
+  // detail in the UI, mark it read, or infer a grant change from push text.
+  private queueShareHint(id: string): void {
+    if (!this.receivedShares || !this.initialized || !this.available
+      || typeof id !== 'string' || normalizeMessageId(id) !== id
+      || id === '.' || id === '..') return;
+    // Ntfy has already verified this delivery. Its old stream may close
+    // independently of the account that owns the inbox.
+    const scope = this.shareHintScope();
+    if (this.shareHints?.scope !== scope) this.retireShareHints();
+    if (!scope) return;
+    const batch: ShareHints = this.shareHints ??= {
+      scope, seen: new Set<string>(), pending: new Set<string>(), reading: new Set<string>(), stop: new Subject<void>(),
+    };
+    if (batch.seen.has(id)) return;
+    batch.seen.add(id);
+    if (batch.seen.size > 256) {
+      const oldest = batch.seen.values().next().value!;
+      batch.seen.delete(oldest);
+      batch.pending.delete(oldest);
+    }
+    batch.pending.add(id);
+    this.readQueuedShareHints();
+  }
+
+  private shareHintScope(): string | undefined {
+    const auth = this.dataService.auth;
+    if (!auth?.uuid || !this.dataService.isAuthCommitted || wiFiProvCloudBoundary.blocked) return;
+    const binding = getAuthSessionBinding(auth);
+    try {
+      if (!binding?.isCurrent() || !isAuthSessionScopeCurrent(binding.scope)) return;
+      return JSON.stringify([auth.uuid, this.sessionEpoch, binding.scope.authority, binding.scope.region]);
+    } catch { return; } // Region storage may be unavailable.
+  }
+
+  private readQueuedShareHints(): void {
+    const batch = this.shareHints;
+    if (!batch?.pending.size || !this.canRefreshInBackground()) return;
+    if (batch.scope !== this.shareHintScope()
+      || !this.dataService.device.list.some(key => this.dataService.device.dict[key]?.config?.isShared)) {
+      this.retireShareHints();
+      return;
+    }
+    for (const id of batch.pending) {
+      if (batch.reading.size >= 2) break;
+      if (batch.reading.has(id)) continue;
+      batch.reading.add(id);
+      void this.readShareHint(batch, id);
+    }
+  }
+
+  private async readShareHint(batch: ShareHints, id: string): Promise<void> {
+    const current = () => this.shareHints === batch && batch.pending.has(id)
+      && this.canRefreshInBackground() && batch.scope === this.shareHintScope();
+    try {
+      await Promise.resolve();
+      if (!current()) return;
+      const response = await firstValueFrom(this.http.get<AilyResponse<MessageItem>>(
+        API.MESSAGE.DETAIL(id), { observe: 'response' },
+      ).pipe(timeout(15000), takeUntil(batch.stop)));
+      // Server visibility wins over a fast phone clock or a read on another client.
+      const item = this.confirmReceipt(response, row => row.id === id
+        && (row.expiresAt === null || validReceiptTime(row.expiresAt)));
+      if (current() && item.category === 'device_sharing'
+        && (item.type === 'share.revoked' || item.type === 'share.permission_changed')) {
+        this.receivedShares?.hint(item.id);
+      }
+    } catch {
+      // An inconclusive read must not affect membership or the visible retry.
+    } finally {
+      if (this.shareHints === batch) {
+        if (!current()) batch.seen.delete(id);
+        batch.pending.delete(id);
+        batch.reading.delete(id);
+        this.readQueuedShareHints();
+      }
+    }
   }
 
   private stopExpiration(): void {
@@ -699,15 +928,12 @@ export class MessageService {
     if (!this.available || !this.dataService.auth) return null;
     const context = this.requestContext();
     const requestId = ++this.summaryRequestId;
-    if (!silent && owner === this.detailRevision && !this.failedSwitch) this.currentError = null;
+    if (!silent && owner === this.detailRevision && !this.listRetry) this.currentError = null;
     try {
       const summary = await this.fetchSummary();
       if (!this.isCurrent(context)) return null;
-      // A push can replace the badge, but the user's mark-all action still
-      // needs exactly its own beforeCursor, never the newer push snapshot.
       if (requestId === this.summaryRequestId) {
-        this.currentSummary.set(summary);
-        this.summaryReceived.set(true);
+        this.acceptSummary(summary);
         this.summaryUnavailable.set(false);
       }
       return summary;
@@ -715,7 +941,7 @@ export class MessageService {
       if (!this.isCurrent(context)) return null;
       if (requestId === this.summaryRequestId) {
         if (this.counterUnavailable(error)) this.summaryUnavailable.set(true);
-        if (!silent && owner === this.detailRevision && !this.failedSwitch) this.currentError = { message: this.errorMessageFor(error) };
+        if (!silent && owner === this.detailRevision && !this.listRetry) this.currentError = { message: this.errorMessageFor(error) };
       }
       throw error;
     }
@@ -841,6 +1067,7 @@ export class MessageService {
 
   private applyRead(messageId: string, readAt: number, detail?: MessageItem): void {
     this.recordChange(messageId, readAt);
+    this.forgetUnread(messageId);
     const item = this.currentItems().find(row => row.id === messageId);
     if (!item) return;
     if (this.currentFilters.unread === true) {
@@ -853,12 +1080,14 @@ export class MessageService {
 
   private removeLocalItem(messageId: string): void {
     this.recordChange(messageId, null);
+    this.forgetUnread(messageId);
     const item = this.currentItems().find(value => value.id === messageId);
     this.currentItems.update(items => items.filter(value => value.id !== messageId));
     if (item?.unread) this.decrementUnread(item.category);
   }
 
   private decrementUnread(category: string): void {
+    this.checkingDots.set(false);
     const summary = this.currentSummary();
     const categories = { ...summary.categories };
     const categoryTotal = Math.max(0, (categories[category] || 0) - 1);
@@ -871,14 +1100,12 @@ export class MessageService {
     });
   }
 
-  private invalidateEarlierStateRequests(): void {
-    this.pageChanges.clear();
-    this.lifecycleRefreshQueued = undefined;
-    this.foregroundListId = undefined;
-    this.listRequestId += 1;
-    this.summaryRequestId += 1;
-    this.pendingFilters = undefined;
-    this.nextPageLoading = false;
+  private forgetUnread(id: string): void {
+    const unread = this.knownUnread();
+    if (!unread.has(id)) return;
+    const next = new Map(unread);
+    next.delete(id);
+    this.knownUnread.set(next);
   }
 
   private httpStatus(error: unknown): number | undefined {

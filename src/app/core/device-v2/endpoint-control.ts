@@ -87,11 +87,11 @@ export function validateDeviceUiControlValue(field: DeviceUiEndpoint, value: unk
 export class EndpointCommandGate {
   private readonly pending = new Set<string>();
 
-  async run(key: string, work: () => Promise<void>): Promise<void> {
+  async run<T>(key: string, work: () => Promise<T>): Promise<T> {
     if (this.pending.has(key)) throw new Error('DEVICE_UI_COMMAND_PENDING');
     if (this.pending.size >= 16) throw new Error('DEVICE_UI_COMMAND_CAPACITY');
     this.pending.add(key);
 
-    try { await work(); } finally { this.pending.delete(key); }
+    try { return await work(); } finally { this.pending.delete(key); }
   }
 }

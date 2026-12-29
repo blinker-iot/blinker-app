@@ -77,6 +77,24 @@ main {
 }
 .field-label { font-size: .875rem; font-weight: 600; line-height: 1.5; overflow-wrap: anywhere; }
 .field-label em { margin-inline-start: 8px; color: var(--blinker-text-secondary); font-size: .8125rem; font-style: normal; font-weight: 400; }
+.email-suggestions {
+  max-height: 144px;
+  overflow-y: auto;
+  background: var(--blinker-surface-muted);
+  border-radius: 10px;
+  button {
+    display: block;
+    width: 100%;
+    min-height: 48px;
+    padding: 8px 12px;
+    text-align: start;
+    overflow-wrap: anywhere;
+    font: inherit;
+    color: var(--blinker-text-primary);
+    background: transparent;
+    &[aria-selected="true"], &:active { color: var(--ion-color-primary); background: var(--blinker-surface-active); }
+  }
+}
 // Counts belong to the normal flow, not on top of a long input or textarea.
 .field-count { align-self: flex-end; color: var(--blinker-text-secondary); font-size: .8125rem; line-height: 1.5; }
 .feedback-tips {

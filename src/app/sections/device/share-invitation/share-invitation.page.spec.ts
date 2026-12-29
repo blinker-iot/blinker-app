@@ -1,16 +1,18 @@
 import { signal } from '@angular/core';
 import { HttpResponse } from '@angular/common/http';
-import { BehaviorSubject, of, throwError } from 'rxjs';
+import { BehaviorSubject, of, Subject, throwError } from 'rxjs';
 import { API } from 'src/app/configs/api.config';
 import { DataService } from 'src/app/core/services/data.service';
+import { DeviceV2ShareInvitationService } from 'src/app/core/services/device-v2-share-invitation.service';
 import { UserService } from 'src/app/core/services/user.service';
+import { ViewService } from 'src/app/core/services/view.service';
 import { ShareInvitationPage } from './share-invitation.page';
 
 describe('ShareInvitationPage opens only current accepted devices', () => {
   function fixture() {
     const result = { logicalDeviceId: 'device-one', share: { state: 'active', shareId: 'grant-a', version: 2 }, realtimeRefreshPending: true };
     const flow = { state: signal<any>({ phase: 'preview' }), refresh: vi.fn(), clear: vi.fn(),
-      stage: vi.fn().mockReturnValue(true), decline: vi.fn(), code: null,
+      holdNativeLinkUntilRecheck: vi.fn(), stage: vi.fn().mockReturnValue(true), decline: vi.fn(), code: null,
       accept: vi.fn(async () => { flow.state.set({ phase: 'accepted', result }); }) };
     const data: any = { sessionEpoch: 1, deviceLoadError: { value: null },
       share: { received: [{ logicalDeviceId: 'device-one', share: { ...result.share } }] },
@@ -24,6 +26,50 @@ describe('ShareInvitationPage opens only current accepted devices', () => {
       { active } as any, cd as any);
     return { page, flow, result, data, users, nav, route, router, active, cd };
   }
+  it('dispatches only one return for a double cancel', async () => {
+    const f = fixture();
+    let finish!: (value: boolean) => void;
+    f.nav.navigateBack.mockReturnValueOnce(new Promise(resolve => { finish = resolve; }));
+    const first = f.page.cancel();
+    await f.page.cancel();
+    expect(f.flow.clear).toHaveBeenCalledOnce();
+    expect(f.nav.navigateBack).toHaveBeenCalledExactlyOnceWith('/share-manager');
+    finish(true); await first;
+  });
+
+  it('does not clear a newer invitation from an outgoing cancelled page', async () => {
+    const f = fixture();
+    f.nav.navigateBack.mockResolvedValueOnce(true);
+    await f.page.cancel();
+    const newer = { phase: 'preview', preview: { state: 'pending' } };
+    f.flow.state.set(newer);
+    f.page.ionViewDidLeave();
+    await f.page.cancel();
+    expect(f.flow.clear).toHaveBeenCalledOnce();
+    expect(f.flow.state()).toBe(newer);
+    expect(f.nav.navigateBack).toHaveBeenCalledOnce();
+  });
+
+  it('allows a manual cancel retry after return navigation fails', async () => {
+    const f = fixture();
+    f.nav.navigateBack.mockRejectedValueOnce(Error('navigation')).mockResolvedValueOnce(true);
+    await f.page.cancel(); await f.page.cancel();
+    expect(f.nav.navigateBack).toHaveBeenCalledTimes(2);
+  });
+
+  it('does not reopen a destroyed visit when back navigation resolves late', async () => {
+    const f = fixture();
+    let finish!: (value: boolean) => void;
+    f.nav.navigateBack.mockReturnValueOnce(new Promise(resolve => { finish = resolve; }));
+    const first = f.page.cancel();
+    f.page.ngOnDestroy();
+    finish(false);
+    await first;
+    await f.page.cancel();
+    expect(f.flow.clear).toHaveBeenCalledOnce();
+    expect(f.nav.navigateBack).toHaveBeenCalledOnce();
+  });
+
   it.each([true, false])('retires an expired pending preview before either action (targeted=%s)', async targeted => {
     vi.useFakeTimers();
     const f = fixture(), preview = { state: 'pending', targeted, expiresAt: Date.now() + 1000 };
@@ -88,6 +134,61 @@ describe('ShareInvitationPage opens only current accepted devices', () => {
       expect(f.flow.decline).not.toHaveBeenCalled();
     } finally { f.page.ngOnDestroy(); }
   });
+
+  it.each(['expired before resume', 'expired during recheck', 'revoked', 'deleted', 'valid', 'offline', 'switched', 'left', 'paused again'])
+    ('only previews a new native link after this visit confirms the old invitation is unusable (%s)', async reason => {
+      const f = fixture();
+      Object.assign(f.data, { auth: { uuid: 'one' }, isAuthCommitted: true, authDataChanged: new Subject<void>() });
+      const first = 'A'.repeat(43), next = 'B'.repeat(42) + 'A';
+      const pending = { state: 'pending', expiresAt: Date.now() + 60000 };
+      const api = { previewInvitation: vi.fn().mockResolvedValue(pending), acceptInvitation: vi.fn(), declineInvitation: vi.fn() };
+      const flow = new DeviceV2ShareInvitationService(f.data, api as never);
+      const router = { url: '/share-invitation', navigate: vi.fn() };
+      const page = new ShareInvitationPage(flow, f.users as any, f.data, f.nav as any, f.route as any, router as any,
+        { active: f.active } as any, f.cd as any);
+      const context = { shareInvitation: flow, router, ngzone: { run: (work: () => void) => work() } };
+      const open = () => ViewService.prototype['openAppLink'].call(context, 'diandeng://share/' + next);
+      page.ngOnInit();
+      try {
+        if (reason === 'revoked') api.previewInvitation.mockResolvedValueOnce({ state: 'accepted', currentShare: { state: 'active' } });
+        flow.preparePastedInvitation(first);
+        await flow.refresh();
+        let finish!: () => void;
+        api.previewInvitation.mockImplementationOnce(() => new Promise((resolve, reject) => {
+          finish = () => {
+            if (reason === 'valid') resolve(pending);
+            else if (reason === 'revoked') resolve({ state: 'accepted', currentShare: { state: 'revoked' } });
+            else reject({ code: reason === 'offline' ? 'HTTP_0' : reason === 'deleted'
+              ? 'DEVICE_V2_DEVICE_NOT_FOUND' : 'DEVICE_V2_SHARE_INVITATION_EXPIRED' });
+          };
+        }));
+        const refresh = vi.spyOn(flow, 'refresh');
+        f.active.next(false);
+        if (reason === 'expired before resume') open();
+        f.active.next(true);
+        if (reason !== 'expired before resume') { open(); open(); }
+        expect(api.previewInvitation.mock.calls).toEqual([[first], [first]]);
+        if (reason === 'left') page.ionViewWillLeave();
+        if (reason === 'paused again') f.active.next(false);
+        if (reason === 'switched') {
+          f.data.auth = { uuid: 'two' };
+          f.data.sessionEpoch++;
+          f.data.authDataChanged.next();
+        }
+        finish();
+        await refresh.mock.results[0].value;
+        const replace = ['expired before resume', 'expired during recheck', 'revoked', 'deleted'].includes(reason);
+        expect(refresh).toHaveBeenCalledTimes(replace ? 2 : 1);
+        if (replace) await refresh.mock.results[1].value;
+        expect(api.previewInvitation.mock.calls).toEqual(replace ? [[first], [first], [next]] : [[first], [first]]);
+        expect(flow.code).toBe(reason === 'switched' ? null : replace ? next : first);
+        if (replace) expect(flow.state()).toEqual({ phase: 'preview', preview: pending });
+        if (reason === 'offline') expect(flow.state().phase).toBe('error');
+        expect(router.navigate).not.toHaveBeenCalled();
+        expect(api.acceptInvitation).not.toHaveBeenCalled();
+        expect(api.declineInvitation).not.toHaveBeenCalled();
+      } finally { page.ngOnDestroy(); }
+    });
 
   it.each(['left', 'different session', 'accepting', 'declining', 'expired', 'new invitation', 'opening'])
     ('never replays a decision or supersedes a newer flow on resume (%s)', async reason => {

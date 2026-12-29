@@ -135,6 +135,145 @@ describe('Device V2 telemetry lifecycle', () => {
     vi.useRealTimers();
   });
 
+  it('renews a minimum 5s lease before expiry and cancels the next renewal on hide', async () => {
+    vi.useFakeTimers();
+    const { manager, controls } = createFixture();
+    const lease = await manager.open('device_test', ['temperature'], 1000, { leaseMs: 5000 });
+    await vi.advanceTimersByTimeAsync(1665);
+    expect(controls).toHaveLength(1);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(controls[1]).toMatchObject({ operation: DeviceV2TelemetryOperation.Renew, leaseMs: 5000 });
+    await lease.setVisible(false);
+    await vi.advanceTimersByTimeAsync(30000);
+    expect(controls.map(control => control.operation)).toEqual([
+      DeviceV2TelemetryOperation.Open, DeviceV2TelemetryOperation.Renew, DeviceV2TelemetryOperation.Close,
+    ]);
+    expect(vi.getTimerCount()).toBe(0);
+    await lease.close();
+  });
+
+  it('uses each Opened and Renewed grant for timing while still requesting the full lease', async () => {
+    vi.useFakeTimers();
+    const grants = [6000, 5000, 30000];
+    const { manager, controls } = createFixture(async (_, control) => ({
+      streamId: control.streamId, epoch: 1, effectiveIntervalMs: 1000,
+      status: control.operation === DeviceV2TelemetryOperation.Open
+        ? DeviceV2TelemetryStatusCode.Opened : DeviceV2TelemetryStatusCode.Renewed,
+      leaseMs: grants.shift() ?? 30000,
+    }));
+    const lease = await manager.open('device_test', ['temperature'], 1000, { leaseMs: 30000 });
+    for (const delay of [2000, 1666, 10000]) {
+      const before = controls.length;
+      await vi.advanceTimersByTimeAsync(delay - 1);
+      expect(controls).toHaveLength(before);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(controls).toHaveLength(before + 1);
+      expect(controls[before]).toEqual({
+        streamId: lease.snapshot.streamId, epoch: 1, operation: DeviceV2TelemetryOperation.Renew, leaseMs: 30000,
+      });
+      expect(vi.getTimerCount()).toBe(1);
+    }
+    manager.reset();
+  });
+
+  it('allows a shorter notification to advance renewal but never lets a duplicate postpone it', async () => {
+    vi.useFakeTimers();
+    const { manager, clock, controls } = createFixture();
+    const lease = await manager.open('device_test', ['temperature'], 1000);
+    const clipped = { ...lease.snapshot, status: DeviceV2TelemetryStatusCode.Renewed, leaseMs: 6000 };
+    manager.receiveStatus('device_test', clipped);
+    await vi.advanceTimersByTimeAsync(1500);
+    clock.monotonic += 1500;
+    manager.receiveStatus('device_test', clipped);
+    manager.receiveStatus('device_test', { ...clipped, status: DeviceV2TelemetryStatusCode.Opened, leaseMs: 30000 });
+    await vi.advanceTimersByTimeAsync(500);
+    expect(controls[1]).toMatchObject({ operation: DeviceV2TelemetryOperation.Renew, leaseMs: 30000 });
+    expect(vi.getTimerCount()).toBe(1);
+    await lease.close();
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('retires an invalid short grant without entering a fast renewal loop', async () => {
+    vi.useFakeTimers();
+    const { manager, controls, error } = createFixture(async (_, control) => ({
+      streamId: control.streamId, epoch: 1, effectiveIntervalMs: 1000,
+      status: control.operation === DeviceV2TelemetryOperation.Open
+        ? DeviceV2TelemetryStatusCode.Opened : DeviceV2TelemetryStatusCode.Renewed,
+      leaseMs: control.operation === DeviceV2TelemetryOperation.Open ? 5000 : 1,
+    }));
+    const lease = await manager.open('device_test', ['temperature'], 1000);
+    manager.receiveData('device_test', sample(lease.snapshot, 1));
+    await vi.advanceTimersByTimeAsync(30000);
+    expect(controls).toHaveLength(2);
+    expect(error).toHaveBeenCalledTimes(1);
+    expect(lease.snapshot).toMatchObject({ active: false, values: {} });
+    expect(vi.getTimerCount()).toBe(0);
+    await lease.close();
+  });
+
+  it('reopens only once on repeated expiry during Renew and ignores its late rejection', async () => {
+    vi.useFakeTimers();
+    let epoch = 0;
+    let rejectRenew!: (reason: Error) => void;
+    const { manager, controls, error } = createFixture(async (_, control) => {
+      if (control.operation === DeviceV2TelemetryOperation.Renew) {
+        return new Promise<never>((_, reject) => { rejectRenew = reject; });
+      }
+      const open = control.operation === DeviceV2TelemetryOperation.Open;
+      return {
+        streamId: control.streamId, epoch: open ? ++epoch : epoch, effectiveIntervalMs: 1000,
+        status: open ? DeviceV2TelemetryStatusCode.Opened : DeviceV2TelemetryStatusCode.Closed,
+        leaseMs: open ? 6000 : 0,
+      };
+    });
+    const lease = await manager.open('device_test', ['temperature'], 1000);
+    const expired = { ...lease.snapshot, status: DeviceV2TelemetryStatusCode.Expired, leaseMs: 0 };
+    manager.receiveData('device_test', sample(lease.snapshot, 1));
+    await vi.advanceTimersByTimeAsync(2000);
+    manager.receiveStatus('device_test', expired);
+    manager.receiveStatus('device_test', expired);
+    expect(lease.snapshot).toMatchObject({ active: false, values: {} });
+    rejectRenew(new Error('previous epoch expired'));
+    await vi.advanceTimersByTimeAsync(0);
+    manager.receiveStatus('device_test', expired);
+    expect(lease.snapshot).toMatchObject({ active: true, epoch: 2, values: {} });
+    expect(error).not.toHaveBeenCalled();
+    expect(vi.getTimerCount()).toBe(1);
+    await lease.close();
+    await vi.advanceTimersByTimeAsync(30000);
+    expect(controls.map(control => control.operation)).toEqual([
+      DeviceV2TelemetryOperation.Open, DeviceV2TelemetryOperation.Renew,
+      DeviceV2TelemetryOperation.Open, DeviceV2TelemetryOperation.Close,
+    ]);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('closes a late replacement Open after reset without reviving the expired lease', async () => {
+    vi.useFakeTimers();
+    let epoch = 0;
+    let finishReopen!: () => void;
+    const { manager, controls, error } = createFixture(async (_, control) => {
+      if (control.operation === DeviceV2TelemetryOperation.Open) {
+        if (++epoch === 2) await new Promise<void>(resolve => { finishReopen = resolve; });
+        return { streamId: control.streamId, epoch, status: DeviceV2TelemetryStatusCode.Opened,
+          effectiveIntervalMs: 1000, leaseMs: 6000 };
+      }
+      return { streamId: control.streamId, epoch: control.epoch, status: DeviceV2TelemetryStatusCode.Closed,
+        effectiveIntervalMs: 1000, leaseMs: 0 };
+    });
+    const lease = await manager.open('device_test', ['temperature'], 1000);
+    manager.receiveStatus('device_test', { ...lease.snapshot, status: DeviceV2TelemetryStatusCode.Expired, leaseMs: 0 });
+    await vi.advanceTimersByTimeAsync(0);
+    manager.reset(true);
+    finishReopen();
+    await vi.advanceTimersByTimeAsync(30000);
+    expect(controls).toHaveLength(3);
+    expect(controls[2]).toEqual({ operation: DeviceV2TelemetryOperation.Close, streamId: lease.snapshot.streamId, epoch: 2 });
+    expect(lease.snapshot).toMatchObject({ active: false, visible: false });
+    expect(error).not.toHaveBeenCalled();
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
   it('serializes Close and Open when visibility changes while a control is in flight', async () => {
     vi.useFakeTimers();
     let epoch = 1;

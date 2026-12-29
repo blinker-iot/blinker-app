@@ -1,6 +1,6 @@
 import 'zone.js';
 
-import { Location } from '@angular/common';
+import { DatePipe, Location } from '@angular/common';
 import { Component, provideZoneChangeDetection } from '@angular/core';
 import { ComponentFixture, TestBed } from '@angular/core/testing';
 import { By } from '@angular/platform-browser';
@@ -19,7 +19,7 @@ import {
   InfiniteScrollCustomEvent,
   RefresherCustomEvent,
 } from '@ionic/angular';
-import { BehaviorSubject, EMPTY, firstValueFrom, timeout } from 'rxjs';
+import { BehaviorSubject, EMPTY, firstValueFrom, Subject, timeout } from 'rxjs';
 
 import { MessageItem } from './message.model';
 import { MessagePage } from './message.page';
@@ -74,6 +74,47 @@ describe('MessagePage', () => {
     expect(fixture.nativeElement.textContent).toContain(alarm.body);
     expect(page.categoryTone(message())).toBe('sharing');
     expect(page.categoryTone(message({ type: 'future.event', category: 'future' }))).toBe('generic');
+  });
+
+  it.each(['list', 'detail'])('reformats the same %s instant on resume without opening or reading the alert', view => {
+    const alarm = message({ type: 'device.alarm', category: 'device_alarm', createdAt: Date.UTC(2026, 11, 27, 23, 59) });
+    const format = vi.spyOn(DatePipe.prototype, 'transform');
+    try {
+      service.items = [alarm];
+      createFixture(() => { if (view === 'detail') page.detailItem = alarm; });
+      const time = fixture.nativeElement.querySelector('time');
+      expect(time).not.toBeNull();
+      format.mockClear();
+      fixture.detectChanges();
+      expect(format).not.toHaveBeenCalled();
+      active.next(false);
+      active.next(true);
+      fixture.detectChanges();
+      expect(fixture.nativeElement.querySelector('time')).toBe(time);
+      expect(format).toHaveBeenCalledWith(new Date(alarm.createdAt), view === 'detail' ? 'yyyy-MM-dd HH:mm' : 'MM-dd HH:mm');
+      expect(service.getMessage).not.toHaveBeenCalled();
+      expect(service.markRead).not.toHaveBeenCalled();
+    } finally { format.mockRestore(); }
+  });
+
+  it('distinguishes open and delete controls on simultaneous alarm cards with the same title', () => {
+    const alarm = message({ type: 'device.alarm', category: 'device_alarm', title: '设备报警', unread: true });
+    service.items = ['温室', '仓库', '温室'].map((name, index) => ({
+      ...alarm, id: 'alarm-' + index, body: name + '：温度过高',
+    }));
+    createFixture();
+    const root = fixture.nativeElement as HTMLElement;
+    for (const selector of ['.message-open', '.delete-action']) {
+      const labels = Array.from(root.querySelectorAll(selector), el => el.getAttribute('aria-label'));
+      expect(new Set(labels).size).toBe(3);
+      service.items.forEach((row, index) => {
+        expect(labels[index]).toContain(row.body);
+        expect(labels[index]).toContain(selector === '.message-open' ? '未读' : '删除消息');
+      });
+    }
+    expect(service.getMessage).not.toHaveBeenCalled();
+    expect(service.markRead).not.toHaveBeenCalled();
+    expect(service.deleteMessage).not.toHaveBeenCalled();
   });
 
   it.each(['insert', 'remove', 'replace', 'switch', 'leave'])(
@@ -486,7 +527,7 @@ describe('MessagePage', () => {
     expect(element.querySelector('.message-summary strong')?.textContent?.trim()).toBe('全部分类共 1 条未读');
     expect(element.querySelector('.category-unread-badge')?.textContent).toContain('分享 1');
     expect(element.querySelector('.message-filters [aria-pressed="true"]')?.textContent?.trim()).toBe('设备报警');
-    expect(element.querySelector('ion-button.header-action')?.getAttribute('aria-label')).toBe('将所有分类的消息标为已读，共1条未读');
+    expect(element.querySelector('ion-button.header-action')?.getAttribute('aria-label')).toBe('在本机将所有分类的消息标为已读，共1条');
     expect(service.markAllRead).not.toHaveBeenCalled();
   });
 
@@ -517,6 +558,25 @@ describe('MessagePage', () => {
     expect(
       fixture.nativeElement.querySelector('[data-testid="message-empty"]')
     ).not.toBeNull();
+  });
+
+  it.each([false, true])('keeps a counter retry beside an empty alarm page (hasMore=%s)', async hasMore => {
+    Object.assign(service, { categoryFilter: 'device_alarm', unreadUnavailable: true, hasMore });
+    createFixture();
+    const element = fixture.nativeElement as HTMLElement;
+    expect(element.querySelector(hasMore ? '[data-testid="message-older"]' : '[data-testid="message-empty"]')).not.toBeNull();
+    const alert = element.querySelector<HTMLElement>('[role="alert"]')!;
+    expect(alert.textContent).toContain('未读数暂不可用');
+    alert.querySelector('button')!.click();
+    await vi.waitFor(() => expect(service.loadFirst).toHaveBeenCalledOnce());
+    expect(service.getMessage).not.toHaveBeenCalled();
+    expect(service.markRead).not.toHaveBeenCalled();
+    expect(service.markAllRead).not.toHaveBeenCalled();
+
+    service.errorMessage = '列表加载失败';
+    fixture.detectChanges();
+    expect(element.querySelectorAll('[role="alert"]')).toHaveLength(1);
+    expect(element.querySelector('[data-testid="message-error"]')?.textContent).toContain('列表加载失败');
   });
 
   it.each([true, false])('offers one explicit retry for a notification outside the restored list (empty=%s)', async empty => {
@@ -728,7 +788,190 @@ describe('MessagePage', () => {
     expect(service.markRead).not.toHaveBeenCalled();
   });
 
-  it('uses service-side snapshot semantics for mark all read', async () => {
+  it('renders blue, grey and dismissed dots without mutating detail-read eligibility', () => {
+    const rows = ['blue', 'grey', 'off', 'server-read'].map(id => message({ id }));
+    rows[3] = { ...rows[3], unread: false, readAt: 42 };
+    service.items = rows;
+    service.localMarks.set('grey', 'seen');
+    service.localMarks.set('off', 'dismissed');
+    Object.assign(service, { unreadTotal: 1, dotTotal: 2 });
+    createFixture();
+    const root = fixture.nativeElement as HTMLElement;
+    const buttons = root.querySelectorAll('.message-open');
+    expect(root.querySelectorAll('.unread-dot')).toHaveLength(2);
+    expect(buttons[0].querySelector('.unread-dot.is-seen')).toBeNull();
+    expect(buttons[1].querySelector('.unread-dot.is-seen')).not.toBeNull();
+    expect(buttons[1].getAttribute('aria-label')).toContain('已浏览');
+    expect(buttons[2].querySelector('.unread-dot')).toBeNull();
+    expect(buttons[3].querySelector('.unread-dot')).toBeNull();
+    service.localMarks.set('blue', 'seen');
+    service.unreadTotal = 0;
+    fixture.detectChanges();
+    expect((root.querySelector('ion-button.header-action') as HTMLButtonElement).disabled).toBe(false);
+    expect(root.querySelector('.message-summary strong')?.textContent).toContain('0 条未读');
+    expect(rows.slice(0, 3).every(row => row.unread)).toBe(true);
+    expect(service.markRead).not.toHaveBeenCalled();
+  });
+
+  it('observes only actual foreground intersections and retires pending rows on leave, epoch change and return', () => {
+    service.items = [message({ id: 'first' }), message({ id: 'second' }), message({ id: 'third' })];
+    createFixture();
+    const root = fixture.nativeElement as HTMLElement;
+    const rows = Array.from(root.querySelectorAll('.message-item'));
+    const observers: Array<{ fire: (index: number, ratio: number) => void; disconnect: ReturnType<typeof vi.fn> }> = [];
+    vi.useFakeTimers();
+    try {
+      vi.spyOn(document, 'hidden', 'get').mockReturnValue(false);
+      if (document.elementFromPoint) vi.spyOn(document, 'elementFromPoint').mockImplementation(() => rows[0]);
+      for (const row of rows) vi.spyOn(row, 'getBoundingClientRect').mockReturnValue(new DOMRect(0, 0, 300, 80));
+      vi.stubGlobal('IntersectionObserver', class {
+        disconnect = vi.fn();
+        observe = vi.fn();
+        constructor(notify: (entries: Partial<IntersectionObserverEntry>[]) => void) {
+          observers.push({ disconnect: this.disconnect, fire: (index, ratio) => notify([{
+            target: rows[index], isIntersecting: ratio > 0, intersectionRatio: ratio,
+          }]) });
+        }
+      });
+      page.ionViewDidEnter();
+      const first = observers[0];
+      expect(service.markVisible).not.toHaveBeenCalled();
+      first.fire(0, 1);
+      first.fire(1, 0.9);
+      first.fire(1, 0);
+      first.fire(2, 0.1);
+      vi.advanceTimersByTime(300);
+      expect(service.markVisible).toHaveBeenCalledTimes(1);
+      expect(service.markVisible).toHaveBeenCalledWith([service.items[0]], service.sessionEpoch);
+      first.fire(0, 1);
+      active.next(false);
+      vi.advanceTimersByTime(350);
+      expect(first.disconnect).toHaveBeenCalled();
+      active.next(true);
+      const second = observers.at(-1)!;
+      second.fire(0, 1);
+      page.ionViewWillLeave();
+      vi.advanceTimersByTime(350);
+      first.fire(0, 1);
+      expect(second.disconnect).toHaveBeenCalled();
+      page.ionViewWillEnter();
+      page.ionViewDidEnter();
+      const last = observers.at(-1)!;
+      last.fire(0, 1);
+      service.sessionEpoch++;
+      vi.advanceTimersByTime(350);
+      expect(service.markVisible).toHaveBeenCalledTimes(1);
+      expect(service.markRead).not.toHaveBeenCalled();
+      expect(service.markAllRead).not.toHaveBeenCalled();
+    } finally {
+      vi.unstubAllGlobals();
+      vi.restoreAllMocks();
+      vi.useRealTimers();
+    }
+  });
+
+  describe('retained list visibility', () => {
+    let refreshed: Subject<void>;
+    let row: Element;
+    let hit: () => Element;
+    let originalHit: PropertyDescriptor | undefined;
+    let observers: { elements: Element[]; fire: () => void; disconnect: ReturnType<typeof vi.fn> }[];
+
+    beforeEach(() => {
+      refreshed = new Subject<void>();
+      service.items = [message({ id: 'original' })];
+      Object.assign(service, { inboxRefreshed$: refreshed });
+      createFixture();
+      vi.useFakeTimers();
+      row = fixture.nativeElement.querySelector('.message-item');
+      hit = () => row;
+      originalHit = Object.getOwnPropertyDescriptor(document, 'elementFromPoint');
+      Object.defineProperty(document, 'elementFromPoint', { configurable: true, value: () => hit() });
+      vi.spyOn(document, 'hidden', 'get').mockReturnValue(false);
+      vi.spyOn(row, 'getBoundingClientRect').mockReturnValue(new DOMRect(0, 0, 300, 80));
+      observers = [];
+      vi.stubGlobal('IntersectionObserver', class {
+        elements: Element[] = [];
+        disconnect = vi.fn();
+        observe(el: Element) { this.elements.push(el); }
+        constructor(notify: (entries: Partial<IntersectionObserverEntry>[]) => void) {
+          observers.push({ elements: this.elements, disconnect: this.disconnect,
+            fire: () => notify(this.elements.map(target => ({ target, isIntersecting: true, intersectionRatio: 1 }))) });
+        }
+      });
+      page.ionViewDidEnter();
+    });
+
+    afterEach(() => {
+      page.ionViewWillLeave();
+      if (originalHit) Object.defineProperty(document, 'elementFromPoint', originalHit);
+      else Reflect.deleteProperty(document, 'elementFromPoint');
+      vi.unstubAllGlobals();
+      vi.restoreAllMocks();
+      vi.useRealTimers();
+    });
+
+    it.each(['remove', 'hide'])('requires a fresh dwell after an overlay parent is cleared (%s)', async mode => {
+      const overlay = document.createElement('div');
+      const child = overlay.appendChild(document.createElement('span'));
+      fixture.nativeElement.appendChild(overlay);
+      hit = () => overlay.isConnected && !overlay.hidden ? child : row;
+      observers[0].fire();
+      vi.advanceTimersByTime(700);
+      expect(service.markVisible).not.toHaveBeenCalled();
+      if (mode === 'remove') overlay.remove();
+      else overlay.hidden = true;
+      await Promise.resolve();
+      vi.advanceTimersByTime(299);
+      expect(service.markVisible).not.toHaveBeenCalled();
+      vi.advanceTimersByTime(1);
+      expect(service.markVisible).toHaveBeenCalledExactlyOnceWith([service.items[0]], service.sessionEpoch);
+      expect(service.markRead).not.toHaveBeenCalled();
+      expect(service.markAllRead).not.toHaveBeenCalled();
+    });
+
+    it('retires the obstruction listener on pause even when the cover disappears later', async () => {
+      const cover = document.createElement('div');
+      fixture.nativeElement.appendChild(cover);
+      hit = () => cover.isConnected ? cover : row;
+      observers[0].fire();
+      vi.advanceTimersByTime(300);
+      active.next(false);
+      cover.remove();
+      await Promise.resolve();
+      vi.advanceTimersByTime(400);
+      expect(service.markVisible).not.toHaveBeenCalled();
+    });
+
+    it('binds replacement rows only after the resumed list has rendered', () => {
+      active.next(false);
+      active.next(true);
+      const old = observers.at(-1)!;
+      old.fire();
+      const replacement = message({ id: 'replacement' });
+      service.items = [replacement];
+      refreshed.next();
+      expect(old.disconnect).toHaveBeenCalled();
+      expect(observers.at(-1)).toBe(old);
+      old.fire();
+      fixture.detectChanges();
+      TestBed.tick();
+      const next = observers.at(-1)!;
+      const rendered = fixture.nativeElement.querySelector('.message-item');
+      expect(rendered).not.toBe(row);
+      expect(next.elements).toHaveLength(1);
+      expect(next.elements[0]).toBe(rendered);
+      vi.spyOn(rendered, 'getBoundingClientRect').mockReturnValue(new DOMRect(0, 0, 300, 80));
+      hit = () => rendered;
+      vi.advanceTimersByTime(350);
+      expect(service.markVisible).not.toHaveBeenCalled();
+      next.fire();
+      vi.advanceTimersByTime(300);
+      expect(service.markVisible).toHaveBeenCalledExactlyOnceWith([replacement], service.sessionEpoch);
+    });
+  });
+
+  it('uses the local snapshot action for all dots', async () => {
     service.unreadTotal = 3;
     createFixture();
 
@@ -1093,6 +1336,41 @@ describe('MessagePage', () => {
     expect(infiniteTarget.disabled).toBe(true);
   });
 
+  it('disables other alarm delete actions while only the pending row shows progress', async () => {
+    const alarm = message({ type: 'device.alarm', category: 'device_alarm', title: '设备报警' });
+    const first = { ...alarm, id: 'a' };
+    const second = { ...alarm, id: 'b' };
+    service.items = [first, second];
+    let finish!: () => void;
+    service.deleteMessage.mockReturnValueOnce(new Promise(resolve => {
+      finish = () => resolve({ id: first.id, deletedAt: 1234 });
+    }));
+    createFixture();
+
+    const write = page.deleteMessage(first);
+    fixture.detectChanges();
+    const element = fixture.nativeElement as HTMLElement;
+    const actions = element.querySelectorAll<HTMLButtonElement>('.delete-action');
+    expect(actions[0].disabled).toBe(true);
+    expect(actions[0].querySelector('ion-spinner')).not.toBeNull();
+    expect(actions[1].disabled).toBe(true);
+    expect(actions[1].querySelector('ion-spinner')).toBeNull();
+    actions[1].click();
+    expect(element.querySelectorAll<HTMLButtonElement>('.message-open')[1].disabled).toBe(false);
+
+    page.detailItem = second;
+    fixture.detectChanges();
+    const header = element.querySelector<HTMLElement & { disabled: boolean }>('ion-button[aria-label="删除当前消息"]')!;
+    expect(header.disabled).toBe(true);
+    expect(header.querySelector('ion-spinner')).toBeNull();
+    finish();
+    await write;
+    fixture.detectChanges();
+    expect(header.disabled).toBe(false);
+    expect(page.detailItem).toBe(second);
+    expect(service.deleteMessage).toHaveBeenCalledExactlyOnceWith(first.id);
+  });
+
   it('removes a stale 404 detail without retrying delete', async () => {
     const item = message({ id: 'missing-message' });
     service.items = [item];
@@ -1355,6 +1633,8 @@ function createMessageService() {
     inboxRefreshed$: EMPTY,
     recheckExpiration: vi.fn().mockResolvedValue(false),
     markRead: vi.fn().mockResolvedValue(null),
+    localMarks: new Map<string, 'seen' | 'dismissed'>(),
+    markVisible: vi.fn(),
     markAllRead: vi.fn().mockResolvedValue(null),
     deleteMessage: vi.fn().mockResolvedValue(null),
   };

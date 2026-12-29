@@ -3,6 +3,7 @@ import { Capacitor } from '@capacitor/core';
 import { BehaviorSubject, Subject } from 'rxjs';
 import { WiFiProv } from 'capacitor-wifiprov';
 import { base64UrlEncode } from '../../core/device-v2/ble-direct/wire';
+import type { BleControllerCredential } from '../../core/device-v2/ble-direct/credential-store';
 import { BlinkerConfigOperation } from '../../core/device-v2/provisioning/esp32-wifiprov';
 import type { WiFiProvAllocationRecord } from '../../core/device-v2/provisioning/wifiprov-allocation';
 import { WIFI_PROV_COMPLETION_WINDOW_MS } from '../../core/device-v2/provisioning/wifiprov-completion';
@@ -13,9 +14,10 @@ import { Esp32ProvisionPage } from './esp32-provision.page';
 
 vi.mock('capacitor-wifiprov', () => ({ WiFiProv: {
   requestPermissions: vi.fn(), getCapabilities: vi.fn(), addListener: vi.fn(), stopBleScan: vi.fn(),
+  discoverNearbySoftAp: vi.fn(),
   clearState: vi.fn(), createDevice: vi.fn(), connect: vi.fn(), getDeviceInfo: vi.fn(), scanWifiNetworks: vi.fn(),
   sendCustomData: vi.fn(), readBlinkerConfigInfo: vi.fn(), bootstrapBlinkerAccess: vi.fn(), provisionBlinkerWifi: vi.fn(),
-  provision: vi.fn(), resetWifi: vi.fn(), getProvisioningNetworkState: vi.fn(), getInternetState: vi.fn(),
+  provisionBlinkerWifiOnly: vi.fn(), provision: vi.fn(), resetWifi: vi.fn(), getProvisioningNetworkState: vi.fn(), getInternetState: vi.fn(),
 } }));
 
 const sessions = ['11111111-1111-4111-8111-111111111111', '22222222-2222-4222-8222-222222222222',
@@ -47,10 +49,11 @@ function deferred<T>() {
 }
 function tracked<T>(work: Promise<T>): Promise<T> { pendingWork.push(work.catch(() => undefined)); return work; }
 
-async function setup(persistence: { record?: WiFiProvAllocationRecord } = {}) {
+async function setup(persistence: { record?: WiFiProvAllocationRecord } = {}, originalCard = false) {
   const visibility = { active: new BehaviorSubject(true), transitions: new Subject<any>() };
   const data = { auth: { uuid: 'fixture-owner' }, sessionEpoch: 1, authDataChanged: new Subject<void>(), getDevice: vi.fn() };
   const management = {
+    ...(originalCard ? { readDeviceContextV2: vi.fn(async () => ({ ...context })) } : {}),
     resolveDeviceInstanceV2: vi.fn(async () => ({ status: 200, data: { device: null } })),
     createDeviceKeyV2: vi.fn(async () => ({ status: 201,
       data: { device: { ...context, state: 'active', deviceType: 'diy' } } })),
@@ -68,7 +71,9 @@ async function setup(persistence: { record?: WiFiProvAllocationRecord } = {}) {
   const page = new Esp32ProvisionPage({ run: (work: () => void) => work() } as any,
     { detectChanges: vi.fn() } as any, { create: vi.fn(async () => ({ present: vi.fn() })) } as any,
     management as any, user as any, data as any, { startDirectHandoff: vi.fn() } as any,
-    { snapshot: { queryParamMap: { get: () => null } } } as any, nav as any, {} as any, visibility as any);
+    { snapshot: { queryParamMap: { get: (key: string) => !originalCard ? null
+      : key === 'mode' ? 'reconfigure' : key === 'logicalDeviceId' ? context.logicalDeviceId : null } } } as any,
+    nav as any, {} as any, visibility as any);
   Object.defineProperty(page, 'nativeSupported', { value: true }); pages.push(page);
   page.transport = 'softap'; page.deviceName = 'BLINKER_FIXTURE';
 
@@ -88,9 +93,9 @@ async function setup(persistence: { record?: WiFiProvAllocationRecord } = {}) {
     }),
     clearUnknown: vi.fn(),
     prepare: vi.fn(async () => persistence.record ??= { ...prepared }),
-    prepareNew: vi.fn(async () => {
+    prepareNew: vi.fn(async (_instance: Uint8Array, _name: string, mode?: WiFiProvAllocationRecord['wifiProvCreate']) => {
       if (persistence.record) throw Error('Existing fixture intent');
-      return persistence.record = { ...prepared };
+      return persistence.record = { ...prepared, ...(mode ? { wifiProvCreate: mode } : {}) };
     }),
     bind: vi.fn(async (_instance: Uint8Array, _requestId: string, value: typeof context) => {
       persistence.record = { ...persistence.record!, context: { ...value } };
@@ -100,11 +105,12 @@ async function setup(persistence: { record?: WiFiProvAllocationRecord } = {}) {
   (page as any).allocationStore = store;
   const credentials = { load: vi.fn(async () => undefined as any),
     inspectForProvisioning: vi.fn(async () => ({ hasAny: false, hasUnconfirmed: false })), findWiFiProv: vi.fn(),
-    save: vi.fn(async () => undefined), remove: vi.fn() };
+    save: vi.fn(async (_credential: BleControllerCredential) => undefined), remove: vi.fn() };
   (page as any).controllerCredentials = credentials;
   const model = { selected: undefined as any, created: 0, flags: 2, epoch: 0, instance: 1 };
   vi.mocked(WiFiProv.createDevice).mockImplementation(async options => {
-    const session = sessions[Math.min(model.created++, sessions.length - 1)];
+    const session = originalCard ? [sessions[2], '44444444-4444-4444-8444-444444444444'][model.created++]
+      : sessions[Math.min(model.created++, sessions.length - 1)];
     return model.selected = { name: options.name, transport: 'softap' as const, security: 1 as const, connected: false,
       capabilities: [], localOwner: owner(session) };
   });
@@ -118,7 +124,9 @@ async function setup(persistence: { record?: WiFiProvAllocationRecord } = {}) {
   await page.ngOnInit(); page.blinkerDeviceName = prepared.name;
   const state = () => (page as any).softApStages?.state as string | undefined;
   const connect = async () => {
-    page.provisioningPoP = pop; await page.connectFirstInstallSoftAp();
+    page.provisioningPoP = pop;
+    if (originalCard) await page.connectWifiReconfigureSoftAp();
+    else await page.connectFirstInstallSoftAp();
     page.ssid = 'fixture-target'; page.password = 'fixture-target-password'; page.blinkerDeviceName = prepared.name;
   };
   const toLocal = async () => {
@@ -521,6 +529,86 @@ describe('AR-4n explicit first-install Page on the original identity/stage chain
     noGenericWrites(); expect(WiFiProv.bootstrapBlinkerAccess).not.toHaveBeenCalled(); expect(WiFiProv.provisionBlinkerWifi).not.toHaveBeenCalled();
   });
 
+  it.each(['unsupported', 'SOFTAP_DISCOVERY_LOCATION_DISABLED', 'SOFTAP_DISCOVERY_PERMISSION_REQUIRED', 'SOFTAP_DISCOVERY_CANCELLED'])(
+    'keeps explicit manual first-install reachable after hotspot discovery %s', async code => {
+      vi.mocked(WiFiProv.getCapabilities).mockResolvedValue({ ...capabilities,
+        ...(code === 'unsupported' ? {} : { softApNearbyDiscovery: true }) } as any);
+      const f = await setup();
+      f.page.ssid = 'fixture-target'; f.page.password = 'fixture-target-password';
+      vi.mocked(WiFiProv.discoverNearbySoftAp).mockRejectedValueOnce({ code });
+      await f.page.discoverNearbySoftAp();
+      expect(WiFiProv.discoverNearbySoftAp).toHaveBeenCalledTimes(code === 'unsupported' ? 0 : 1);
+      expect(f.page.phase).toBe('idle'); expect(f.page.operationBusy).toBe(false);
+      expect(f.page.canUseFirstInstall).toBe(true);
+      expect(WiFiProv.requestPermissions).not.toHaveBeenCalled();
+      expect(WiFiProv.createDevice).not.toHaveBeenCalled();
+
+      f.page.editSoftApName('BLINKER_AAAAAAAAAAAA');
+      expect(f.page.ssid).toBe('fixture-target'); expect(f.page.password).toBe('fixture-target-password');
+      f.page.provisioningPoP = pop;
+      await f.page.connectFirstInstallSoftAp();
+      expect(f.page.phase).toBe('ready'); expect(f.page.firstInstallSoftAp).toBe(true);
+      // Discovery permission failure is not a connection grant: the explicit
+      // manual request still obtains the normal, matching native permissions.
+      expect(WiFiProv.requestPermissions).toHaveBeenCalledExactlyOnceWith({ transport: 'softap', softApConnectionMode: 'system-connected' });
+      expect(WiFiProv.createDevice).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+        name: 'BLINKER_AAAAAAAAAAAA', pop, softApPurpose: 'blinker-first-install',
+      }));
+      expect(WiFiProv.connect).toHaveBeenCalledOnce();
+      expect(WiFiProv.bootstrapBlinkerAccess).not.toHaveBeenCalled();
+      expect(WiFiProv.provisionBlinkerWifi).not.toHaveBeenCalled();
+
+      const local = await f.toLocal(); await local.resume(); await local.work; await turn();
+      expect(WiFiProv.bootstrapBlinkerAccess).toHaveBeenCalledOnce();
+      expect(WiFiProv.provisionBlinkerWifi).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+        ssid: 'fixture-target', password: 'fixture-target-password',
+      }));
+      expect(f.page.completion).toMatchObject({ officialReceipt: 'confirmed' });
+      noGenericWrites();
+    });
+
+  it('does not turn hotspot discovery fallback into a manual connection permission grant', async () => {
+    vi.mocked(WiFiProv.getCapabilities).mockResolvedValue({ ...capabilities, softApNearbyDiscovery: true } as any);
+    const f = await setup();
+    vi.mocked(WiFiProv.discoverNearbySoftAp).mockRejectedValueOnce({ code: 'SOFTAP_DISCOVERY_LOCATION_DISABLED' });
+    await f.page.discoverNearbySoftAp();
+    f.page.editSoftApName('BLINKER_AAAAAAAAAAAA'); f.page.provisioningPoP = pop;
+    vi.mocked(WiFiProv.requestPermissions).mockResolvedValueOnce({ ...permissions, location: 'denied' });
+    await f.page.connectFirstInstallSoftAp(); await turn();
+    expect(f.page.phase).toBe('error'); expect(f.page.statusMessage).toContain('权限');
+    expect(WiFiProv.requestPermissions).toHaveBeenCalledExactlyOnceWith({ transport: 'softap', softApConnectionMode: 'system-connected' });
+    expect(WiFiProv.createDevice).not.toHaveBeenCalled(); expect(WiFiProv.connect).not.toHaveBeenCalled();
+    expect(f.management.createDeviceKeyV2).not.toHaveBeenCalled();
+    expect(WiFiProv.bootstrapBlinkerAccess).not.toHaveBeenCalled(); expect(WiFiProv.provisionBlinkerWifi).not.toHaveBeenCalled();
+    noGenericWrites();
+  });
+
+  it('explains an isolated Android location denial and accepts only a fresh manual attempt after settings', async () => {
+    const f = await setup();
+    f.page.editSoftApName('BLINKER_AAAAAAAAAAAA');
+    f.page.provisioningPoP = 'previous-code';
+    vi.mocked(WiFiProv.requestPermissions).mockResolvedValueOnce({ ...permissions, location: 'denied' });
+    await f.page.connectFirstInstallSoftAp(); await turn();
+    expect(f.page.statusMessage).toContain('精确位置');
+    expect(f.page.statusMessage).toContain('配网码');
+    expect(f.page.provisioningPoP).toBe('');
+    f.visibility.active.next(false); await turn(); f.visibility.active.next(true); await turn();
+    expect(f.page.restartPending).toBe(false);
+    await f.page.startOver();
+    expect(f.page.deviceName).toBe('BLINKER_AAAAAAAAAAAA');
+    expect(f.page.provisioningPoP).toBe('');
+    expect(WiFiProv.requestPermissions).toHaveBeenCalledOnce();
+    expect(WiFiProv.createDevice).not.toHaveBeenCalled();
+    await f.connect();
+    expect(WiFiProv.createDevice).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      name: 'BLINKER_AAAAAAAAAAAA', pop, softApPurpose: 'blinker-first-install',
+    }));
+    expect(f.page.sessionReady).toBe(true);
+    expect(f.management.createDeviceKeyV2).not.toHaveBeenCalled();
+    expect(WiFiProv.provisionBlinkerWifi).not.toHaveBeenCalled();
+    noGenericWrites();
+  });
+
   it('accepts a new PoP only on an explicit first-install click after the idle WLAN round trip', async () => {
     const f = await setup();
     f.page.provisioningPoP = 'previous-code';
@@ -574,6 +662,71 @@ describe('AR-4n explicit first-install Page on the original identity/stage chain
     expect(WiFiProv.bootstrapBlinkerAccess).not.toHaveBeenCalled();
     expect(WiFiProv.provisionBlinkerWifi).not.toHaveBeenCalled();
     noGenericWrites();
+  });
+
+  async function pauseHandoffTwice(stage: 'cloud' | 'local') {
+    const f = await setup(); await f.connect();
+    const work = tracked(f.page.provision()); await turn();
+    expect(f.page.handoffWaiting).toBe('cloud');
+    if (stage === 'local') {
+      f.page.continueHandoff();
+      await vi.waitFor(() => expect(f.page.handoffWaiting).toBe('local'));
+    }
+    for (const sequence of [1, 4]) {
+      f.visibility.transitions.next({ reason: 'pause', sequence });
+      f.visibility.active.next(false);
+      f.visibility.transitions.next({ reason: 'stop', sequence: sequence + 1 });
+      await work; await turn();
+      f.visibility.transitions.next({ reason: 'resume', sequence: sequence + 2 });
+      f.visibility.active.next(true); await turn();
+    }
+    expect(f.page.deviceName).toBe('BLINKER_FIXTURE');
+    expect(f.page.provisioningPoP).toBe('');
+    expect(f.page.canOperate).toBe(false);
+    expect(WiFiProv.createDevice).toHaveBeenCalledOnce();
+    expect(WiFiProv.bootstrapBlinkerAccess).not.toHaveBeenCalled();
+    expect(WiFiProv.provisionBlinkerWifi).not.toHaveBeenCalled();
+    return f;
+  }
+
+  it.each(['cloud', 'local'] as const)('rejects a different instance on the same hotspot after two Settings trips at %s', async stage => {
+    const f = await pauseHandoffTwice(stage);
+    const record = f.record();
+    await f.page.startOver(); await f.connect();
+    expect(f.page.sessionReady).toBe(true);
+    f.model.instance = 2;
+    const reads = vi.mocked(WiFiProv.readBlinkerConfigInfo).mock.calls.length;
+    const retry = tracked(f.page.provision()); await turn();
+    expect(WiFiProv.readBlinkerConfigInfo).toHaveBeenCalledTimes(reads + 1);
+    expect(f.state()).toBe('cancelled');
+    await retry;
+    expect(f.page.phase).toBe('error');
+    expect(f.page.handoffWaiting).toBeUndefined();
+    expect(f.record()).toBe(record);
+    expect(f.management.createDeviceKeyV2).toHaveBeenCalledTimes(stage === 'cloud' ? 0 : 1);
+    expect(WiFiProv.bootstrapBlinkerAccess).not.toHaveBeenCalled();
+    expect(WiFiProv.provisionBlinkerWifi).not.toHaveBeenCalled();
+    noGenericWrites();
+  });
+
+  it('allows one fresh first install for the same instance after two Settings trips', async () => {
+    const f = await pauseHandoffTwice('cloud');
+    await f.page.startOver(); await f.connect();
+    const local = await f.toLocal();
+    expect((f.page as any).suspendedHandoff).toBeUndefined();
+    await local.resume(); await local.work;
+    expect(f.management.createDeviceKeyV2).toHaveBeenCalledOnce();
+    expect(WiFiProv.bootstrapBlinkerAccess).toHaveBeenCalledOnce();
+    expect(WiFiProv.provisionBlinkerWifi).toHaveBeenCalledOnce();
+    expect(f.page.completion).toMatchObject({ officialReceipt: 'confirmed', cloud: 'online', outcome: 'ready' });
+    noGenericWrites();
+  });
+
+  it('discards the pending device check on explicit page exit even after two Settings trips', async () => {
+    const f = await pauseHandoffTwice('cloud');
+    expect((f.page as any).suspendedHandoff?.checkpoint.stage).toBe('cloud');
+    f.page.ionViewWillLeave();
+    expect((f.page as any).suspendedHandoff).toBeUndefined();
   });
 
   it('still requires an explicit restart after submission and cancellation on the same page', async () => {
@@ -679,6 +832,41 @@ describe('AR-4n explicit first-install Page on the original identity/stage chain
     expect(WiFiProv.bootstrapBlinkerAccess).not.toHaveBeenCalled();
     expect(WiFiProv.provisionBlinkerWifi).not.toHaveBeenCalled();
     noGenericWrites();
+  });
+
+  it('bounds a stuck listener removal after cancellation without treating a pending native close as released', async () => {
+    const late = deferred<void>(), native = deferred<void>();
+    vi.mocked(WiFiProv.addListener).mockImplementation(async () => ({ remove: vi.fn(async () => {}) }));
+    const f = await setup(); await f.connect();
+    const work = tracked(f.page.provision()); await turn();
+    expect(f.page.handoffWaiting).toBe('cloud');
+    const remove = vi.mocked(f.page['listeners'][0].remove).mockReturnValueOnce(late.promise);
+    vi.mocked(WiFiProv.stopBleScan).mockReturnValueOnce(native.promise);
+    f.page.cancelHandoff(); await turn();
+    const released = vi.fn(), failed = vi.fn();
+    void f.page['releasePlugin']().then(released, failed);
+    try {
+      expect(remove).toHaveBeenCalledOnce();
+      await vi.advanceTimersByTimeAsync(15_001);
+      expect(released).not.toHaveBeenCalled();
+      expect(failed).not.toHaveBeenCalled();
+      native.resolve(undefined); await turn();
+      expect(failed).toHaveBeenCalledOnce();
+      expect(f.page.statusMessage).toContain('关闭尚未确认');
+      expect(f.page.canOperate).toBe(false);
+      await f.page.startOver();
+      expect(remove).toHaveBeenCalledTimes(2);
+      expect(f.page.phase).toBe('idle');
+      late.resolve(undefined); await turn();
+      expect(f.page.canOperate).toBe(true);
+      expect(released).not.toHaveBeenCalled();
+      expect(WiFiProv.createDevice).toHaveBeenCalledOnce();
+      expect(f.management.createDeviceKeyV2).not.toHaveBeenCalled();
+      expect(WiFiProv.provisionBlinkerWifi).not.toHaveBeenCalled();
+      noGenericWrites();
+    } finally {
+      native.resolve(undefined); late.resolve(undefined); await work; await turn();
+    }
   });
 
   it('keeps an unconfirmed close after cancelling a handoff until the user explicitly restarts', async () => {
@@ -825,6 +1013,36 @@ describe('AR-4n explicit first-install Page on the original identity/stage chain
     expect(f.page.canProvision).toBe(true);
   });
 
+  it('keeps the chosen WPA2 password limit across a target refresh before creating an identity', async () => {
+    const f = await setup(); await f.connect();
+    const secured = { ssid: 'protected', security: 'wifiAuthWpa2Psk', rssi: -40 };
+    f.page.networks = [secured];
+    f.page.selectNetwork(secured);
+    f.page.editTargetPassword('1234567');
+    expect(f.page.canProvision).toBe(false);
+
+    const refreshed = { ...secured, rssi: -53 };
+    vi.mocked(WiFiProv.scanWifiNetworks).mockResolvedValueOnce({ networks: [refreshed] });
+    await f.page.scanWifiNetworks();
+    expect(f.page.selectedTargetNetwork).toBe(refreshed);
+    expect(f.page.targetPasswordError).toContain('8');
+    expect(f.page.canProvision).toBe(false);
+    await f.page.provision();
+    expect(f.store.prepareNew).not.toHaveBeenCalled();
+    expect(f.management.createDeviceKeyV2).not.toHaveBeenCalled();
+    expect(WiFiProv.provisionBlinkerWifi).not.toHaveBeenCalled();
+    f.page.editTargetPassword('12345678');
+    expect(f.page.canProvision).toBe(true);
+
+    vi.mocked(WiFiProv.scanWifiNetworks).mockResolvedValueOnce({
+      networks: [refreshed, { ...refreshed, security: 'wifiAuthOpen' }],
+    });
+    await f.page.scanWifiNetworks();
+    expect(f.page.selectedTargetNetwork).toBeUndefined();
+    expect(f.page.targetChoiceNotice).toContain('开放');
+    expect(f.page.canProvision).toBe(false);
+  });
+
   it('rejects an oversized target SSID before creating a device identity and lets the user correct it in place', async () => {
     const f = await setup(); await f.connect();
     f.page.ssid = '路'.repeat(11);
@@ -853,6 +1071,34 @@ describe('AR-4n explicit first-install Page on the original identity/stage chain
     const sends = vi.mocked(WiFiProv.provisionBlinkerWifi).mock.calls;
     expect(sends.length).toBe(1);
     expect(sends[0][0].ssid === ssid && sends[0][0].password === password).toBe(true);
+  });
+
+  it.each([false, true])('guides manual retry after a rejected hotspot connection (original card: %s)', async original => {
+    vi.mocked(WiFiProv.getCapabilities).mockResolvedValue({ ...capabilities, softApSystemConnectedWifiReconfigure: true } as any);
+    const f = await setup({}, original);
+    vi.mocked(WiFiProv.connect).mockRejectedValueOnce({ code: 'WIFIPROV_CONNECT_FAILED', message: 'private-detail' });
+    await f.connect(); await turn();
+    expect(f.page.phase).toBe('error');
+    expect(f.page.statusMessage).toContain('系统 WLAN');
+    expect(f.page.statusMessage).toContain('热点密码');
+    expect(f.page.statusMessage).toContain('重新输入配网码');
+    expect(f.page.statusMessage).not.toMatch(/密码错误|private-detail/);
+    expect(f.page.provisioningPoP).toBe('');
+    if (!original) await f.page.startOver();
+    expect(WiFiProv.connect).toHaveBeenCalledOnce();
+    expect(f.page.deviceName).toBe('BLINKER_FIXTURE');
+    f.page.provisioningPoP = 'corrected fixture code';
+    if (original) await f.page.connectWifiReconfigureSoftAp();
+    else await f.page.connectFirstInstallSoftAp();
+    expect(f.page.sessionReady).toBe(true);
+    expect(WiFiProv.connect).toHaveBeenCalledTimes(2);
+    expect(WiFiProv.connect).toHaveBeenLastCalledWith(expect.objectContaining({
+      pop: 'corrected fixture code', softApConnectionMode: 'system-connected', softApPassword: undefined,
+    }));
+    expect(f.management.createDeviceKeyV2).not.toHaveBeenCalled();
+    expect(WiFiProv.provisionBlinkerWifi).not.toHaveBeenCalled();
+    expect(WiFiProv.provisionBlinkerWifiOnly).not.toHaveBeenCalled();
+    noGenericWrites();
   });
 
   it('explains a lost system hotspot before first install without treating it as a Cloud failure', async () => {
@@ -918,6 +1164,175 @@ describe('AR-4n explicit first-install Page on the original identity/stage chain
     expect(f.store.prepareNew).not.toHaveBeenCalled();
     expect(f.management.createDeviceKeyV2).not.toHaveBeenCalled();
     expect(WiFiProv.provisionBlinkerWifi).not.toHaveBeenCalled();
+  });
+
+  it('uses only the original card to correct rejected Wi-Fi before the first Cloud session', async () => {
+    const persistence: { record?: WiFiProvAllocationRecord } = {};
+    const first = await setup(persistence);
+    const fresh = { status: 200, data: { device: null, wifiProvCreate: 'instance-v1' } };
+    first.management.resolveDeviceInstanceV2.mockResolvedValueOnce(fresh);
+    let active: BleControllerCredential | undefined;
+    first.credentials.save.mockImplementation(async credential => {
+      if (credential.state === 'active') active = { ...credential, controllerId: credential.controllerId.slice(),
+        controllerSecret: credential.controllerSecret.slice(), deviceInstanceId: credential.deviceInstanceId.slice() };
+      return undefined;
+    });
+    vi.mocked(WiFiProv.provisionBlinkerWifi).mockRejectedValueOnce({ code: 'WIFIPROV_WIFI_AUTH_FAILED' });
+    await first.connect();
+    const initial = await first.toLocal(); await initial.resume(); await initial.work;
+    expect(first.page.completion).toMatchObject({ officialReceipt: 'rejected', outcome: 'failed' });
+    expect(first.management.createDeviceKeyV2).toHaveBeenCalledOnce();
+    expect(first.management.registerDirectAdminV2).toHaveBeenCalledOnce();
+    expect(active?.state).toBe('active');
+    const journal = structuredClone(first.record());
+    expect(journal).toMatchObject({ wifiProvCreate: 'instance-v1', context });
+    first.page.ngOnDestroy(); pages.splice(pages.indexOf(first.page), 1); await turn();
+
+    vi.mocked(WiFiProv.getCapabilities).mockResolvedValue({ ...capabilities, softApSystemConnectedWifiReconfigure: true } as any);
+    const retry = await setup(persistence, true);
+    Object.assign(retry.model, { flags: 7, epoch: 1 });
+    const pending = { status: 200, data: { ...fresh.data, wifiProvPending: 'wifi' } };
+    retry.management.resolveDeviceInstanceV2.mockResolvedValueOnce(pending);
+    retry.credentials.load.mockResolvedValueOnce(active);
+    retry.management.getDirectAdminV2.mockResolvedValueOnce(await first.management.registerDirectAdminV2.mock.results[0].value);
+    vi.mocked(WiFiProv.provisionBlinkerWifiOnly).mockImplementation(async () => ({
+      success: true, localOwner: retry.model.selected.localOwner,
+    }));
+    await retry.connect(); retry.page.password = 'corrected-fixture-password';
+    const work = tracked(retry.page.provision()); await turn();
+    expect(retry.state()).toBe('await-cloud');
+    retry.page.continueHandoff(); await turn();
+    expect(retry.state()).toBe('await-local');
+    expect(WiFiProv.provisionBlinkerWifiOnly).not.toHaveBeenCalled();
+    retry.page.continueHandoff(); await work;
+    expect(WiFiProv.provisionBlinkerWifiOnly).toHaveBeenCalledExactlyOnceWith({
+      ssid: 'fixture-target', password: 'corrected-fixture-password', deviceInstanceIdHex: '01'.repeat(16), accessEpoch: 1,
+    });
+    expect(retry.page.completion).toMatchObject({ officialReceipt: 'confirmed', outcome: 'ready' });
+    expect(retry.management.resolveDeviceInstanceV2.mock.calls).toEqual([
+      [active!.deviceInstanceId, 'cloud'], [active!.deviceInstanceId, 'ble_direct'],
+    ]);
+    expect(retry.management.getDirectAdminV2).toHaveBeenCalledExactlyOnceWith(context.logicalDeviceId);
+    expect(retry.management.readProvisioningCloudV2).toHaveBeenCalledOnce();
+    for (const method of ['createDeviceKeyV2', 'revealDeviceKeyV2', 'rotateDeviceKeyV2', 'registerDirectAdminV2',
+      'resetDirectAdminV2', 'enableDeviceCloudV2', 'deleteDeviceV2'] as const) expect(retry.management[method]).not.toHaveBeenCalled();
+    expect(retry.credentials.save).not.toHaveBeenCalled();
+    expect(retry.record()).toEqual(journal);
+    expect(WiFiProv.bootstrapBlinkerAccess).toHaveBeenCalledOnce();
+    expect(WiFiProv.provisionBlinkerWifi).toHaveBeenCalledOnce();
+    noGenericWrites();
+  });
+
+  it.each(['no hint', 'BLE hint', 'other BLE card', 'no journal', 'legacy journal', 'other card', 'unknown WiFi',
+    'pending Admin', 'enrollment', 'other instance', 'other controller', 'changed epoch'])(
+    'refuses to infer a first Cloud binding from a pending hint alone: %s', async reason => {
+      vi.mocked(WiFiProv.getCapabilities).mockResolvedValue({ ...capabilities, softApSystemConnectedWifiReconfigure: true } as any);
+      const record: WiFiProvAllocationRecord = {
+        requestId: 'wifiprov-' + 'a'.repeat(32), name: 'Fixture device',
+        context: reason === 'other card' ? { ...context, logicalDeviceId: 'device_22222222-2222-4222-8222-222222222222' } : context,
+        ...(reason === 'legacy journal' ? {} : { wifiProvCreate: 'instance-v1' }),
+        ...(reason === 'unknown WiFi' ? { wifiUnknown: createWiFiProvUnknownCheckpoint(Date.now()) } : {}),
+      };
+      const persistence = { record: reason === 'no journal' ? undefined : record };
+      const before = structuredClone(persistence.record);
+      const f = await setup(persistence, true);
+      const epoch = reason === 'changed epoch' ? 2 : 1;
+      Object.assign(f.model, { flags: 7, epoch });
+      const pending = { status: 200, data: { device: null, wifiProvCreate: 'instance-v1',
+        wifiProvPending: reason === 'no hint' ? undefined : reason === 'BLE hint' ? 'ble' : 'wifi' } };
+      f.management.resolveDeviceInstanceV2.mockResolvedValueOnce(pending);
+      if (reason === 'other BLE card') {
+        f.management.resolveDeviceInstanceV2.mockResolvedValueOnce({ status: 200, data: { device: { registrationProduct: 'ble_direct' } } } as any);
+      }
+      const controller = new Uint8Array(16).fill(4);
+      f.credentials.load.mockResolvedValueOnce({
+        source: reason === 'enrollment' ? 'enrollment' : 'wifiprov', state: reason === 'pending Admin' ? 'pending' : 'active',
+        logicalDeviceId: context.logicalDeviceId, credentialVersion: 1, permissions: 0x0f, accessEpoch: epoch,
+        deviceInstanceId: new Uint8Array(16).fill(reason === 'other instance' ? 2 : 1),
+        controllerId: controller, controllerSecret: new Uint8Array(32).fill(5),
+        cloudContext: { credentialVersion: 1, locator: context.locator },
+      });
+      f.management.getDirectAdminV2.mockResolvedValueOnce({
+        logicalDeviceId: context.logicalDeviceId, credentialVersion: 1, accessEpoch: epoch,
+        controllerId: base64UrlEncode(reason === 'other controller' ? new Uint8Array(16).fill(6) : controller),
+      });
+      await f.connect();
+      const work = tracked(f.page.provision()); await turn();
+      expect(f.state()).toBe('await-cloud');
+      f.page.continueHandoff(); await turn();
+      expect(f.state()).not.toBe('await-local');
+      await work;
+      expect(f.management.resolveDeviceInstanceV2).toHaveBeenCalledWith(new Uint8Array(16).fill(1), 'cloud');
+      expect(f.record()).toEqual(before);
+      for (const method of ['createDeviceKeyV2', 'revealDeviceKeyV2', 'rotateDeviceKeyV2', 'registerDirectAdminV2',
+        'resetDirectAdminV2', 'enableDeviceCloudV2', 'deleteDeviceV2'] as const) expect(f.management[method]).not.toHaveBeenCalled();
+      expect(f.credentials.save).not.toHaveBeenCalled();
+      expect(WiFiProv.bootstrapBlinkerAccess).not.toHaveBeenCalled();
+      expect(WiFiProv.provisionBlinkerWifi).not.toHaveBeenCalled();
+      expect(WiFiProv.provisionBlinkerWifiOnly).not.toHaveBeenCalled();
+      noGenericWrites();
+    });
+
+  it('allows a manual restart after the phone goes offline between the last lookup and fresh CREATE', async () => {
+    const online = vi.spyOn(window.navigator, 'onLine', 'get').mockReturnValue(true);
+    const f = await setup(); await f.connect();
+    f.management.resolveDeviceInstanceV2
+      .mockResolvedValueOnce({ status: 200, data: { device: null } })
+      .mockImplementationOnce(async () => {
+        online.mockReturnValue(false);
+        return { status: 200, data: { device: null } };
+      });
+    const work = tracked(f.page.provision()); await turn();
+    f.page.continueHandoff(); await turn();
+    expect(f.management.resolveDeviceInstanceV2).toHaveBeenCalledTimes(2);
+    expect(f.page.waitingForPhoneNetwork).toBe(true);
+    await vi.advanceTimersByTimeAsync(WIFI_PROV_COMPLETION_WINDOW_MS);
+    await work;
+    expect(f.page.phase).toBe('error');
+    expect(f.page.statusMessage).toContain('等待手机网络恢复超时');
+    expect(f.page.waitingForPhoneNetwork).toBe(false);
+    expect(f.store.prepareNew).not.toHaveBeenCalled();
+    expect(f.record()).toBeUndefined();
+    online.mockReturnValue(true); window.dispatchEvent(new Event('online')); await turn();
+    expect(f.management.createDeviceKeyV2).not.toHaveBeenCalled();
+    expect(f.management.registerDirectAdminV2).not.toHaveBeenCalled();
+    expect(WiFiProv.bootstrapBlinkerAccess).not.toHaveBeenCalled();
+    expect(WiFiProv.provisionBlinkerWifi).not.toHaveBeenCalled();
+
+    await f.page.startOver(); await f.connect();
+    const local = await f.toLocal(); await local.resume(); await local.work;
+    expect(f.store.prepareNew).toHaveBeenCalledOnce();
+    expect(f.management.createDeviceKeyV2).toHaveBeenCalledOnce();
+    expect(f.management.registerDirectAdminV2).toHaveBeenCalledOnce();
+    expect(WiFiProv.bootstrapBlinkerAccess).toHaveBeenCalledOnce();
+    expect(WiFiProv.provisionBlinkerWifi).toHaveBeenCalledOnce();
+    expect(f.page.completion).toMatchObject({ officialReceipt: 'confirmed', cloud: 'online', outcome: 'ready' });
+    noGenericWrites();
+  });
+
+  it('retains the fresh intent on a lost CREATE reply and blocks even a manual second submission', async () => {
+    const f = await setup(); await f.connect();
+    let atDispatch: WiFiProvAllocationRecord | undefined;
+    f.management.createDeviceKeyV2.mockImplementationOnce(async () => {
+      atDispatch = f.record();
+      throw Error('CREATE reply lost');
+    });
+    const work = tracked(f.page.provision()); await turn();
+    f.page.continueHandoff(); await work;
+    expect(f.page.phase).toBe('error');
+    expect(atDispatch).toEqual(f.prepared);
+    expect(f.record()).toBe(atDispatch);
+    await f.page.startOver(); await f.connect(); await f.page.provision();
+    expect(f.page.statusMessage).toContain('设备身份尚未确认');
+    expect(f.record()).toBe(atDispatch);
+    expect(f.store.prepareNew).toHaveBeenCalledOnce();
+    expect(f.store.complete).not.toHaveBeenCalled();
+    expect(f.management.createDeviceKeyV2).toHaveBeenCalledOnce();
+    expect(f.management.revealDeviceKeyV2).not.toHaveBeenCalled();
+    expect(f.management.registerDirectAdminV2).not.toHaveBeenCalled();
+    expect(WiFiProv.bootstrapBlinkerAccess).not.toHaveBeenCalled();
+    expect(WiFiProv.provisionBlinkerWifi).not.toHaveBeenCalled();
+    noGenericWrites();
   });
 
   it.each(['deadline', 'page leave', 'account change'] as const)(

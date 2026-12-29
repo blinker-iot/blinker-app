@@ -850,6 +850,35 @@ describe('same-device BLE and SoftAP recovery on the production page', () => {
     f.http.expectNone(() => true);
   });
 
+  it('locks both restart actions during close and removes the local shortcut on a changed original card', async () => {
+    const f = await render('softap');
+    (await f.read()).flush({ status: 200, data: context }, { headers });
+    await f.settle();
+    const manual = () => f.element.querySelector<HTMLButtonElement>('#wifi-reconfigure-connect');
+    let close!: () => void;
+    bridge.clearState.mockReturnValueOnce(new Promise<undefined>(resolve => { close = () => resolve(undefined); }));
+    try {
+      f.active.next(false); await f.settle();
+      f.active.next(true); await f.settle();
+      expect(manual()?.disabled).toBe(false);
+      f.restart()!.click(); await f.settle();
+      expect(f.restart()?.disabled).toBe(true);
+      expect(manual()?.disabled).toBe(true);
+      f.http.expectNone(() => true);
+    } finally { close(); }
+    (await f.read()).flush({ status: 200, data: { ...context, credentialVersion: 3 } }, { headers });
+    await f.settle();
+    expect(f.element.textContent).toContain('原设备凭据上下文已变化');
+    expect(manual()).toBeNull();
+    expect(f.restart()?.disabled).toBe(false);
+    f.restart()!.click();
+    (await f.read()).flush({ status: 200, data: context }, { headers });
+    await f.settle();
+    expect(manual()?.disabled).toBe(false);
+    expect(bridge.requestPermissions).not.toHaveBeenCalled();
+    expect(bridge.createDevice).not.toHaveBeenCalled();
+  });
+
   it('keeps an unknown native create fenced even after a successful clear', async () => {
     const f = await render('softap');
     (await f.read()).flush({ status: 200, data: context }, { headers });
@@ -896,6 +925,15 @@ describe('same-device BLE and SoftAP recovery on the production page', () => {
     f.buttons()[1].click(); await f.settle();
     expect(!!f.element.querySelector('#discover-softap')).toBe(mode === 'discovery');
     expect(!!f.element.querySelector('#system-connected-help')).toBe(mode === 'manual');
+    if (mode === 'manual') {
+      const help = f.element.querySelector('#system-connected-help')!.textContent;
+      const view = f.element.querySelector<HTMLButtonElement>('button[aria-describedby="system-connected-help"]')!;
+      expect(view.disabled).toBe(false);
+      expect(view.textContent?.trim()).toBe('已连接热点，只读查看');
+      expect(help).toContain('已连接热点，只读查看');
+      expect(help).not.toContain('重新开始');
+      expect(f.restart()).toBeNull();
+    }
     expect(f.element.textContent?.includes('系统 WLAN')).toBe(mode === 'manual');
     expect(!!f.element.querySelector('#device-name')).toBe(automatic);
     expect(f.automatic()?.disabled === false).toBe(automatic);

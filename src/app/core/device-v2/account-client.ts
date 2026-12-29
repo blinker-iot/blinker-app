@@ -2,6 +2,8 @@ import { AccountConnectionResponse } from '../model/response.model';
 import {
   DeviceV2Ack,
   DeviceV2Channel,
+  DeviceV2CommandFeedback,
+  DeviceV2CommandScope,
   DeviceV2Session,
   DeviceV2Store,
   DeviceV2TargetSnapshot,
@@ -25,6 +27,8 @@ export type DeviceV2ChannelFactory = (
 export interface DeviceV2AccountClientOptions {
   reconnectBaseMs?: number;
   reconnectMaximumMs?: number;
+  commandAccess?: (route: Pick<AccountConnectionResponse, 'account' | 'shard'>) => DeviceV2CommandScope | undefined;
+  onCommandFeedback?: (logicalDeviceId: string) => void;
 }
 
 export class DeviceV2AccountSuspendedError extends Error {
@@ -58,7 +62,7 @@ export class DeviceV2AccountClient {
   constructor(
     private readonly credentials: DeviceV2CredentialProvider,
     private readonly channels: DeviceV2ChannelFactory,
-    options: DeviceV2AccountClientOptions = {},
+    private readonly options: DeviceV2AccountClientOptions = {},
   ) {
     this.reconnectBaseMs = options.reconnectBaseMs ?? 1000;
     this.reconnectMaximumMs = options.reconnectMaximumMs ?? 30_000;
@@ -124,15 +128,16 @@ export class DeviceV2AccountClient {
   }
 
   async reset(): Promise<void> {
+    // A new login can demand a connection before the previous channel finishes closing.
+    this.presenceTargets.clear();
+    ++this.inventoryGeneration;
     try {
       await this.stop();
     } finally {
       this.transportConfigError = undefined;
       this.reconnectAttempt = 0;
-      this.presenceTargets.clear();
       this.peerClaims.clear();
       this.identityError = undefined;
-      ++this.inventoryGeneration;
       this.store.clear();
     }
   }
@@ -172,9 +177,17 @@ export class DeviceV2AccountClient {
     return session.reserveDirectPriority(logicalDeviceId, signal);
   }
 
-  async command(logicalDeviceId: string, endpointKey: string, value: unknown): Promise<DeviceV2Ack> {
+  async command(logicalDeviceId: string, endpointKey: string, value: unknown, legacyOnly = false): Promise<DeviceV2Ack> {
     this.claimTarget(logicalDeviceId);
-    return (await this.currentSession()).command(logicalDeviceId, endpointKey, value);
+    return (await this.currentSession()).command(logicalDeviceId, endpointKey, value, legacyOnly);
+  }
+
+  commandFeedback(id: string, key: string): DeviceV2CommandFeedback | undefined {
+    return this.session?.commandFeedback(id, key);
+  }
+
+  retireCommandFeedback(id: string): void {
+    this.session?.retireCommandFeedback(id);
   }
 
   async openTelemetry(
@@ -187,7 +200,7 @@ export class DeviceV2AccountClient {
     return (await this.currentSession()).openTelemetry(logicalDeviceId, endpointKeys, intervalMs, options);
   }
 
-  async watchPresence(logicalDeviceIds: string[]): Promise<void> {
+  async watchPresence(logicalDeviceIds: string[], options?: { connect?: boolean }): Promise<void> {
     if (!Array.isArray(logicalDeviceIds) || logicalDeviceIds.length > 256
       || logicalDeviceIds.some(id => !isLogicalDeviceReferenceId(id))) {
       throw new Error('Device V2 presence targets are invalid');
@@ -210,6 +223,14 @@ export class DeviceV2AccountClient {
     this.presenceTargets = new Set(logicalDeviceIds);
     const inventory = ++this.inventoryGeneration;
     if (!this.presenceTargets.size) return;
+    if (options?.connect === false) {
+      // An explicit read may already have opened this account's session.
+      // Otherwise open() picks up the targets on the next permitted connection.
+      if (!this.suspended && this.desired && this.session?.state === 'ready') {
+        await this.subscribePresence(this.session, inventory);
+      }
+      return;
+    }
     const session = await this.currentSession();
     if (inventory !== this.inventoryGeneration) return;
     await this.subscribePresence(session, inventory);
@@ -253,6 +274,19 @@ export class DeviceV2AccountClient {
     const response = await this.credentials(signal);
     if (this.suspended || !this.desired || generation !== this.generation) return;
     this.validateCredential(response);
+    // Old brokers reject unknown bits in the first HELLO. In PG pilot the
+    // node is chosen on CONNECT: the gateway must vouch for every eligible
+    // route before publishing version 1, not just the node serving HTTP.
+    const { account, shard } = response;
+    const pilot = shard?.shard_id === null && shard.route_version === null;
+    const pinned = Number.isSafeInteger(shard?.shard_id) && shard.shard_id >= 0
+      && Number.isSafeInteger(shard.route_version) && shard.route_version > 0;
+    const commandScope = Object.prototype.hasOwnProperty.call(response, 'commandFieldsVersion')
+      && 'commandFieldsVersion' in response && response.commandFieldsVersion === 1
+      && typeof account?.accountId === 'string' && account.accountId.trim()
+      && typeof account.tenantId === 'string' && account.tenantId.trim()
+      && (pilot || pinned)
+      ? this.options.commandAccess?.({ account, shard }) : undefined;
     await this.closeSession();
     if (this.suspended || !this.desired || generation !== this.generation) return;
     const channel = await this.channels(response, signal);
@@ -260,11 +294,17 @@ export class DeviceV2AccountClient {
       await channel.close?.();
       return;
     }
-    const session: DeviceV2Session = new DeviceV2Session(channel, this.store, { peerId: id => {
-      if (this.session !== session || session.state === 'closed' || !this.desired || this.suspended)
-        throw Error('Device V2 account session changed');
-      return this.claimTarget(id);
-    } });
+    const session: DeviceV2Session = new DeviceV2Session(channel, this.store, {
+      commandScope,
+      onCommandFeedback: id => {
+        if (this.session === session || !this.session) this.options.onCommandFeedback?.(id);
+      },
+      peerId: id => {
+        if (this.session !== session || session.state === 'closed' || !this.desired || this.suspended)
+          throw Error('Device V2 account session changed');
+        return this.claimTarget(id);
+      },
+    });
     session.subscribeErrors(() => {
       // A target's bounded recovery/resync error is not an account transport loss.
       if (this.desired && this.session === session && session.state === 'closed') this.scheduleReconnect();

@@ -1,4 +1,5 @@
-import { Routes, RouterStateSnapshot } from '@angular/router';
+import { inject } from '@angular/core';
+import { CanActivateFn, Router, Routes, RouterStateSnapshot } from '@angular/router';
 import { waitForAuthRestore } from './core/injectable/auth-restore.guard';
 import { deploymentGuard } from './core/injectable/deployment.guard';
 import { LayouterGuard } from './device/layouter2/layouter.guard';
@@ -8,6 +9,14 @@ import { esp8266LabEnabled } from './tools/esp8266-lab';
 declare const BLINKER_ESP8266_LAB: boolean | undefined;
 declare const BLINKER_BC5_SOURCE_DIAGNOSTIC: boolean | undefined;
 declare const BLINKER_ACCOUNT_SERVER: boolean | undefined;
+
+// Old settings links pointed at the add-device wizard. Return to the
+// original device so its owner and deployment checks run before setup.
+const redirectOldReconfiguration: CanActivateFn = ({ queryParamMap }) => {
+  if (queryParamMap.get('mode') !== 'reconfigure') return true;
+  const id = queryParamMap.get('deviceId')?.trim();
+  return inject(Router).createUrlTree(id ? ['/device-manager', id] : ['/home/device']);
+};
 
 export const routes: Routes = [
   { path: '', redirectTo: 'home/device', pathMatch: 'full' },
@@ -87,6 +96,8 @@ export const routes: Routes = [
   {
     path: 'guide',
     pathMatch: 'full',
+    canActivate: [redirectOldReconfiguration],
+    runGuardsAndResolvers: 'paramsOrQueryParamsChange',
     loadComponent: () => import('./sections/guide/guide.page').then(m => m.GuidePage),
   },
   {

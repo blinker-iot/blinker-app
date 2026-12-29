@@ -1,10 +1,11 @@
-import { MenuListItem } from '../core/components/menu-list/menu-list';
+import type { MenuListItem } from '../core/components/menu-list/menu-list';
 import { esp8266LabEnabled } from './esp8266-lab';
+
+type ToolMenuItem = MenuListItem & { route: string };
 
 export interface ToolMenuGroup {
   title: string;
-
-  tools: readonly MenuListItem[];
+  tools: readonly [ToolMenuItem, ...ToolMenuItem[]];
 }
 
 export const TOOL_MENU_GROUPS: readonly ToolMenuGroup[] = [
@@ -57,79 +58,6 @@ export const TOOL_MENU_GROUPS: readonly ToolMenuGroup[] = [
         title: 'WiFi OTA',
         description: 'TOOLS.WIFI_OTA_DESCRIPTION',
         route: '/tools/wifi-ota',
-      },
-    ],
-  },
-  {
-    title: 'TOOLS.GROUP_COMMUNICATION_DEBUG',
-    tools: [
-      {
-        id: 'mqtt-client',
-        icon: 'fa-satellite-dish',
-        title: 'TOOLS.MQTT_CLIENT_TITLE',
-        description: 'TOOLS.MQTT_CLIENT_DESCRIPTION',
-        badge: 'TOOLS.COMING_SOON',
-        muted: true,
-        showChevron: false,
-      },
-      {
-        id: 'tcp-udp',
-        icon: 'fa-plug',
-        title: 'TCP / UDP',
-        description: 'TOOLS.TCP_UDP_DESCRIPTION',
-        badge: 'TOOLS.COMING_SOON',
-        muted: true,
-        showChevron: false,
-      },
-      {
-        id: 'http-websocket',
-        icon: 'fa-globe',
-        title: 'HTTP / WebSocket',
-        description: 'TOOLS.HTTP_WEBSOCKET_DESCRIPTION',
-        badge: 'TOOLS.COMING_SOON',
-        muted: true,
-        showChevron: false,
-      },
-      {
-        id: 'modbus',
-        icon: 'fa-wave-pulse',
-        title: 'TOOLS.MODBUS_TITLE',
-        description: 'TOOLS.MODBUS_DESCRIPTION',
-        badge: 'TOOLS.COMING_SOON',
-        muted: true,
-        showChevron: false,
-      },
-    ],
-  },
-  {
-    title: 'TOOLS.GROUP_DIAGNOSTICS',
-    tools: [
-      {
-        id: 'network-diagnostics',
-        icon: 'fa-network-wired',
-        title: 'TOOLS.NETWORK_DIAGNOSTICS_TITLE',
-        description: 'TOOLS.NETWORK_DIAGNOSTICS_DESCRIPTION',
-        badge: 'TOOLS.COMING_SOON',
-        muted: true,
-        showChevron: false,
-      },
-      {
-        id: 'crc-hex',
-        icon: 'fa-code',
-        title: 'CRC / HEX',
-        description: 'TOOLS.CRC_HEX_DESCRIPTION',
-        badge: 'TOOLS.COMING_SOON',
-        muted: true,
-        showChevron: false,
-      },
-      {
-        id: 'scan-device-info',
-        icon: 'fa-barcode-read',
-        title: 'TOOLS.SCAN_DEVICE_INFO_TITLE',
-        description: 'TOOLS.SCAN_DEVICE_INFO_DESCRIPTION',
-        badge: 'TOOLS.COMING_SOON',
-        muted: true,
-        showChevron: false,
       },
     ],
   },

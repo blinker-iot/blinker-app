@@ -247,6 +247,51 @@ describe('QA5 AI component generation original template ownership', () => {
     expect(t.generate).not.toHaveBeenCalled();
   });
 
+  it.each(['pause', 'quick resume', 'leave'])('retires an original AI reply before the next render on %s', async reason => {
+    const t = await mount(false, undefined, 'ai', true);
+    t.page.chooseOriginal(true);
+    t.fixture.detectChanges();
+    const studio = t.page.originalStudio!;
+    const first = studio.generate();
+    const tiles = t.generate.mock.calls[0][1];
+    t.calls[0].resolve({ summary: '', tiles: tiles.map(tile => ({ ...tile, title: '先前布局' })) });
+    await first;
+    t.fixture.detectChanges();
+    const proposal = studio.entries;
+    expect(proposal[0].widget['t0']).toBe('先前布局');
+
+    const pending = studio.generate();
+    const late = t.calls[1];
+    const http = TestBed.inject(HttpTestingController);
+    http.match(credits);
+    if (reason === 'leave') t.page.ionViewDidLeave();
+    else t.appActive.next(false);
+    expect(late.options.signal?.aborted).toBe(true);
+    http.expectNone(credits);
+    // The transport may already have queued a response. No input updates
+    // reach the studio before its promise completes in this sequence.
+    if (reason === 'quick resume') t.appActive.next(true);
+    late.resolve({ summary: '', tiles: tiles.map(tile => ({ ...tile, title: '迟到布局' })) });
+    await pending;
+    t.fixture.detectChanges();
+    expect(t.confirm).not.toHaveBeenCalled();
+    expect(t.generate).toHaveBeenCalledTimes(2);
+    if (reason === 'leave') {
+      expect(studio.entries).toHaveLength(0);
+      return;
+    }
+    if (reason === 'pause') {
+      expect(studio.entries).toHaveLength(0);
+      t.appActive.next(true);
+      t.fixture.detectChanges();
+    }
+    expect(studio.entries).toEqual(proposal);
+    expect(studio.message).toContain('已停止等待');
+    await t.page.prepareOriginalApply();
+    await t.page.confirmOriginalApply();
+    expect(t.confirm).toHaveBeenCalledExactlyOnceWith(proposal, t.page.originalEndpoints);
+  });
+
   it('ignores a previous appearance read that completes after the owner leaves', async () => {
     const t = await mount(false, undefined, 'ai', true);
     let resolve!: (value: unknown) => void;
@@ -298,6 +343,48 @@ describe('QA5 AI component generation original template ownership', () => {
     expect(t.nav.navigateRoot).toHaveBeenCalledExactlyOnceWith('/device/device-a');
     expect(t.generate).not.toHaveBeenCalled();
     for (const write of Object.values(t.writes)) expect(write).not.toHaveBeenCalled();
+  });
+
+  it.each(['reset', 'regenerate'])('retires the original save receipt on %s after navigation fails', async change => {
+    const t = await mount(false, undefined, 'ai', true);
+    const dom: HTMLElement = t.fixture.nativeElement;
+    t.page.chooseOriginal(true);
+    t.fixture.detectChanges();
+    const studio = t.page.originalStudio!;
+    const generate = async (title: string) => {
+      const pending = studio.generate();
+      const tiles = t.generate.mock.calls.at(-1)![1].map(tile => ({ ...tile, title }));
+      t.calls.at(-1)!.resolve({ summary: '', tiles });
+      await pending;
+      t.fixture.detectChanges();
+    };
+    await generate('已保存的灯');
+    const saved = studio.entries;
+    if (change === 'reset') t.nav.navigateRoot.mockRejectedValueOnce(Error('navigation failed'));
+    else t.nav.navigateRoot.mockResolvedValueOnce(false);
+    await t.page.prepareOriginalApply();
+    await t.page.confirmOriginalApply();
+    t.fixture.detectChanges();
+    const receipt = () => dom.querySelector('.original-apply')?.textContent;
+    expect(receipt()).toContain('已在本机保存旧版 2.0 布局');
+    t.state.next({ ...snapshot, endpoints: [{ ...snapshot.endpoints[0], value: true }] });
+    t.fixture.detectChanges();
+    expect(studio.entries).toBe(saved);
+    expect(receipt()).toContain('已在本机保存旧版 2.0 布局');
+    if (change === 'reset') {
+      dom.querySelector<HTMLButtonElement>('app-original-ai-studio .heading button')!.click();
+      t.fixture.detectChanges();
+      expect(studio.generated).toBe(false);
+    } else {
+      await generate('新的灯');
+      expect(studio.entries[0].widget['t0']).toBe('新的灯');
+    }
+    expect(studio.entries).not.toBe(saved);
+    expect(receipt()).not.toContain('已在本机保存');
+    expect(t.page.originalApplyMessage).toBe('');
+    expect(t.confirm).toHaveBeenCalledOnce();
+    expect(t.nav.navigateRoot).toHaveBeenCalledOnce();
+    expect(t.generate).toHaveBeenCalledTimes(change === 'reset' ? 1 : 2);
   });
 
   it('previews the old board but never replaces it ahead of a pending custom panel read', async () => {
@@ -716,6 +803,48 @@ describe('QA5 AI component generation original template ownership', () => {
     expect(t.fixture.nativeElement.textContent).toContain('0.000001');
     expect(t.fixture.nativeElement.textContent).not.toContain('已扣');
     expect(t.page.canApply).toBe(true);
+    http.verify();
+  });
+
+  it('refreshes only the visible balance on format switches and keeps the original proposal', async () => {
+    const t = await mount(false, undefined, 'ai', true);
+    const http = TestBed.inject(HttpTestingController);
+    const dom: HTMLElement = t.fixture.nativeElement;
+    const toggle = dom.querySelectorAll<HTMLButtonElement>('.component-format button');
+    const select = (index: number) => { toggle[index].click(); t.fixture.detectChanges(); };
+    const oldBalance = () => dom.querySelector('app-original-ai-studio app-generation-credits')?.textContent;
+    const initial = http.expectOne(credits);
+    select(1);
+    expect(initial.cancelled).toBe(true);
+    http.expectOne(credits).flush(snapshotOf(6_750_000)); t.fixture.detectChanges();
+    expect(oldBalance()).toContain('6.75');
+    const studio = t.page.originalStudio!;
+    studio.prompt = '保留已有布局';
+    studio.entries = studio.entries.map(row => ({ ...row, widget: { ...row.widget, t0: '旧版灯' } }));
+    const proposal = studio.entries;
+    select(0);
+    expect(oldBalance()).toBeUndefined();
+    http.expectOne(credits).flush(snapshotOf(6_750_000)); t.fixture.detectChanges();
+    const call = t.click(), before = http.expectOne(credits);
+    await t.complete(call);
+    expect(before.cancelled).toBe(true);
+    http.expectOne(credits).flush(snapshotOf(6_250_000)); t.fixture.detectChanges();
+    select(1);
+    expect(oldBalance()).toContain('正在查询');
+    expect(oldBalance()).not.toContain('6.75');
+    const stale = http.expectOne(credits);
+    select(0);
+    expect(stale.cancelled).toBe(true);
+    const hidden = http.expectOne(credits);
+    select(1);
+    expect(hidden.cancelled).toBe(true);
+    http.expectOne(credits).flush(snapshotOf(6_250_000)); t.fixture.detectChanges();
+    select(1);
+    expect(oldBalance()).toContain('6.25');
+    expect(t.page.originalStudio?.entries).toBe(proposal);
+    expect(studio.prompt).toBe('保留已有布局');
+    expect(t.generate).toHaveBeenCalledOnce();
+    expect(t.confirm).not.toHaveBeenCalled();
     http.verify();
   });
 

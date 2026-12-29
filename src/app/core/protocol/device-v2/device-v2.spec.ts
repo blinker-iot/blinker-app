@@ -192,6 +192,15 @@ describe('Device V2 App codec', () => {
     expect(encodeDeliveryBody(delivery)).toEqual(encoded);
   });
 
+  it('keeps the leading Unicode character of a length-delimited CBOR key', () => {
+    const fields = ['y', '\uFEFFy'].map((key, i) => ({
+      key, id: i + 1, kind: DeviceV2EndpointKind.Property, type: 0, access: 1,
+    }));
+    const patch = decodePatchBody(bytes('a30000010302a26179f464efbbbf79f5'), fields, false);
+    expect(patch.values['y']?.value).toBe(false);
+    expect(patch.values['\uFEFFy']?.value).toBe(true);
+  });
+
   it('decodes the server manifest/state/patch/event golden bytes', () => {
     const manifest = decodeManifestPageBody(bytes(manifestPageHex));
     expect(bytesToHex(manifest.fingerprint)).toBe(fingerprintHex);

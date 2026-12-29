@@ -19,10 +19,18 @@ import { EndpointHistory } from '../../core/device-v2/endpoint-history';
 import { DeviceUiConnectionScope } from '../../core/device-v2/connection-scope';
 import { EndpointCommandGate } from '../../core/device-v2/endpoint-control';
 import { DeviceV2Page } from './device-v2.page';
+import { PageLayoutPanelComponent } from './panel/page-layout-panel';
+import { TileWidgetComponent } from './widgets/tile/tile-widget';
+import { ToggleWidgetComponent } from './widgets/toggle/toggle-widget';
+import { SlideWidgetComponent } from './widgets/slide/slide-widget';
 import { SessionLayoutPreviews } from './session-layout-previews';
 import { installConsole, installedConsoleRevision } from '../../core/services/device-console.service';
 import { clientTimings } from '../../core/device-v2/client-timings';
 import { DeviceV2CommandOutcomeUnknownError, DeviceV2RouteError, Bbp2ErrorCode } from '../../core/protocol/device-v2';
+import type { DeviceV2CommandFeedback } from '../../core/protocol/device-v2';
+import { OriginalBoardComponent } from '../imported-layout/original-board';
+import { ImportedLayoutComponent } from '../imported-layout/imported-layout';
+import { OriginalTileComponent } from '../imported-layout/original-tile';
 
 const logicalDeviceId = 'device_11111111-1111-4111-8111-111111111111';
 
@@ -111,6 +119,8 @@ function harness(
   viewActive = true,
   consoles?: any,
   context?: ReturnType<typeof previewContext>,
+  feedback?: { watchCommandFeedback: (id: string) => Subject<string>;
+    commandFeedback: (id: string, key: string) => DeviceV2CommandFeedback | undefined },
 ) {
   const state = new BehaviorSubject(initial);
   const events = new Subject<DeviceUiEvent>();
@@ -157,6 +167,7 @@ function harness(
   };
 
   const port = {
+    ...feedback,
     isBleDirect: vi.fn(() => true),
     appActive: appActive.asObservable(),
     connectionState,
@@ -206,6 +217,383 @@ function harness(
 }
 
 describe('DeviceV2Page UI port lifecycle', () => {
+  function bindPanel(page: DeviceV2Page): PageLayoutPanelComponent {
+    const panel = new PageLayoutPanelComponent();
+    panel.interactive = true;
+    panel.action.subscribe(action => page.onPanelAction(action));
+    return panel;
+  }
+
+  function cloudSwitch(initial?: DeviceV2CommandFeedback) {
+    const context = previewContext();
+    const snap = snapshot();
+    const field = snap.endpoints[0];
+    Object.assign(field, { manifestKind: 0, manifestType: 0 });
+    const changes = new Subject<string>();
+    let latest = initial;
+    const app = harness(snap, undefined, undefined, true, { get: vi.fn().mockResolvedValue(undefined) }, context, {
+      watchCommandFeedback: () => changes,
+      commandFeedback: (id, key) => id === logicalDeviceId && key === field.key ? latest : undefined,
+    });
+    app.connectivity.next({ ...app.connectivity.value, activeTransport: 'cloud', cloudSessionState: 'ready' });
+    return { ...app, changes, field, context,
+      publish(next?: DeviceV2CommandFeedback) { latest = next; changes.next(logicalDeviceId); },
+      card: () => app.page.panelCards.find(c => c.field.key === 'power')! };
+  }
+
+  it.each(['tile', 'toggle', 'slide'] as const)(
+    'shows the accepted %s target and inverts it without replacing the reported field or history', async variant => {
+      const { page, field, card, port, publish, state } = cloudSwitch();
+      const control = variant === 'tile' ? new TileWidgetComponent()
+        : variant === 'toggle' ? new ToggleWidgetComponent() : new SlideWidgetComponent();
+      try {
+        await vi.waitFor(() => expect(page.canControl).toBe(true));
+        const panel = bindPanel(page);
+        const widget = page.layout!.widgets.find(w => w.endpointKey === field.key)!;
+        Object.assign(widget, { type: 'switch', variant, options: { onText: '灯亮', caption: '灯' } });
+        const before = card();
+        const history = [...before.history!];
+        expect(before.value).toBe(false);
+        port.sendCommand.mockImplementationOnce(async () => publish({ phase: 'accepted', target: true }));
+        control.act.subscribe(action => panel.emit(control.card, action));
+        control.card = before;
+        control.ngOnChanges();
+        control.toggle();
+        expect(page.pending.has(field.key)).toBe(true);
+        await vi.waitFor(() => expect(page.pending.has(field.key)).toBe(false));
+        const accepted = card();
+        expect(accepted.field).toBe(field);
+        expect(accepted.value).toBe(true);
+        control.card = accepted;
+        control.ngOnChanges();
+        expect(control.on).toBe(true);
+        expect(control instanceof ToggleWidgetComponent ? control.caption : control.state).toContain('已接受');
+        expect(control.offText).not.toContain('已接受');
+        expect(widget.options).toEqual({ onText: '灯亮', caption: '灯' });
+        expect(accepted.history).toEqual(history);
+        expect(state.value.endpoints[0]).toBe(field);
+        expect(page.value(field)).toBe(false);
+        expect(page.display(field)).toBe(before.display);
+        panel.emit(before, { kind: 'toggle', value: true });
+        expect(port.sendCommand).toHaveBeenCalledTimes(1);
+        control.toggle();
+        expect(port.sendCommand).toHaveBeenCalledTimes(2);
+        expect(port.sendCommand).toHaveBeenLastCalledWith(logicalDeviceId, field.key, false);
+      } finally { control.ngOnDestroy(); page.ngOnDestroy(); }
+    });
+
+  it.each(['tile', 'slide'] as const)(
+    'keeps an explicit unconfirmed target when the %s state label is hidden', async variant => {
+      const { page, field, card, publish } = cloudSwitch({ phase: 'accepted', target: true });
+      try {
+        await vi.waitFor(() => expect(page.canControl).toBe(true));
+        const widget = page.layout!.widgets.find(w => w.endpointKey === field.key)!;
+        const options = variant === 'tile' ? { showState: false } : { showTitle: false };
+        Object.assign(widget, { type: 'switch', variant, options });
+        const accepted = card();
+        expect(accepted.switchNotice).toContain('已接受，目标开（执行未确认） · 设备上报关');
+        expect(accepted.widget.options).toMatchObject(options);
+        expect(accepted.error).toBe('');
+        expect(accepted.field).toBe(field);
+        expect(accepted.value).toBe(true);
+        expect(page.value(field)).toBe(false);
+        Object.assign(widget, { options: {} });
+        expect(card().switchNotice).toBeUndefined();
+        Object.assign(widget, { options });
+        publish();
+        expect(card().switchNotice).toBeUndefined();
+        expect(card().value).toBe(false);
+      } finally { page.ngOnDestroy(); }
+    });
+
+  it.each([
+    { name: 'rejected', failure: new DeviceV2RouteError(Bbp2ErrorCode.CommandRejected), reason: '设备拒绝' },
+    { name: 'unknown', failure: new DeviceV2CommandOutcomeUnknownError('reply-timeout', 2), reason: '勿重复操作' },
+  ])('distinguishes an earlier ACK and late result from the $name reverse command', async ({ failure, reason }) => {
+    const { page, field, card, port, publish } = cloudSwitch();
+    try {
+      await vi.waitFor(() => expect(page.canControl).toBe(true));
+      const panel = bindPanel(page);
+      port.sendCommand.mockImplementationOnce(async () => publish({ phase: 'accepted', target: true }));
+      panel.emit(card(), { kind: 'toggle', value: true });
+      await vi.waitFor(() => expect(page.pending.size).toBe(0));
+      expect(card().display).toBe('已接受，目标开');
+      port.sendCommand.mockRejectedValueOnce(failure);
+      panel.emit(card(), { kind: 'toggle', value: false });
+      await vi.waitFor(() => expect(page.pending.size).toBe(0));
+      expect(port.sendCommand).toHaveBeenCalledTimes(2);
+      expect(port.sendCommand).toHaveBeenLastCalledWith(logicalDeviceId, field.key, false);
+      expect(card().display).toBe('此前：已接受，目标开');
+      const error = card().error;
+      expect(error).toMatch(/^本次：/);
+      expect(error).toContain(reason);
+      publish({ phase: 'succeeded', target: true });
+      expect(card().display).toBe('此前：指令成功，结果开');
+      expect(card().error).toBe(error);
+      expect(card().field).toBe(field);
+      expect(page.value(field)).toBe(false);
+      publish();
+      expect(card().display).not.toContain('此前');
+      expect(card().error).toBe(page.fieldError(field));
+    } finally { page.ngOnDestroy(); }
+  });
+
+  it('qualifies original switch names only for different visible keys, including a sibling without feedback', () => {
+    const a = endpoint({ key: 'a', value: false });
+    const b = endpoint({ id: 2, key: 'b', value: false });
+    const cell = (key: string) => ({ widget: { type: 'btn', mode: 1, key, t0: '灯' } });
+    const targets = new Map([[a, { value: true, label: '此前：已接受，目标开' }]]);
+    const view = Object.assign(Object.create(ImportedLayoutComponent.prototype), {
+      devicePage: true, controlEnabled: true, endpoints: [a, b], hiddenKeys: [], pending: new Set(),
+      errors: new Map([['a', '设备拒绝']]), switchTargets: targets, cells: [cell('a'), cell('a'), cell('b')],
+    }) as ImportedLayoutComponent;
+    expect(view.switchNotices()).toEqual(['灯（a） · 此前：已接受，目标开']);
+    expect(view.controlErrors()).toEqual(['a · 本次：设备拒绝']);
+    targets.set(b, { value: false, label: '已接受，目标关' });
+    expect(view.switchNotices()).toEqual(['灯（a） · 此前：已接受，目标开', '灯（b） · 已接受，目标关']);
+    view.hiddenKeys = ['b'];
+    expect(view.switchNotices()).toEqual(['灯 · 此前：已接受，目标开']);
+  });
+
+  it('does not turn a legacy command completion into an ACK target or overwrite an early failure', async () => {
+    const { page, port, publish, card } = cloudSwitch();
+    try {
+      await vi.waitFor(() => expect(page.canControl).toBe(true));
+      const panel = bindPanel(page);
+      panel.emit(card(), { kind: 'toggle', value: true });
+      await vi.waitFor(() => expect(page.pending.size).toBe(0));
+      expect(card().value).toBe(false);
+      expect(card().display).not.toContain('已接受');
+      port.sendCommand.mockImplementationOnce(async () => {
+        publish({ phase: 'accepted', target: true });
+        publish({ phase: 'failed', target: true, actual: false });
+      });
+      panel.emit(card(), { kind: 'toggle', value: true });
+      await vi.waitFor(() => expect(page.pending.size).toBe(0));
+      expect(card().value).toBe(false);
+      expect(card().error).toContain('失败');
+      expect(port.sendCommand).toHaveBeenCalledTimes(2);
+    } finally { page.ngOnDestroy(); }
+  });
+
+  it('reads existing feedback on entry and renders optional outcomes without interpreting missing actual as off', async () => {
+    const { page, field, card, publish, port } = cloudSwitch({ phase: 'accepted', target: true });
+    try {
+      await vi.waitFor(() => expect(page.canControl).toBe(true));
+      const panel = bindPanel(page);
+      const accepted = card();
+      expect(accepted.value).toBe(true);
+      publish({ phase: 'succeeded', target: true });
+      expect(card().value).toBe(true);
+      expect(card().display).toContain('成功');
+      publish({ phase: 'failed', target: true, actual: false });
+      expect(card().value).toBe(false);
+      expect(card().error).toContain('失败');
+      expect(card().controlAvailable).toBe(true);
+      panel.emit(accepted, { kind: 'toggle', value: false });
+      const corrected = card();
+      publish({ phase: 'failed', target: true });
+      expect(card()).toMatchObject({ disabled: true, controlAvailable: false });
+      expect(card().value).toBeUndefined();
+      expect(card().error).toContain('未知');
+      panel.emit(corrected, { kind: 'toggle', value: true });
+      expect(port.sendCommand).not.toHaveBeenCalled();
+      expect(field.value).toBe(false);
+      publish();
+      expect(card().value).toBe(false);
+      expect(card().error).toBe('');
+    } finally { page.ngOnDestroy(); }
+  });
+
+  it('keeps reported values on hold, readouts, ineligible grants, other carriers and expired sessions', async () => {
+    const { page, card, changes, connectivity, context } = cloudSwitch({ phase: 'accepted', target: true });
+    try {
+      await vi.waitFor(() => expect(page.canControl).toBe(true));
+      const widget = page.layout!.widgets.find(w => w.endpointKey === 'power')!;
+      expect(card().value).toBe(true);
+      Object.assign(widget, { type: 'switch', variant: 'hold' });
+      expect(card().value).toBe(false);
+      Object.assign(widget, { type: 'value', variant: 'status' });
+      expect(card().value).toBe(false);
+      Object.assign(widget, { type: 'switch', variant: 'toggle' });
+      page.device.config.isShared = true;
+      expect(card().value).toBe(false);
+      page.device.config.isShared = false;
+      connectivity.next({ ...connectivity.value, activeTransport: 'ble' });
+      expect(changes.observed).toBe(false);
+      expect(card().value).toBe(false);
+      connectivity.next({ ...connectivity.value, activeTransport: 'cloud' });
+      expect(changes.observed).toBe(true);
+      context.host.sessionVersion++;
+      context.host.sessionChanges.next();
+      expect(changes.observed).toBe(false);
+      expect(card().value).toBe(false);
+    } finally { page.ngOnDestroy(); }
+  });
+
+  it('releases the feedback observer when leaving and re-reads the current snapshot when returning', async () => {
+    const { page, card, changes, publish } = cloudSwitch();
+    try {
+      await vi.waitFor(() => expect(page.canControl).toBe(true));
+      expect(changes.observed).toBe(true);
+      const render = vi.spyOn((page as any).changeDetector, 'markForCheck');
+      await Promise.resolve();
+      render.mockClear();
+      publish({ phase: 'accepted', target: true });
+      await Promise.resolve();
+      expect(render).toHaveBeenCalled();
+      page.viewActive = false;
+      expect(changes.observed).toBe(false);
+      publish({ phase: 'failed', target: true });
+      page.viewActive = true;
+      await vi.waitFor(() => expect(page.canControl).toBe(true));
+      expect(changes.observed).toBe(true);
+      expect(card().value).toBeUndefined();
+    } finally { page.ngOnDestroy(); }
+    expect(changes.observed).toBe(false);
+  });
+
+  it('projects only the original mode-1 button, keeping its endpoint identity and rejecting a stale press', async () => {
+    const { page, field, publish, port } = cloudSwitch({ phase: 'accepted', target: true });
+    const board = new OriginalBoardComponent();
+    const tile = new OriginalTileComponent();
+    const widget = { type: 'btn', mode: 1, key: field.key, x: 0, y: 0, cols: 2, rows: 2, lstyle: 0 };
+    try {
+      await vi.waitFor(() => expect(page.canControl).toBe(true));
+      (page as any).legacyThemes = { saveNative: vi.fn(() => true) };
+      expect(page.selectOriginalTheme()).toBe(true);
+      board.endpoints = page.originalEndpoints;
+      board.switchTargets = page.originalSwitchTargets;
+      const target = board.field(widget);
+      expect(target).toBe(field);
+      expect(board.reading({ ...widget, type: 'tex' }, target)).toBe(false);
+      expect(board.reading(widget, { ...field })).toBe(false);
+      board.editing = true;
+      expect(board.reading(widget, target)).toBe(false);
+      board.editing = false;
+      Object.assign(tile, { widget, endpoint: target, interactive: true, value: board.reading(widget, target) });
+      tile.ngDoCheck();
+      expect(tile.on).toBe(true);
+      const scope = page.controlScope;
+      page.onOriginalCommand({ field: { ...field }, widget, value: false, scope });
+      page.onOriginalCommand({ field, widget, value: true, scope });
+      expect(port.sendCommand).not.toHaveBeenCalled();
+      tile.tileCommand.subscribe(value => page.onOriginalCommand({ field, widget, value, scope }));
+      tile.press(new MouseEvent('click'));
+      expect(port.sendCommand).toHaveBeenCalledWith(logicalDeviceId, field.key, false);
+      await vi.waitFor(() => expect(page.pending.has(field.key)).toBe(false));
+      publish({ phase: 'failed', target: false });
+      board.switchTargets = page.originalSwitchTargets;
+      tile.value = board.reading(widget, target);
+      tile.ngDoCheck();
+      expect(tile.unknownSwitch).toBe(true);
+      page.onOriginalCommand({ field, widget, value: true, scope });
+      expect(port.sendCommand).toHaveBeenCalledTimes(1);
+    } finally { tile.ngOnDestroy(); board.ngOnDestroy(); page.ngOnDestroy(); }
+  });
+
+  it('rejects the old switch value before repaint and ignores a second tap before pending paints', async () => {
+    const { page, state, port } = harness();
+    try {
+      await vi.waitFor(() => expect(page.canControl).toBe(true));
+      const panel = bindPanel(page);
+      const old = page.panelCards.find(c => c.field.key === 'power')!;
+      expect(old.value).toBe(false);
+      state.next({ ...snapshot(true), stateRevision: 8 });
+      panel.emit(old, { kind: 'toggle', value: true });
+      expect(port.sendCommand).not.toHaveBeenCalled();
+      const fresh = page.panelCards.find(c => c.field.key === 'power')!;
+      panel.emit(fresh, { kind: 'toggle', value: false });
+      panel.emit(fresh, { kind: 'toggle', value: false });
+      await vi.waitFor(() => expect(page.pending.size).toBe(0));
+      expect(port.sendCommand).toHaveBeenCalledExactlyOnceWith(logicalDeviceId, 'power', false);
+    } finally { page.ngOnDestroy(); }
+  });
+
+  it.each(['carrier', 'reconnect', 'freshness'] as const)(
+    'never carries a rendered control across a %s round trip before repaint', async boundary => {
+      const { page, state, port, connectivity } = harness();
+      try {
+        await vi.waitFor(() => expect(page.canControl).toBe(true));
+        const panel = bindPanel(page);
+        const previous = page.panelCards;
+        if (boundary === 'carrier') {
+          connectivity.next({ ...connectivity.value, activeTransport: 'cloud' });
+          connectivity.next({ ...connectivity.value, activeTransport: 'ble' });
+        } else if (boundary === 'reconnect') {
+          port.connectionState.next('retrying'); port.connectionState.next('ready');
+        } else {
+          state.next({ ...state.value, stateFresh: false }); state.next({ ...state.value, stateFresh: true });
+        }
+        expect(page.canControl).toBe(true);
+        panel.emit(previous.find(c => c.field.key === 'level')!, { kind: 'range', value: 40 });
+        panel.emit(previous.find(c => c.field.key === 'restart')!, { kind: 'invoke' });
+        panel.emit(previous.find(c => c.field.key === 'power')!, { kind: 'toggle', value: true });
+        expect(port.sendCommand).not.toHaveBeenCalled();
+        panel.emit(page.panelCards.find(c => c.field.key === 'level')!, { kind: 'range', value: 45 });
+        expect(port.sendCommand).toHaveBeenCalledExactlyOnceWith(logicalDeviceId, 'level', 45);
+      } finally { page.ngOnDestroy(); }
+    });
+
+  it('drops a queued slider release after a freshness round trip even if the first command is confirmed', async () => {
+    const { page, state, port } = harness();
+    try {
+      await vi.waitFor(() => expect(page.canControl).toBe(true));
+      const panel = bindPanel(page);
+      const card = page.panelCards.find(c => c.field.key === 'level')!;
+      let finish!: () => void;
+      port.sendCommand.mockImplementationOnce(() => new Promise<void>(resolve => { finish = resolve; }));
+      const first = page.send(card.field, 25);
+      panel.emit(card, { kind: 'range', value: 40 });
+      state.next({ ...state.value, stateFresh: false });
+      state.next({ ...state.value, stateFresh: true });
+      expect(page.canControl).toBe(true);
+      finish(); await first;
+      expect(page.pending.size).toBe(0);
+      expect(port.sendCommand).toHaveBeenCalledExactlyOnceWith(logicalDeviceId, 'level', 25);
+    } finally { page.ngOnDestroy(); }
+  });
+
+  it('attaches an unknown action outcome only to the button that was pressed', async () => {
+    const { page, state, port } = harness();
+    try {
+      await vi.waitFor(() => expect(page.canControl).toBe(true));
+      const panel = bindPanel(page);
+      page.layout = { ...generateDefaultPageLayout(state.value), widgets: [
+        { widgetId: 'first', type: 'button', endpointKey: 'restart', grid: { x: 0, y: 0, width: 4, height: 2 } },
+        { widgetId: 'second', type: 'button', endpointKey: 'restart', grid: { x: 4, y: 0, width: 4, height: 2 } },
+      ] };
+      port.sendCommand.mockRejectedValueOnce({ code: 'DEVICE_V2_COMMAND_OUTCOME_UNKNOWN' });
+      panel.emit(page.panelCards[1], { kind: 'invoke' });
+      await vi.waitFor(() => expect(page.pending.size).toBe(0));
+      expect(port.sendCommand).toHaveBeenCalledExactlyOnceWith(logicalDeviceId, 'restart', null);
+      expect(page.panelCards[0].error).toBe('');
+      expect(page.panelCards[1].error).toContain('勿重复操作');
+    } finally { page.ngOnDestroy(); }
+  });
+
+  it('rechecks the current endpoint on dispatch and when a confirmed command drains its queue', async () => {
+    const { page, state, port } = harness();
+    try {
+      await vi.waitFor(() => expect(page.canControl).toBe(true));
+      const panel = bindPanel(page);
+      const old = page.panelCards.find(c => c.field.key === 'level')!;
+      let finish!: () => void;
+      port.sendCommand.mockImplementationOnce(() => new Promise<void>(resolve => { finish = resolve; }));
+      const first = page.send(old.field, 25);
+      panel.emit(old, { kind: 'range', value: 40 });
+      const next = snapshot();
+      next.endpoints[1].writable = false;
+      state.next(next);
+      expect(old.field.writable).toBe(true);
+      expect(page.canControl).toBe(true);
+      finish(); await first;
+      expect(page.pending.size).toBe(0);
+      panel.emit(old, { kind: 'range', value: 50 });
+      expect(port.sendCommand).toHaveBeenCalledExactlyOnceWith(logicalDeviceId, 'level', 25);
+    } finally { page.ngOnDestroy(); }
+  });
+
   it('projects only unique readable numeric series on the active device and current account', () => {
     const context = previewContext();
     const snap = snapshot();

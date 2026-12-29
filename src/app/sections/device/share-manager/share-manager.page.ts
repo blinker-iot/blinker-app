@@ -25,12 +25,13 @@ import { DeviceV2OwnerShares, DeviceV2PendingInvitation } from 'src/app/core/mod
 import { AppVisibilityService } from 'src/app/core/services/app-visibility.service';
 import { DataService } from 'src/app/core/services/data.service';
 import { API } from '../../../configs/api.config';
-import { DeviceV2SharingService, hasNewShareMember, leaveShareFailureReason, OwnerPollRetries, ownerGrantRemovals, recentlyChangedGrant, reconcileOwnerShares } from 'src/app/core/services/device-v2-sharing.service';
+import { DeviceV2SharingService, hasNewShareMember, leaveShareFailureReason, OwnerPollRetries, ownerGrantRemovals, ownerInvitationHistory, recentlyChangedGrant, reconcileOwnerShares } from 'src/app/core/services/device-v2-sharing.service';
 import { DeviceV2ShareInvitationService, openDirectedInvitation } from 'src/app/core/services/device-v2-share-invitation.service';
 import { PublicConsoleBookmarksService } from 'src/app/core/services/public-console-bookmarks.service';
 import { NoticeService } from 'src/app/core/services/notice.service';
 import { UserService } from 'src/app/core/services/user.service';
 import { environment } from 'src/environments/environment';
+import type { OwnerInvitationHistory } from '../device-share/device-share';
 
 @Component({
   selector: 'app-share-manager',
@@ -283,7 +284,8 @@ export class ShareManagerPage implements OnInit, OnDestroy {
     if (this.memberWatch) return;
     const current = this.scope();
     this.memberWatch = this.sharing.watchOwnerChanges((hint, active, reconnected) =>
-      this.refreshMembers(hint, () => current() && active(), reconnected));
+      this.refreshMembers(hint, () => current() && active(), reconnected),
+      () => current() && this.canRecoverReceived());
   }
 
   private stopMemberWatch(): void {
@@ -306,11 +308,15 @@ export class ShareManagerPage implements OnInit, OnDestroy {
     const current = this.scope();
     if (!current() || !active() || !this.authenticated || this.visibility?.active.value === false) return;
     const resumeId = reconnected && !hint ? this.pollRetries.resumeOnReconnect() : undefined;
-    if (reconnected && !hint && (!resumeId || this.tab !== 'sharing')) return;
+    if (reconnected && !hint && this.tab === 'received') {
+      if (this.canRecoverReceived()) await this.refreshReceived(active, 0);
+      return;
+    }
+    if (reconnected && !hint && !resumeId) return;
     if (this.tab === 'received' && !hint) {
       const retry = this.receivedRetry;
-      if (retry?.current() && !this.loading && !this.invitationsLoading && !this.busyDeviceId) {
-        await this.refreshReceived(active, retry.remaining);
+      if (retry && retry.remaining > 0 && retry.current() && !this.loading && !this.invitationsLoading && !this.busyDeviceId) {
+        await this.refreshReceived(active, retry.remaining - 1);
       } else if (this.receivedRead || !this.canCheckGrants() || !this.hasReceivedGrants()) {
         this.receivedTicks = 0;
       } else if (++this.receivedTicks >= 2 || this.receivedDevices.some(row => recentlyChangedGrant(row.share, Date.now()))) {
@@ -537,6 +543,12 @@ export class ShareManagerPage implements OnInit, OnDestroy {
       && !this.pasteOpening && !this.pasteAlert;
   }
 
+  private canRecoverReceived(): boolean {
+    const retry = this.receivedRetry;
+    return retry?.remaining === 0 && retry.current() && !this.receivedRead && this.canCheckGrants()
+      && !!(this.receivedError || this.invitationError);
+  }
+
   // A push refreshes both endpoints. The slower grants-only check never
   // queues work behind a user action or consumes the inbox retry budget.
   private async refreshReceived(active: () => boolean = () => true, retries: number | 'grants-only' = 2): Promise<void> {
@@ -550,7 +562,8 @@ export class ShareManagerPage implements OnInit, OnDestroy {
       this.receivedWake = ready;
       return;
     }
-    this.receivedRetry = undefined;
+    // A grants-only check cannot settle an outstanding inbox failure.
+    if (retries !== 'grants-only') this.receivedRetry = undefined;
     const request = this.receivedRead = {};
     const valid = () => this.receivedRead === request && ready();
     const invitations = retries === 'grants-only' ? undefined : this.loadPendingInvitations(false, valid);
@@ -570,8 +583,10 @@ export class ShareManagerPage implements OnInit, OnDestroy {
     } finally {
       await invitations;
       if (this.receivedRead === request) {
-        if (typeof retries === 'number' && ready() && retries > 0 && (failed || this.invitationError)) {
-          this.receivedRetry = { current: ready, remaining: retries - 1 };
+        if (typeof retries === 'number' && ready() && (failed || this.invitationError)) {
+          // Zero stops periodic retries. An empty directory has no grants to
+          // poll, so retain the failed visit for a subsequent online event.
+          this.receivedRetry = { current: ready, remaining: retries };
         }
         this.receivedRead = undefined;
         this.resumeReceivedRefresh();
@@ -768,6 +783,21 @@ export class ShareManagerPage implements OnInit, OnDestroy {
     if (!this.visible || this.pasteAlert || this.pasteOpening || this.busyDeviceId) return;
     const attempt = this.pasteOpening = {};
     try {
+      // Login can open sharing again while the anonymous invitation is still
+      // reserved. Resume it without putting its code in the route or replacing it.
+      const pending = !this.dataService.auth && this.invitation.code ? this.invitation.state() : undefined;
+      if (pending?.phase === 'login') {
+        const current = this.scope();
+        const foreground = () => this.visibility?.active.value !== false;
+        if (!foreground()) return;
+        try {
+          if (await this.nav.navigateForward('/share-invitation')) return;
+        } catch { /* Keep the reservation for an explicit retry. */ }
+        if (current() && foreground() && this.invitation.state() === pending) {
+          void this.notices.showToast(this.text('INVITE_OPEN_FAILED'));
+        }
+        return;
+      }
       await this.presentInvitationDialog();
     } finally {
       if (this.pasteOpening === attempt) this.pasteOpening = undefined;
@@ -905,7 +935,7 @@ export class ShareManagerPage implements OnInit, OnDestroy {
   private ownerSnapshot(next: DeviceV2OwnerShares, before?: DeviceV2OwnerShares): DeviceV2OwnerShares {
     const history = ownerGrantRemovals(this.dataService);
     const removed = history.get(next.logicalDeviceId) ?? new Map<string, number>();
-    const snapshot = reconcileOwnerShares(next, before, removed);
+    const snapshot = reconcileOwnerShares(next, before, removed, ownerInvitationHistory(this.dataService, next.logicalDeviceId).closed);
     if (this.visible && this.tab === 'sharing' && this.visibility?.active.value !== false) {
       this.visibleOwners.add(snapshot);
     }
@@ -952,6 +982,30 @@ export class ShareManagerPage implements OnInit, OnDestroy {
       ]);
 
       if (generation !== this.loadGeneration || !current()) return;
+
+      // A detached invitation cancellation may confirm a claim while the
+      // initial directory is loading. Reread only that owner's snapshot once.
+      const canConfirm = () => this.visible && this.tab === 'sharing' && this.visibleOwners === observed
+        && this.inboxPause === pause && this.visibility?.active.value !== false && !this.busyDeviceId;
+      const claims: { index: number; id: string; snapshot: DeviceV2OwnerShares }[] = [];
+      if (canConfirm()) {
+        owners.forEach((id, index) => {
+          const snapshot = this.shareData.byDevice[id];
+          if (!initial[id] || !snapshot || initial[id] === snapshot) return;
+          const history: OwnerInvitationHistory = ownerInvitationHistory(this.dataService, id);
+          if (history.acceptedReplacements?.get(initial[id]) === snapshot && this.shareableDeviceList.includes(id)) {
+            claims.push({ index, id, snapshot });
+          }
+        });
+      }
+      if (claims.length) {
+        const reads = await Promise.allSettled(claims.map(({ id }) => this.sharing.listDevice(id)));
+        if (generation !== this.loadGeneration || !current()) return;
+        if (canConfirm()) claims.forEach(({ index, id, snapshot }, i) => {
+          initial[id] = snapshot;
+          ownerShares[index] = reads[i];
+        });
+      }
 
       const visible = new Set(this.shareableDeviceList);
       for (const id of this.staleOwners) if (!visible.has(id)) this.staleOwners.delete(id);

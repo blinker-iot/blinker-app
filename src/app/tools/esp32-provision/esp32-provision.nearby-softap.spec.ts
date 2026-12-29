@@ -1,5 +1,6 @@
 import { TestBed } from '@angular/core/testing';
 import { ActivatedRoute, provideRouter } from '@angular/router';
+import { Capacitor } from '@capacitor/core';
 import { AlertController, NavController, ToastController, provideIonicAngular } from '@ionic/angular/standalone';
 import { BehaviorSubject, Subject } from 'rxjs';
 import { DeviceUiPort } from '../../core/device-v2/device-ui.port';
@@ -53,6 +54,44 @@ async function render(discovery = true, active?: BehaviorSubject<boolean>) {
 
 describe('nearby SoftAP discovery on the production provisioning template', () => {
   afterEach(() => { TestBed.resetTestingModule(); vi.restoreAllMocks(); vi.clearAllMocks(); });
+
+  it('lists Android discovery-only results without a hidden SSID draft or a connection action', async () => {
+    const { fixture, page, element } = await render();
+    page.capabilities = { ...page.capabilities!, softApProvisioning: false };
+    fixture.detectChanges();
+    const ssid = 'BLINKER_111111111111';
+    bridge.discoverNearbySoftAp.mockResolvedValueOnce({ hotspots: [{ ssid, rssi: -43 }] });
+    const scan = element.querySelector<HTMLButtonElement>('#discover-softap')!;
+    scan.click();
+    await fixture.whenStable();
+    expect(element.querySelector('#hotspot-unavailable')).not.toBeNull();
+    expect(element.querySelector('#use-ble-instead')).not.toBeNull();
+    expect(element.querySelector('#device-name, #softap-password, #provisioning-pop')).toBeNull();
+    expect(element.querySelector('.scan-options .network-row')?.textContent).toContain(ssid);
+    expect(element.querySelector('button.network-row')).toBeNull();
+    expect(page.nearbySoftApMessage).not.toContain('填写');
+    const initial = page.deviceName;
+    page.chooseNearbySoftAp(ssid);
+    expect(page.deviceName).toBe(initial);
+    bridge.discoverNearbySoftAp.mockResolvedValueOnce({ hotspots: [] });
+    scan.click();
+    await fixture.whenStable();
+    expect(page.nearbySoftApMessage).not.toContain('填写');
+    expect(element.querySelector('.scan-options .network-row')).toBeNull();
+    bridge.discoverNearbySoftAp.mockRejectedValueOnce({ code: 'SOFTAP_DISCOVERY_LOCATION_DISABLED' });
+    scan.click();
+    await fixture.whenStable();
+    expect(page.nearbySoftApMessage).toContain('定位');
+    expect(page.nearbySoftApMessage).not.toContain('填写');
+    openAndroid.mockResolvedValueOnce({ status: false });
+    element.querySelector<HTMLButtonElement>('#nearby-softap-settings')!.click();
+    await fixture.whenStable();
+    expect(page.nearbySoftApMessage).not.toContain('填写');
+    expect(bridge.discoverNearbySoftAp).toHaveBeenCalledTimes(3);
+    expect(bridge.createDevice).not.toHaveBeenCalled();
+    expect(bridge.connect).not.toHaveBeenCalled();
+    expect(bridge.provision).not.toHaveBeenCalled();
+  });
 
   it('keeps the hotspot choice and draft on a second tap and clears them on a real switch', async () => {
     bridge.discoverNearbySoftAp.mockResolvedValueOnce({
@@ -127,6 +166,27 @@ describe('nearby SoftAP discovery on the production provisioning template', () =
     expect(bridge.connect).not.toHaveBeenCalled();
     expect(bridge.scanWifiNetworks).not.toHaveBeenCalled();
     expect(bridge.provision).not.toHaveBeenCalled();
+  });
+
+  it('honours Android restart evidence before suggesting manual entry, settings or another scan', async () => {
+    vi.spyOn(Capacitor, 'getPlatform').mockReturnValue('android');
+    bridge.discoverNearbySoftAp.mockRejectedValueOnce({
+      code: 'WIFIPROV_SCOPE_QUARANTINED', data: { nativeRestartRequired: true },
+    });
+    const { page, fixture, element } = await render();
+    element.querySelector<HTMLButtonElement>('#discover-softap')!.click();
+    await fixture.whenStable();
+    expect(page.nativeRestartRequired).toBe(true);
+    expect(page.phase).toBe('error');
+    expect(page.nearbySoftApScanning).toBe(false);
+    expect(page.nearbySoftApMessage).toBe('');
+    expect(element.querySelector('.status-card')?.textContent).toContain('完全退出并重新打开 App');
+    expect(element.querySelector('#discover-softap, #nearby-softap-settings, .status-card .retry-button')).toBeNull();
+    expect(element.querySelector<HTMLInputElement>('#device-name')?.disabled).toBe(true);
+    await page.startOver(); await page.discoverNearbySoftAp();
+    expect(bridge.discoverNearbySoftAp).toHaveBeenCalledOnce();
+    expect(openAndroid).not.toHaveBeenCalled();
+    expect(bridge.connect).not.toHaveBeenCalled();
   });
 
   it.each([

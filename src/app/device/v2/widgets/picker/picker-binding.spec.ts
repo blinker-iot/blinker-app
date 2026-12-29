@@ -107,6 +107,25 @@ describe('picker control lifetime', () => {
     expect(t.act).toHaveBeenCalledExactlyOnceWith({ kind: 'range', value: 0x00ff00 });
   });
 
+  it.each(['swatch', 'unchanged', 'keyboard'] as const)('retires a wheel drag when superseded by %s', source => {
+    const t = setup(), wheel = t.wheel();
+    t.pointer(wheel, 'pointerdown');
+    expect(t.component.local()).not.toBeNull();
+    if (source === 'keyboard') wheel.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight' }));
+    else if (source === 'unchanged') t.green().parentElement!.querySelector<HTMLButtonElement>('.swc')!.click();
+    else t.green().click();
+    expect(t.component.local()).toBeNull();
+    if (source === 'swatch') expect(t.act).toHaveBeenCalledExactlyOnceWith({ kind: 'range', value: 0x00ff00 });
+    const expected = source === 'unchanged' ? 0 : 1;
+    expect(t.act).toHaveBeenCalledTimes(expected);
+    t.pointer(wheel, 'pointermove');
+    t.pointer(wheel, 'pointerup');
+    expect(t.act).toHaveBeenCalledTimes(expected);
+    t.pointer(wheel, 'pointerdown', 8);
+    t.pointer(wheel, 'pointerup', 8);
+    expect(t.act).toHaveBeenCalledTimes(expected + 1);
+  });
+
   it('keeps the reported colour visible offline and disables every input path', () => {
     const t = setup();
     t.update({ ...t.card, controlAvailable: false });

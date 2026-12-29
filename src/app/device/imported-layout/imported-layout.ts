@@ -1,7 +1,7 @@
 import { exportOriginalConfig } from './original-config-export';
 import type { ChartLookup } from './original-history';
 import { ChangeDetectorRef, Component, ElementRef, EventEmitter, HostListener, Input, OnChanges, OnDestroy, Output, SimpleChanges, ViewChild, inject } from '@angular/core';
-import { OriginalBoardComponent, cell, positions, type Cell } from './original-board';
+import { OriginalBoardComponent, cell, positions, type Cell, type SwitchTargetDisplay } from './original-board';
 import { OriginalWidgetEditorComponent } from './original-widget-editor.component';
 import { OriginalBackgroundPickerComponent } from './original-background-picker.component';
 import { OriginalBackdropDirective } from './original-backdrop.directive';
@@ -64,11 +64,15 @@ export class ImportedLayoutComponent implements OnChanges, OnDestroy {
   private get pendingPaste(): OriginalLayoutPasteComponent | undefined {
     return this.paste?.pendingInput && (this.canPasteFromInfo || this.canPasteInEditor) ? this.paste : undefined;
   }
+  private get pendingConfig() {
+    const page = this.configPage;
+    return page?.saveFailed && this.menuOpen && this.canConfigure && page.source.trim() !== page.initial ? page : undefined;
+  }
   private get hasComponentEdits(): boolean {
     return JSON.stringify(this.cells.map(c => ({ index: c.index, widget: { ...c.widget, ...positions(c.grid) } }))) !== JSON.stringify(this.saved);
   }
   get hasUnsavedChanges(): boolean {
-    if (this.pendingPaste) return true;
+    if (this.pendingPaste || this.pendingConfig) return true;
     return this.editing && (!!this.form || !!this.choosingSkin || !!this.relocationFor
       || this.hasComponentEdits
       || JSON.stringify(this.skin) !== JSON.stringify(this.savedSkin));
@@ -84,6 +88,7 @@ export class ImportedLayoutComponent implements OnChanges, OnDestroy {
     if (!this.exitAlerts) return false;
     const record = this.record, epoch = this.data.sessionEpoch, key = this.storageKey;
     const session = this.editSession, paste = this.pendingPaste, source = paste?.source;
+    const config = this.pendingConfig, configSource = config?.source;
     try {
       const alert = await this.exitAlerts.create({ header: '放弃尚未保存的修改？',
         buttons: [{ text: '继续编辑', role: 'cancel' }, { text: '放弃修改', role: 'discard' }] });
@@ -91,8 +96,12 @@ export class ImportedLayoutComponent implements OnChanges, OnDestroy {
       const result = await alert.onDidDismiss();
       if (result.role !== 'discard' || this.destroyed || this.record !== record || this.data.sessionEpoch !== epoch
         || this.storageKey !== key || !this.sameOwner() || this.editSession !== session
-        || this.pendingPaste !== paste || paste?.source !== source) return false;
-      if (this.infoOpen) {
+        || this.pendingPaste !== paste || paste?.source !== source
+        || this.pendingConfig !== config || config?.source !== configSource) return false;
+      if (config) {
+        this.configPage = undefined;
+        this.changeDetector?.markForCheck();
+      } else if (this.infoOpen) {
         this.infoOpen = false;
         this.changeDetector?.markForCheck();
       } else this.cancel();
@@ -132,7 +141,7 @@ export class ImportedLayoutComponent implements OnChanges, OnDestroy {
   menuOpen = false;
   // The v2.0 settings page has one editable ZIPSON field. Keep it separate
   // from the optional preview/draft flow in device information.
-  configPage?: { source: string; initial: string; error: string; message: string };
+  configPage?: { source: string; initial: string; error: string; message: string; saveFailed?: boolean };
   @Input() shared = false;
 
   get canConfigure(): boolean {
@@ -152,7 +161,8 @@ export class ImportedLayoutComponent implements OnChanges, OnDestroy {
   }
 
   leaveSettingsPage(): void {
-    if (this.configPage) this.configPage = undefined;
+    if (this.pendingConfig) void this.canDeactivate();
+    else if (this.configPage) this.configPage = undefined;
     else this.closeSettings();
   }
 
@@ -203,7 +213,8 @@ export class ImportedLayoutComponent implements OnChanges, OnDestroy {
     const skin = isOriginalImagePath(image) || (image === '' && !keepCustom)
       ? originalSkin(parsed.document) : this.savedSkin;
     const error = this.persistLayout(entries, skin);
-    if (error) { page.error = error; return; }
+    if (error) { page.saveFailed = true; page.error = error; return; }
+    page.saveFailed = false;
     this.resetBoard(false);
     this.status = '';
     this.settingsPicture = originalBackgroundChoice(parsed.document.config);
@@ -214,6 +225,7 @@ export class ImportedLayoutComponent implements OnChanges, OnDestroy {
   }
   infoOpen = false;
   @Input() endpoints: readonly DeviceUiEndpoint[] = [];
+  @Input() switchTargets?: ReadonlyMap<DeviceUiEndpoint, SwitchTargetDisplay>;
   @Input() capabilityNames?: readonly CapabilityDisplayMetadata[];
   @Input() generationScope = '';
   @Input() generationActive = false;
@@ -261,6 +273,8 @@ export class ImportedLayoutComponent implements OnChanges, OnDestroy {
   studio?: StudioSession;
   private generatedScope?: string;
   private clearedDraft = false;
+  protected confirmingClear = false;
+  private clearUndo?: { empty: Cell[]; entries: DraftEntry[] };
   private example?: { scopeKey: string; entries: DraftEntry[] };
   private storageKey?: string;
   // Only advance alongside the displayed document or our own successful write.
@@ -360,7 +374,7 @@ export class ImportedLayoutComponent implements OnChanges, OnDestroy {
     if (this.editing && (this.shared || !this.editable || this.record.previewOnly)) this.cancel();
     if (this.generatedScope && this.generatedScope !== this.currentScope()) {
       this.cancel();
-    } else if (this.studio && (!this.generationActive || this.studio.scopeKey !== this.currentScope())) {
+    } else if (this.studio && (this.layoutConflict || !this.generationActive || this.studio.scopeKey !== this.currentScope())) {
       this.studio = undefined;
     } else if (this.studio && changes['endpoints']) {
       this.studio.endpoints = this.visibleEndpoints();
@@ -370,6 +384,7 @@ export class ImportedLayoutComponent implements OnChanges, OnDestroy {
   private resetBoard(editing: boolean): void {
     this.replacingUnavailableDraft = false;
     this.clearedDraft = false;
+    this.clearUndo = undefined;
     this.example = undefined;
     this.relocationFor = undefined;
     this.studio = this.generatedScope = undefined;
@@ -472,7 +487,8 @@ export class ImportedLayoutComponent implements OnChanges, OnDestroy {
   }
 
   get canGenerate(): boolean {
-    return this.generationActive && this.hasGenerationAccess() && !this.form && !this.choosingSkin
+    // A conflicting layout suspends replacement, without invalidating the draft already in the editor.
+    return !this.layoutConflict && this.generationActive && this.hasGenerationAccess() && !this.form && !this.choosingSkin
       && this.endpoints.some(field => !this.hiddenKeys.includes(field.key));
   }
 
@@ -536,7 +552,7 @@ export class ImportedLayoutComponent implements OnChanges, OnDestroy {
   }
 
   applyGenerated(request: StudioSession, entries: DraftEntry[]): void {
-    if (!request || this.studio !== request) return;
+    if (!request || this.studio !== request || this.layoutConflict) return;
     this.closeStudio(request);
     this.populateDraft(request.scopeKey, request.endpoints, entries);
   }
@@ -580,14 +596,16 @@ export class ImportedLayoutComponent implements OnChanges, OnDestroy {
   }
 
   private persistLayout(entries: DraftEntry[], skin: OriginalSkin): string | undefined {
+    const recovery = this.editing ? '当前草稿已保留，请核对后重新打开设备。'
+      : '输入仅在当前页保留，重新打开设备前请先复制配置。';
     if (!this.original || !this.sameOwner() || this.loadedRaw === undefined) {
-      return '打开时未能读取本机布局，无法安全保存。当前草稿已保留，请核对后重新打开设备。';
+      return '打开时未能读取本机布局，无法安全保存。' + recovery;
     }
     try {
       const written = storeOriginalDraft(this.storageKey!, this.original, entries, skin, this.loadedRaw,
         { replaceUnavailable: this.editing && this.replacingUnavailableDraft });
       if (written === undefined) {
-        return '其他页面已更改这台设备的布局，未覆盖。当前草稿已保留，请核对后重新打开设备。';
+        return '其他页面已更改这台设备的布局，未覆盖。' + recovery;
       }
       this.loadedRaw = written;
     } catch (error) {
@@ -602,6 +620,56 @@ export class ImportedLayoutComponent implements OnChanges, OnDestroy {
     this.saved = entries;
     this.customized = true;
     return undefined;
+  }
+
+  protected get canManageComponents(): boolean {
+    return !this.destroyed && this.devicePage && !this.allowBlank && !!this.original && !this.shared
+      && !this.layoutConflict && !this.form && !this.studio && !this.choosingSkin && this.canPasteInEditor;
+  }
+
+  async clearComponents(): Promise<void> {
+    if (!this.canManageComponents || !this.cells.length || this.confirmingClear || this.exitConfirmation || !this.exitAlerts) return;
+    const cells = this.cells, session = this.editSession;
+    // Gridster can move an item without replacing the array while the prompt is opening.
+    const geometry = cells.map(item => positions(item.grid));
+    const current = () => this.canManageComponents && !this.exitConfirmation && session === this.editSession
+      && this.cells === cells && cells.length === geometry.length && cells.every(({ grid }, i) => {
+        const p = geometry[i];
+        return p && grid.x === p.x && grid.y === p.y && grid.cols === p.cols && grid.rows === p.rows;
+      });
+    this.confirmingClear = true;
+    try {
+      const alert = await this.exitAlerts.create({
+        header: '清空全部组件？', message: '仅清空当前组件草稿，保留背景。点保存后生效。',
+        buttons: [{ text: '取消', role: 'cancel' }, { text: '清空组件', role: 'clear' }],
+      });
+      if (!current()) { alert.remove(); return; }
+      await alert.present();
+      const result = await alert.onDidDismiss();
+      if (result.role !== 'clear' || !current()) return;
+      const entries = cells.map(({ index, widget }, i) => ({ index, widget: { ...widget, ...geometry[i] } }));
+      this.cells = [];
+      this.clearUndo = { empty: this.cells, entries };
+      this.clearedDraft = true;
+      this.status = '背景已保留，可点左上角撤销清空。保存后生效。';
+    } catch {
+      if (current()) this.status = '未能确认清空，原草稿已保留。';
+    } finally {
+      this.confirmingClear = false;
+      if (!this.destroyed) this.changeDetector?.markForCheck();
+    }
+  }
+
+  // An added component, a pasted layout (even []) or a restore owns a new
+  // array. Never let an old undo overwrite that replacement.
+  protected get canUndoClear(): boolean { return this.clearUndo?.empty === this.cells; }
+
+  undoClear(): void {
+    if (!this.canManageComponents || !this.clearUndo || !this.canUndoClear) return;
+    this.cells = this.clearUndo.entries.map(cell);
+    this.clearUndo = undefined;
+    this.clearedDraft = false;
+    this.status = '已撤销清空。';
   }
 
   restore(): void {
@@ -627,7 +695,36 @@ export class ImportedLayoutComponent implements OnChanges, OnDestroy {
   }
 
   controlErrors(): string[] {
-    return Array.from(new Set(this.cells.map(({widget}) => this.errors.get(widget.key)).filter(Boolean))) as string[];
+    const previous = new Set(Array.from(this.switchTargets?.keys() ?? [], field => field.key));
+    return Array.from(new Set(this.cells.map(({widget}) => {
+      const error = this.errors.get(widget.key);
+      return error && previous.has(widget.key) ? widget.key + ' · 本次：' + error : error;
+    }).filter(Boolean))) as string[];
+  }
+
+  switchNotices(): string[] {
+    if (!this.devicePage || !this.controlEnabled || !this.switchTargets?.size) return [];
+    // Include visible siblings without feedback when resolving duplicate titles.
+    const titles = new Map<DeviceUiEndpoint, string>();
+    const owners = new Map<string, string>();
+    const conflicts = new Set<string>();
+    for (const { widget } of this.cells) {
+      if (widget.type !== 'btn' || Number(widget['mode']) !== 1) continue;
+      const field = this.field(widget);
+      if (!field) continue;
+      const title = String(widget['t0'] || field.key).trim() || field.key;
+      if (owners.has(title) && owners.get(title) !== field.key) conflicts.add(title);
+      owners.set(title, field.key);
+      if (!titles.has(field)) titles.set(field, title);
+    }
+    const notices: string[] = [];
+    for (const [field, title] of titles) {
+      const target = this.switchTargets.get(field);
+      if (!target || this.pending.has(field.key)) continue;
+      const name = conflicts.has(title) ? title + '（' + field.key + '）' : title;
+      notices.push(name + ' · ' + target.label);
+    }
+    return notices;
   }
 
   enabled(w: OriginalWidget, field?: DeviceUiEndpoint): boolean {

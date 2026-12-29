@@ -1,6 +1,6 @@
 import { ChangeDetectionStrategy, Component } from '@angular/core';
 import { Router } from '@angular/router';
-import { IonicModule, NavController, ToastController } from '@ionic/angular';
+import { IonicModule, NavController } from '@ionic/angular';
 import { TranslatePipe, TranslateService } from '@ngx-translate/core';
 import {
   MenuListComponent,
@@ -33,24 +33,12 @@ export class TabToolsComponent {
 
   constructor(
     private navController: NavController,
-    private toastController: ToastController,
     private translate: TranslateService,
     private router: Router
   ) {}
 
   async openTool(tool: MenuListItem): Promise<void> {
-    if (!tool.route) {
-      const toast = await this.toastController.create({
-        message: this.translate.instant('TOOLS.COMING_SOON_MESSAGE', {
-          title: tool.title,
-        }),
-        duration: 1600,
-        position: 'bottom',
-      });
-      await toast.present();
-      return;
-    }
-
+    if (!tool.route) return;
     await navigateToTool(this.router, this.navController, tool.route);
   }
 

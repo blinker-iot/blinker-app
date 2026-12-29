@@ -17,7 +17,8 @@ button { font: inherit; cursor: pointer; touch-action: manipulation; }
 .item-box { display: flex; width: max-content; }
 .item + .item { margin-inline-start: 12px; }
 .item { position: relative; width: 76px; flex: 0 0 76px; padding: 0; border: 2px solid transparent; border-radius: 6px; background: #f4f4f4; overflow: hidden; }
-.item img { width: 72px; height: 88px; object-fit: cover; display: block; }
+// Keep the photo at the top of the original 270/271 × 481 previews visible.
+.item img { width: 72px; height: 128px; object-fit: contain; display: block; }
 .item.selected { border-color: #389bee; }
 .check { display: none; position: absolute; top: 4px; right: 4px; width: 22px; height: 22px; border-radius: 50%; color: #fff; background: #389bee; }
 .selected .check { display: block; }

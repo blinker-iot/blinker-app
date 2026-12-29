@@ -22,6 +22,22 @@ const maxComponentRequestBytes = 32 * 1024;
 
 const interrupted = '已停止等待，保留当前预览。已发出的请求仍可能消耗额度。';
 
+function originalGenerationMessage(error: unknown): string {
+  const failure = error as { httpStatus?: number; status?: number; code?: string; retryAfterSeconds?: number } | undefined;
+  const status = failure?.httpStatus ?? failure?.status;
+  // Only admission throttles carry HTTP 429. A rate limit in the stream
+  // can follow a partial result and must retain the usage warning.
+  if (status === 429 && failure?.code === 'INTERFACE_AI_RATE_LIMIT') {
+    const seconds = failure.retryAfterSeconds;
+    return seconds !== undefined && Number.isInteger(seconds) && seconds >= 1 && seconds <= 60
+      ? `生成请求过于频繁，请在 ${seconds} 秒后再试。` : '生成请求过于频繁，请稍后再试。';
+  }
+  if (status === 413) return '生成请求过大，请缩短描述或减少可见功能。';
+  // INVALID_REQUEST can mean a configured body limit or invalid fields.
+  if (status === 400 && failure?.code === 'INVALID_REQUEST') return '生成请求未通过校验，请检查组件或缩短描述。';
+  return interfaceGenerationErrorMessage(error);
+}
+
 @Component({
   selector: 'app-original-ai-studio',
   standalone: true,
@@ -35,6 +51,9 @@ export class OriginalAiStudioComponent implements OnChanges, OnDestroy {
   @Input() capabilityNames?: readonly CapabilityDisplayMetadata[];
   @Input({ required: true }) scopeKey = '';
   @Input() active = true;
+  // Switching formats keeps the proposal mounted, but only the visible
+  // studio should own a balance request.
+  @Input() previewVisible = true;
   @Input() backgrounded = false;
   @Input() offerApply = false;
   @Input() replacementWarning = '';
@@ -49,6 +68,7 @@ export class OriginalAiStudioComponent implements OnChanges, OnDestroy {
   @Input() deviceName = '';
   @Output() readonly accept = new EventEmitter<DraftEntry[]>();
   @Output() readonly closed = new EventEmitter<void>();
+  @Output() readonly previewChanged = new EventEmitter<void>();
 
   private readonly data = inject(DataService);
   private readonly service = inject(InterfaceGenerationService);
@@ -72,10 +92,12 @@ export class OriginalAiStudioComponent implements OnChanges, OnDestroy {
   confirmingReplacement?: DraftEntry[];
   get entries(): DraftEntry[] { return this.arrangement; }
   set entries(next: DraftEntry[]) {
+    const previous = this.arrangement;
     this.confirmingReplacement = undefined;
     this.arrangement = next;
     this.cells = next.map(cell);
     this.layoutRows = next.reduce((height, { widget }) => Math.max(height, widget.y + widget.rows), 0);
+    if (previous.length && previous !== next) this.previewChanged.emit();
   }
   values = new Map<string, unknown>();
   prompt = '';
@@ -84,7 +106,7 @@ export class OriginalAiStudioComponent implements OnChanges, OnDestroy {
   get renewing(): boolean { return this.active && !!this.paused; }
   get generated(): boolean { return this.entries !== this.basic; }
   get creditScope(): string | undefined {
-    return this.allowAi && this.active ? generationCreditScope(this.data) : undefined;
+    return this.previewVisible && this.allowAi && this.active ? generationCreditScope(this.data) : undefined;
   }
 
   // The local ids assigned to AI are positional. Retire a proposal if a
@@ -198,10 +220,19 @@ export class OriginalAiStudioComponent implements OnChanges, OnDestroy {
 
   cancel(): void {
     if (!this.request) return;
-    this.request.abort();
+    this.interruptGeneration();
+    if (this.creditScope) this.credits?.refresh(true);
+  }
+
+  // A visibility event can arrive before Angular updates the active input.
+  // Retire the request immediately without starting a background credit read.
+  interruptGeneration(): void {
+    const request = this.request;
+    if (!request) return;
     this.request = undefined;
     this.message = interrupted;
-    if (this.creditScope) this.credits?.refresh(true);
+    request.abort();
+    this.cd.markForCheck();
   }
 
   async generate(): Promise<void> {
@@ -223,15 +254,7 @@ export class OriginalAiStudioComponent implements OnChanges, OnDestroy {
       this.entries = originalAiArrangement(this.endpoints, result.tiles, this.capabilityNames);
     } catch (error) {
       if (this.request === controller && this.owner === this.identity()) {
-        const failure = error as { httpStatus?: number; status?: number; code?: string } | undefined;
-        const status = failure?.httpStatus ?? failure?.status;
-        // The gateway uses INVALID_REQUEST both for a configured body limit
-        // and for invalid component fields. Don't assume a particular cause.
-        const message = status === 413 ? '生成请求过大，请缩短描述或减少可见功能。'
-          : status === 400 && failure?.code === 'INVALID_REQUEST'
-            ? '生成请求未通过校验，请检查组件或缩短描述。'
-            : interfaceGenerationErrorMessage(error);
-        this.message = message + (this.generated ? '当前显示上一次生成的布局。' : '');
+        this.message = originalGenerationMessage(error) + (this.generated ? '当前显示上一次生成的布局。' : '');
       }
     } finally {
       if (this.request === controller) {

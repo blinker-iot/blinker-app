@@ -5,7 +5,7 @@ import { ThemeLinkService } from '../../core/services/theme-link';
 import type { NativeOriginalContext, OriginalLayoutContext } from '../imported-layout/original-draft';
 import { SessionLayoutPreviews } from './session-layout-previews';
 import { readDevicePanelMode } from '../device-panel-mode';
-import { formatValue, numericDraft } from './widgets/widget-kit';
+import { formatValue, numericDraft, variantOf } from './widgets/widget-kit';
 import { DeviceConsoleService, cloudConsole, consoleLayout, consoleWriteConflict, installConsole, installedConsoleRevision, canEditConsole } from '../../core/services/device-console.service';
 import { DEVICE_CONSOLE_HOST, DeviceConsoleHost } from '../../core/device-v2/console-host';
 import { CustomPanelFrameComponent } from '../custom-panel/custom-panel-frame.component';
@@ -28,7 +28,9 @@ import {
   OnDestroy,
   OnInit,
   SimpleChanges,
+  TemplateRef,
   ViewChild,
+  ViewContainerRef,
 } from '@angular/core';
 
 import { RouterModule } from '@angular/router';
@@ -39,6 +41,7 @@ import {
   IonButtons,
   IonContent,
   IonHeader,
+  IonModal,
   IonRouterLink,
   IonSpinner,
   IonTitle,
@@ -49,8 +52,9 @@ import { Subscription } from 'rxjs';
 import { LegacyImportService } from '../../core/services/legacy-import.service';
 import { LegacyImportRecord, hasLegacyLayout, legacyImportPath } from '../../core/model/legacy-import.model';
 import { ImportedLayoutComponent } from '../imported-layout/imported-layout';
+import type { SwitchTargetDisplay } from '../imported-layout/original-board';
 import { readOriginalDocument } from '../imported-layout/imported-document';
-import { acceptsOriginalCommand, originalReadings, type ImportedCommand } from '../imported-layout/original-binding';
+import { acceptsOriginalCommand, isPublicDebugText, originalReadings, type ImportedCommand } from '../imported-layout/original-binding';
 import { BlinkerDevice } from '../../core/model/device.model';
 import { capabilityBooleanLabel, capabilityDisplayName } from '../../core/device-v2/display-metadata';
 import { canWriteDeviceEndpoint } from '../../core/device-v2/endpoint-control';
@@ -159,6 +163,7 @@ function emptySnapshot(): DeviceUiSnapshot {
     IonButtons,
     IonContent,
     IonHeader,
+    IonModal,
     IonRouterLink,
     IonSpinner,
     IonTitle,
@@ -175,8 +180,10 @@ function emptySnapshot(): DeviceUiSnapshot {
 })
 
 export class DeviceV2Page implements OnInit, OnChanges, OnDestroy {
+  @ViewChild('headerActions', { static: true }) headerActions?: TemplateRef<unknown>;
   @ViewChild(PanelEditorPage) panelEditor?: PanelEditorPage;
   @ViewChild(ImportedLayoutComponent) originalEditor?: ImportedLayoutComponent;
+  @ViewChild(ImportedLayoutComponent, { read: ViewContainerRef }) private originalHost?: ViewContainerRef;
   @Output() panelEditChanged = new EventEmitter<void>();
   @Output() themePickerRequested = new EventEmitter<void>();
   panelEditSession?: EmbeddedPanelSession;
@@ -235,6 +242,7 @@ export class DeviceV2Page implements OnInit, OnChanges, OnDestroy {
   @Input() get viewActive(): boolean { return this.viewEnabled; }
 
   set viewActive(active: boolean) {
+    if (!active) this.resetOriginalRead();
     if (active && !this.viewEnabled && this.logicalDeviceId && !this.editingOriginal && !this.panelEditSession) {
       // Ionic may retain both pages while AI saves the same source's local edit.
       // A fresh input reference reloads that draft, without any server lookup.
@@ -264,6 +272,7 @@ export class DeviceV2Page implements OnInit, OnChanges, OnDestroy {
   creatingOriginal = false;
   useModern = false;
   editingOriginal = false;
+  protected themeSaveFailed = false;
   protected pendingOriginal?: LegacyImportRecord;
 
   protected onOriginalEditingChange(editing: boolean): void {
@@ -310,6 +319,7 @@ export class DeviceV2Page implements OnInit, OnChanges, OnDestroy {
       || !!this.snapshot.accessInvalidated;
   }
   private restoreOriginalTheme(): void {
+    this.themeSaveFailed = false;
     const record = this.legacyRecord;
     this.savedCanvas = record && !this.hasOriginal && record.logicalDeviceId === this.logicalDeviceId
       && this.host.sessionVersion === this.linkedSession && this.legacyThemes?.hasLinkedCanvas?.(record) ? record : undefined;
@@ -333,23 +343,26 @@ export class DeviceV2Page implements OnInit, OnChanges, OnDestroy {
     if (this.legacyRecord && (this.linkedSession !== this.host.sessionVersion || !this.mayEditLinkedDevice)) return false;
     return this.device.config.canEditConsole !== false && !!this.themeLink?.enabled();
   }
-  selectOriginalTheme(): boolean {
-    return this.chooseTheme('legacy', true);
+  selectOriginalTheme(scope: 'picker' | 'guide' = 'picker'): boolean {
+    return this.chooseTheme('legacy', scope);
   }
   selectModernTheme(syncHome = true): boolean {
     // The outer device picker supplies the exact modern palette itself.
-    return this.chooseTheme('modern', syncHome);
+    return this.chooseTheme('modern', syncHome ? 'picker' : 'palette-applied');
   }
-  private chooseTheme(mode: 'legacy' | 'modern', syncHome: boolean): boolean {
+  private chooseTheme(mode: 'legacy' | 'modern', scope: 'picker' | 'guide' | 'palette-applied'): boolean {
     if (!this.originalThemeAvailable || this.panelEditSession || this.editingOriginal
       || this.historySession !== this.host.sessionVersion) return false;
     const linked = this.canLinkHomeTheme;
-    const saved = linked
-      ? !syncHome || this.themeLink!.selectDevice(mode === 'legacy' ? 'legacy' : this.layoutTheme ?? 'natural')
+    const saved = linked && scope !== 'guide'
+      ? scope === 'palette-applied' || this.themeLink!.selectDevice(mode === 'legacy' ? 'legacy' : this.layoutTheme ?? 'natural')
       : this.legacyRecord ? this.legacyThemes?.save(this.legacyRecord, mode) ?? false
         : this.legacyThemes?.saveNative(this.logicalDeviceId, mode) ?? false;
-    if (linked && !saved) return false;
+    this.themeSaveFailed = !saved && scope === 'picker';
+    // Only the independent first-device guide supports a temporary, unsaved selection.
+    if (!saved && (linked || scope !== 'guide')) return false;
     this.useModern = mode === 'modern';
+    if (this.useModern) this.resetOriginalRead();
     this.creatingOriginal = !this.useModern && !this.hasOriginal;
     this.requestRender();
     return saved;
@@ -371,6 +384,57 @@ export class DeviceV2Page implements OnInit, OnChanges, OnDestroy {
     if (!this.telemetryActive || !this.snapshot.manifestAccepted || this.snapshot.fromCache) return fields;
     return originalReadings(fields, key => this.telemetryFields.get(key)?.value);
   }
+
+  // Only the mode-1 button consumes these projections. Keep the exact State
+  // objects for the command guard, simultaneous text bindings and charts.
+  get originalSwitchTargets(): ReadonlyMap<DeviceUiEndpoint, SwitchTargetDisplay> {
+    const targets = new Map<DeviceUiEndpoint, SwitchTargetDisplay>();
+    if (!this.showOriginal || this.savedCanvasReadOnly || this.legacyRecord?.previewOnly
+      || this.legacyRecord?.snapshot.disabled) return targets;
+    for (const field of this.snapshot.endpoints) {
+      const target = this.switchTarget(field);
+      if (target) targets.set(field, target);
+    }
+    return targets;
+  }
+
+  protected debugOpen = false;
+  // The layout may retain a previous panel across a disconnect or a cached
+  // schema emission. Only a live State observation can enable this readout.
+  private liveDebugState = false;
+
+  protected get debugField(): DeviceUiEndpoint | undefined {
+    const config = this.device.config;
+    if (!this.liveDebugState || !this.connectionReady || this.destroyed || !this.host.authenticated
+      || this.historySession !== this.host.sessionVersion || !this.logicalDeviceId || !this.snapshot.manifestFingerprint
+      || config.mode !== 'bbp2' || config.isShared !== false || config.isPreview || config.disabled
+      || config.hiddenEndpointKeys?.includes('debug') || this.customMode || this.panelEditSession
+      || this.editingOriginal || this.openingOriginal || this.legacyRecord?.previewOnly
+      || this.legacyRecord?.snapshot.disabled || this.savedCanvasReadOnly) return;
+
+    // The keyed map collapses duplicates. Reject ambiguous declarations.
+    const matches = this.snapshot.endpoints.filter(field => field.key === 'debug');
+    const field = matches[0];
+    return matches.length === 1 && field.role === 'property' && field.valueType === 'text'
+      && field.manifestKind === DeviceV2EndpointKind.Property && field.manifestType === DeviceV2ValueType.Text
+      && field.readable === true && field.writable === false ? field : undefined;
+  }
+
+  protected openDebugData(): void {
+    if (!this.debugField) return;
+    this.originalEditor?.closeSettings();
+    // The projected action belongs to this page. Its click doesn't mark
+    // the OnPush layout that owns the menu for a refresh.
+    this.originalHost?.injector.get(ChangeDetectorRef).markForCheck();
+    this.debugOpen = true;
+  }
+
+  protected get debugText(): string {
+    const value = this.debugOpen && this.debugField?.value;
+    if (typeof value !== 'string' || value.length > 4096) return '';
+    return isPublicDebugText(value, this.device.config.hiddenEndpointKeys) ? value : '';
+  }
+
   get canOpenBlankOriginal(): boolean {
     // A previously saved local board must remain reachable before the manifest arrives.
     return this.nativeOriginalAllowed || (this.mayEditLinkedDevice && !!this.legacyRecord && !this.hasOriginal && !hasLegacyLayout(this.legacyRecord));
@@ -411,22 +475,34 @@ export class DeviceV2Page implements OnInit, OnChanges, OnDestroy {
       || scope !== this.controlScope || current !== field || this.pending.has(field.key)
       || this.device.config.hiddenEndpointKeys?.includes(field.key) || !this.allowedEndpoint(field)
       || !acceptsOriginalCommand(widget, field, value)) return;
+    if (widget.type === 'btn' && Number(widget['mode']) === 1) {
+      const target = this.switchTarget(field);
+      if (target && (target.value === undefined || value === target.value)) return;
+    }
     void this.send(field, value, scope);
   }
   readonly legacyPath = legacyImportPath;
   readonly hasLegacyLayout = hasLegacyLayout;
   private originalRead?: symbol;
+  protected originalPreviewRetained = false;
+  private resetOriginalRead(): void {
+    this.originalRead = undefined;
+    this.originalPreviewRetained = false;
+  }
   get refreshingOriginal(): boolean { return !!this.originalRead; }
   async refreshOriginal(): Promise<void> {
-    if (this.refreshingOriginal || !this.legacyImports || !this.showOriginal || !this.legacyRecord?.previewOnly
+    if (!this.viewActive || this.refreshingOriginal || !this.legacyImports || !this.showOriginal || !this.legacyRecord?.previewOnly
       || this.editingOriginal || !this.host.authenticated || this.host.sessionVersion !== this.linkedSession
       || this.destroyed) return;
     const attempt = this.originalRead = Symbol();
+    this.originalPreviewRetained = false;
     try { await this.legacyImports.refreshLinkedLayout(this.logicalDeviceId); }
     catch { /* The inventory stream selects a read-only preview or removes the association. */ }
     finally {
       if (this.originalRead === attempt) {
         this.originalRead = undefined;
+        // A successful inventory read may still resolve to a cached detail.
+        this.originalPreviewRetained = !this.destroyed && !!this.legacyRecord?.previewOnly && this.showOriginal;
         this.requestRender();
       }
     }
@@ -528,6 +604,7 @@ export class DeviceV2Page implements OnInit, OnChanges, OnDestroy {
   private endpointsByKey = new Map<string, DeviceUiEndpoint>();
   private readonly subscriptions = new Subscription();
   private deviceSubscriptions = new Subscription();
+  private feedbackWatch?: Subscription;
 
   constructor(
     private readonly deviceUi: DeviceUiPort,
@@ -671,8 +748,37 @@ export class DeviceV2Page implements OnInit, OnChanges, OnDestroy {
       && this.snapshot.manifestAccepted && !this.snapshot.accessInvalidated;
   }
 
-  get panelCards(): PanelCard[] {
+  // The port owns the association with a command. Even an optional result can
+  // precede the send Promise, so always re-read it rather than latching an ACK.
+  private switchTarget(field: DeviceUiEndpoint) {
+    if (field.role !== 'property' || field.valueType !== 'boolean' || !field.readable || typeof field.value !== 'boolean'
+      || !this.canControl || !this.allowedEndpoint(field) || this.activeTransport !== 'cloud'
+      || !this.host.authenticated || this.historySession !== this.host.sessionVersion || this.customMode
+      || this.editingOriginal || this.panelEditSession || this.device.config.hiddenEndpointKeys?.includes(field.key)
+      || this.endpointsByKey.get(field.key) !== field) return;
+    const feedback = this.deviceUi.commandFeedback?.(this.logicalDeviceId, field.key);
+    if (!feedback) return;
+    const failed = feedback.phase === 'failed';
+    const value = feedback.phase === 'accepted' ? feedback.target
+      : failed ? feedback.actual : feedback.actual ?? feedback.target;
+    const state = value ? '开' : '关';
+    const result = failed ? (value === undefined ? '执行失败，状态未知' : '执行失败，返回' + state)
+      : feedback.phase === 'accepted' ? '已接受，目标' + state : '指令成功，结果' + state;
+    // A rejected or uncertain send can leave the previous command's feedback
+    // in the port, including a later result for that earlier command.
+    const previous = this.fieldErrors.has(field.key);
+    return { value, label: previous ? '此前：' + result : result, failed, previous,
+      accepted: feedback.phase === 'accepted' };
+  }
+
+  private panelSwitchTarget(widget: PageLayoutWidget, field: DeviceUiEndpoint) {
+    if (widget.type !== 'switch' || variantOf(widget) === 'hold') return;
+    return this.switchTarget(field);
+  }
+
+  get panelCards(): (PanelCard & { switchNotice?: string })[] {
     const widgets = this.widgets;
+    const announced = new Set<string>();
     return widgets.flatMap(widget => {
       const field = this.endpoint(widget);
       let error = field ? this.fieldError(field) : '';
@@ -685,14 +791,37 @@ export class DeviceV2Page implements OnInit, OnChanges, OnDestroy {
         if (widget !== owner) error = '';
       }
 
-      const alarmInbox = !!field && this.offersAlarmInbox(field);
-      return field ? [{ widget: { ...widget, title: this.fieldTitle(widget, field) }, field,
+      if (!field) return [];
+      const alarmInbox = this.offersAlarmInbox(field);
+      const target = this.panelSwitchTarget(widget, field);
+      const unknown = !!target && target.value === undefined;
+      const presented = { ...widget, title: this.fieldTitle(widget, field) };
+      let switchNotice: string | undefined;
+      if (target) {
+        // A slide uses the opposite label for its next action. Override only
+        // the visible state, and only on this rendering of the saved widget.
+        const variant = variantOf(widget);
+        presented.options = { ...widget.options, ...(variant === 'toggle'
+          ? { caption: target.label } : target.value ? { onText: target.label } : { offText: target.label }) };
+        if (target.previous && error) error = '本次：' + error;
+        if (target.failed && !target.previous) error = target.label;
+        const hidden = (variant === 'tile' && widget.options?.showState === false)
+          || (variant === 'slide' && widget.options?.showTitle === false);
+        if (hidden && (!target.failed || target.previous) && !announced.has(field.key)) {
+          announced.add(field.key);
+          switchNotice = [presented.title || field.key, target.label + (target.accepted ? '（执行未确认）' : ''),
+            '设备上报' + (field.value ? '开' : '关')].join(' · ');
+        }
+      }
+      const available = !unknown && this.canControl && this.allowedEndpoint(field);
+      return [{ widget: presented, field,
+        ...(switchNotice ? { switchNotice } : {}),
         ...(alarmInbox ? { alarmInbox } : {}),
-        value: this.value(field), extras: this.extras(widget),
+        value: target ? target.value : this.value(field), extras: this.extras(widget),
         history: this.history?.points(field.key),
-        display: this.display(field), draft: this.draft(field), error,
-        disabled: !alarmInbox && !this.readOnly && (this.pending.has(field.key) || !this.canControl || !this.allowedEndpoint(field)),
-        controlScope: this.controlScope, controlAvailable: this.canControl && this.allowedEndpoint(field) }] : [];
+        display: target?.label ?? this.display(field), draft: this.draft(field), error,
+        disabled: !alarmInbox && !this.readOnly && (this.pending.has(field.key) || !available),
+        controlScope: this.controlScope, controlAvailable: available }];
     });
   }
 
@@ -707,7 +836,21 @@ export class DeviceV2Page implements OnInit, OnChanges, OnDestroy {
 
   onPanelAction(action: PanelAction): void {
     if (this.panelEditSession) return;
-    const { field, value } = action;
+    const { field, value, rendered } = action;
+    // The port can publish a new reading or reconnect before the panel repaints.
+    // Never reinterpret the old button in the new session, or queue a second tap.
+    if (rendered) {
+      if (rendered.scope !== this.controlScope) return;
+      if ((action.kind === 'toggle' || action.kind === 'invoke') && this.pending.has(field.key)) return;
+      if (action.kind === 'toggle') {
+        const current = this.endpointsByKey.get(field.key);
+        if (!current) return;
+        const widget = this.widgets.find(w => w.widgetId === action.widgetId && w.endpointKey === current.key);
+        const target = widget && this.panelSwitchTarget(widget, current);
+        const on = target ? target.value : this.value(current) === true;
+        if (on === undefined || rendered.on !== on) return;
+      }
+    }
 
     // A Hold release belongs to the original command lifetime, not just a key
     // which a newly selected device or carrier happens to expose as well.
@@ -716,17 +859,18 @@ export class DeviceV2Page implements OnInit, OnChanges, OnDestroy {
 
     if (!this.allowedEndpoint(field)) return;
 
-    if (action.kind === 'invoke') void this.execute(field);
+    const scope = action.hold?.target.scope ?? rendered?.scope;
+    if (action.kind === 'invoke') void this.execute(field, action.widgetId, scope);
 
-    else if (action.kind === 'commit') void this.commit(field, action.widgetId);
-    else if (action.kind === 'toggle' && typeof value === 'boolean') void this.send(field, value, action.hold?.target.scope, action.widgetId);
-    else if (action.kind === 'range' && typeof value === 'number' && Number.isFinite(value)) void this.send(field, value, undefined, action.widgetId);
+    else if (action.kind === 'commit') void this.commit(field, action.widgetId, scope);
+    else if (action.kind === 'toggle' && typeof value === 'boolean') void this.send(field, value, scope, action.widgetId);
+    else if (action.kind === 'range' && typeof value === 'number' && Number.isFinite(value)) void this.send(field, value, scope, action.widgetId);
     else if (action.kind === 'select' && typeof value === 'string') {
       const current = this.endpointsByKey.get(field.key);
       if (!this.canControl || !current || current.id !== field.id || current.role !== field.role
         || current.valueType !== 'text' || field.valueType !== 'text' || !this.allowedEndpoint(current)
         || !current.choices?.includes(value)) return;
-      void this.send(current, value, undefined, action.widgetId);
+      void this.send(current, value, scope, action.widgetId);
     }
     else if (action.kind === 'draft' && typeof value === 'string') {
       const current = this.endpointsByKey.get(field.key);
@@ -900,11 +1044,11 @@ export class DeviceV2Page implements OnInit, OnChanges, OnDestroy {
       && this.value(current) === current.value ? MATCHED_STATE : error;
   }
 
-  async execute(field: DeviceUiEndpoint): Promise<void> {
-    await this.send(field, field.valueType === 'null' ? null : true);
+  async execute(field: DeviceUiEndpoint, widgetId?: string, scope?: string): Promise<void> {
+    await this.send(field, field.valueType === 'null' ? null : true, scope, widgetId);
   }
 
-  async commit(field: DeviceUiEndpoint, widgetId?: string): Promise<void> {
+  async commit(field: DeviceUiEndpoint, widgetId?: string, scope?: string): Promise<void> {
     const current = this.endpointsByKey.get(field.key);
     if (!this.canControl || !current || current.id !== field.id || current.role !== field.role
       || current.valueType !== field.valueType || !this.allowedEndpoint(current)) return;
@@ -918,7 +1062,7 @@ export class DeviceV2Page implements OnInit, OnChanges, OnDestroy {
       this.setFieldError(field.key, '请选择设备支持的选项');
       return;
     }
-    await this.send(current, value, undefined, widgetId);
+    await this.send(current, value, scope, widgetId);
   }
 
   retry(): void {
@@ -991,7 +1135,8 @@ export class DeviceV2Page implements OnInit, OnChanges, OnDestroy {
   }
 
   private clearOriginal(): void {
-    this.originalRead = undefined;
+    this.resetOriginalRead();
+    this.themeSaveFailed = false;
     this.openingLayout = undefined;
     this.legacyRecord = undefined;
     this.pendingOriginal = undefined;
@@ -1062,22 +1207,24 @@ export class DeviceV2Page implements OnInit, OnChanges, OnDestroy {
     this.useModern = this.legacyThemes?.readNative(nextId) !== 'legacy';
     this.creatingOriginal = !this.useModern;
     if (!nextId) return;
-    if (this.previews && cloudConsole(this.device)) {
-      // A session can end before the pending console GET settles. Token renewal
-      // in the same session is not an account change.
-      this.deviceSubscriptions.add(this.host.sessionChanges?.subscribe(() => {
-        if ((this.previewFallback === 'opening' || this.previewFallback === 'last')
-          && (!this.host.authenticated || this.historySession !== this.host.sessionVersion)) {
-          this.applySnapshot({ ...emptySnapshot(), accessInvalidated: true });
-        }
-      }));
-    }
+    // Token renewal in the same session is not an account change.
+    this.deviceSubscriptions.add(this.host.sessionChanges?.subscribe(() => {
+      if (this.host.authenticated && this.historySession === this.host.sessionVersion) return;
+      this.feedbackWatch?.unsubscribe();
+      this.debugOpen = false;
+      this.requestRender();
+      if (this.previews && cloudConsole(this.device)
+        && (this.previewFallback === 'opening' || this.previewFallback === 'last')) {
+        this.applySnapshot({ ...emptySnapshot(), accessInvalidated: true });
+      }
+    }));
     if (this.host.authenticated && !this.device.config.isShared && this.legacyImports) {
       const session = this.host.sessionVersion;
       this.linkedSession = session;
       this.deviceSubscriptions.add(this.legacyImports.linkedLayout(nextId, summary => {
         // The directory can supply a title but never an editable board.
-        if (session !== this.host.sessionVersion || this.snapshot.accessInvalidated) return;
+        if (!this.host.authenticated || session !== this.host.sessionVersion || this.snapshot.accessInvalidated
+            || summary.logicalDeviceId !== this.logicalDeviceId || this.editingOriginal || this.panelEditSession) return;
         this.openingLayout = { title: summary.snapshot.displayName || this.device.config.customName || '旧设备',
           modern: this.legacyThemes?.read(summary) === 'modern' };
         this.requestRender();
@@ -1107,6 +1254,9 @@ export class DeviceV2Page implements OnInit, OnChanges, OnDestroy {
             this.requestRender();
             return;
           }
+        } else {
+          // Retire the old attempt even if the same preview is later linked again.
+          this.resetOriginalRead();
         }
         this.installLinkedLayout(next);
       }));
@@ -1126,6 +1276,7 @@ export class DeviceV2Page implements OnInit, OnChanges, OnDestroy {
     try {
       this.deviceSubscriptions.add(this.deviceUi.watchConnection(nextId).subscribe(state => {
         if (this.accountState === 'ready' && state !== 'ready') {
+          this.liveDebugState = false;
           this.holdEpoch += 1;
           this.retireCommandRoute();
         }
@@ -1152,6 +1303,7 @@ export class DeviceV2Page implements OnInit, OnChanges, OnDestroy {
             this.holdEpoch += 1;
             this.retireCommandRoute();
             this.activeTransport = carrier;
+            this.observeCommandFeedback();
             this.releaseTelemetry();
             this.refreshTelemetry();
             this.requestRender();
@@ -1161,8 +1313,13 @@ export class DeviceV2Page implements OnInit, OnChanges, OnDestroy {
       ));
 
       this.deviceSubscriptions.add(this.deviceUi.watchState(nextId).subscribe({
-        next: snapshot => this.applySnapshot(snapshot),
+        next: snapshot => {
+          this.liveDebugState = snapshot.stateFresh && !snapshot.fromCache;
+          this.applySnapshot(snapshot);
+          if (!this.liveDebugState) this.requestRender();
+        },
         error: error => {
+          this.liveDebugState = false;
           this.error = this.messageOf(error, '设备状态读取失败');
 
           this.requestRender();
@@ -1677,6 +1834,14 @@ export class DeviceV2Page implements OnInit, OnChanges, OnDestroy {
     }
   }
 
+  private observeCommandFeedback(): void {
+    this.feedbackWatch?.unsubscribe();
+    if (!this.synchronized || this.activeTransport !== 'cloud' || !this.host.authenticated
+      || this.historySession !== this.host.sessionVersion) return;
+    this.feedbackWatch = this.deviceUi.watchCommandFeedback?.(this.logicalDeviceId).subscribe(() => this.requestRender());
+    this.deviceSubscriptions.add(this.feedbackWatch);
+  }
+
   private synchronize(): Promise<void> {
     const logicalDeviceId = this.logicalDeviceId;
 
@@ -1716,6 +1881,8 @@ export class DeviceV2Page implements OnInit, OnChanges, OnDestroy {
       this.holdEpoch += 1;
       this.retireCommandRoute();
       this.synchronized = false;
+      this.feedbackWatch?.unsubscribe();
+      this.liveDebugState = false;
 
       this.requestRender();
     });
@@ -1729,6 +1896,7 @@ export class DeviceV2Page implements OnInit, OnChanges, OnDestroy {
         if (previous && previous !== connection) this.retireCommands(true);
         this.connection = connection;
         this.synchronized = true;
+        this.observeCommandFeedback();
         this.slowConnection = false;
 
         previous?.close();
@@ -1763,6 +1931,10 @@ export class DeviceV2Page implements OnInit, OnChanges, OnDestroy {
   }
 
   private cancelSynchronization(): void {
+    this.feedbackWatch?.unsubscribe();
+    if (this.debugOpen) this.requestRender();
+    this.debugOpen = false;
+    this.liveDebugState = false;
     this.stopWaitingTimer();
     this.slowConnection = false;
     this.storedReadEpoch++;
@@ -1896,7 +2068,8 @@ export class DeviceV2Page implements OnInit, OnChanges, OnDestroy {
     const current = this.endpointsByKey.get(field.key);
     if (this.panelEditSession || controlScope !== undefined && controlScope !== this.controlScope
       || !this.allowedEndpoint(field) || !this.logicalDeviceId || !this.canControl
-      || !current || current.id !== field.id || current.valueType !== field.valueType || current.role !== field.role) {
+      || !current || !this.allowedEndpoint(current) || current.id !== field.id
+      || current.valueType !== field.valueType || current.role !== field.role) {
       queuedTiming?.finish('cancelled', { queueMs: queuedTiming.elapsed() });
       if (queuedTiming) this.commandTimings.delete(queuedTiming);
       return;

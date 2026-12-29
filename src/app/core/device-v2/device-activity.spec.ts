@@ -7,6 +7,11 @@ const page = { logicalDeviceId: id, from: 1000, to: 2000, items: [item], nextCur
   retention: { maxAgeMs: ACTIVITY_MAX_AGE_MS }, timeBasis: 'serverRecordedAt', source: 'broker-command' };
 
 describe('Device activity strict bounded read contract', () => {
+  it('retains the full protocol endpoint key in a command record', () => {
+    const endpointKey = '\uFEFFy';
+    const record = parseActivityPage({ ...page, items: [{ ...item, endpointKey }] }, id, query);
+    expect(record.items[0].endpointKey).toBe(endpointKey);
+  });
   it('defaults to twenty and admits the exact seven-day boundary without coercion', () => {
     expect(ACTIVITY_PAGE_LIMIT).toBe(20); expect(ACTIVITY_MAX_PAGE_LIMIT).toBe(50);
     expect(activityQuery({ from: 0, to: ACTIVITY_MAX_AGE_MS })).toEqual({ from: 0, to: ACTIVITY_MAX_AGE_MS, limit: 20 });

@@ -8,8 +8,10 @@ import { WidgetInputComponent } from '../layouter2/widgets/widget-input/widget-i
 import { WidgetNumberComponent, widgetNumberReading } from '../layouter2/widgets/widget-number/widget-number';
 import { WidgetRangeComponent } from '../layouter2/widgets/widget-range/widget-range';
 import { WidgetTextComponent } from '../layouter2/widgets/widget-text/widget-text';
-import { originalSkin, type OriginalWidget } from './imported-document';
+import { isOriginalImagePath, originalSkin, type OriginalWidget } from './imported-document';
 import type { DeviceUiEndpoint } from '../../core/device-v2/device-ui.port';
+import { deviceUiRange } from '../../core/device-v2/endpoint-control';
+import { quantize } from '../v2/widgets/widget-kit';
 import { acceptsOriginalCommand } from './original-binding';
 import { adjacentValue, originalRange } from './original-range';
 import { defaultColor, numeric, rgb, seriesColors, textSize, displayWidgetValue as widgetValue } from './original-widget-values';
@@ -186,8 +188,9 @@ export class OriginalTileComponent implements DoCheck, OnDestroy {
     const field = this.endpoint;
     if (field) inputs.push(field.id, field.key, field.role, field.valueType, field.manifestKind, field.manifestType,
       field.minimum, field.maximum, field.step, field.unit, field.readable, field.writable);
-    const image = w?.type === 'img' ? imageSource(w, this.value) : '';
-    if (w?.type === 'img') inputs.push(image);
+    const still = w?.type === 'vid' ? Object.getOwnPropertyDescriptor(w, 'url')?.value : undefined;
+    const image = w?.type === 'img' ? imageSource(w, this.value) : isOriginalImagePath(still) ? still : '';
+    if (w?.type === 'img' || w?.type === 'vid') inputs.push(image);
     if (w?.type === 'col' && Array.isArray(this.value)) inputs.push(...this.value.slice(0, 4));
     if (w?.type === 'cha' && Array.isArray(w['series'])) {
       for (const s of w['series'].slice(0, 16)) inputs.push(s?.key, s?.label, s?.color);
@@ -323,9 +326,15 @@ export class OriginalTileComponent implements DoCheck, OnDestroy {
     this.motion.reset();
   }
 
-  press(): void {
+  beginSwitch(event: PointerEvent): void {
+    const face = event.currentTarget as HTMLElement;
+    const track = this.toggle && face.parentElement?.querySelector('.toggle-box');
+    this.motion.preview(event, track ? track.getBoundingClientRect().width / 60 : 1);
+  }
+
+  press(event: MouseEvent): void {
     if (!this.enabled || this.awaiting || this.type !== 'btn') return;
-    if (!this.motion.allowClick()) return;
+    if (!this.motion.allowClick(event)) return;
     this.tileCommand.emit(this.toggle ? !this.on : null);
   }
 
@@ -357,8 +366,32 @@ export class OriginalTileComponent implements DoCheck, OnDestroy {
   }
 
   adjust(direction: 1 | -1): void {
-    const next = adjacentValue(Number(this.display.val), this.min, this.step, direction);
+    const next = adjacentValue(this.adjustmentStart(), this.min, this.step, direction);
     this.changeRange(next, true);
+  }
+
+  private adjustmentStart(): number {
+    const current = Number(this.display.val);
+    const field = this.endpoint;
+    if (!this.enabled || this.awaiting || this.binding.draft !== undefined
+      || field?.manifestType !== 3 || field.valueType !== 'number' || field.key !== this.widget.key
+      || current !== this.value || current !== field.value || !Number.isFinite(current)
+      || Math.fround(current) !== current) return current;
+
+    // A coarser imported step can hide multiple device ticks with the same
+    // Float32 encoding. Prove uniqueness on the live grid first.
+    const range = deviceUiRange(field);
+    if (!range || current < range.minimum || current > range.maximum) return current;
+    const { minimum, maximum, step } = range;
+    const candidate = quantize(current, minimum, maximum, step);
+    if (candidate === undefined || Math.fround(candidate) !== current) return current;
+    for (const adjacent of [candidate - step, candidate + step]) {
+      if (adjacent === candidate) return current;
+      const neighbour = quantize(adjacent, minimum, maximum, step);
+      if (neighbour === undefined || neighbour !== candidate && Math.fround(neighbour) === current) return current;
+    }
+    // Real off-grid samples still move to the next tick in the requested direction.
+    return quantize(candidate, this.min, this.max, this.step) === candidate ? candidate : current;
   }
 
   enterNumber(input: HTMLInputElement): void {

@@ -8,6 +8,7 @@ import { DataService } from './data.service';
 import { DeviceRegistrationDirectoryService } from './device-registration-directory.service';
 import { DeviceblockListComponent } from '../../home/components/deviceblock-list/deviceblock-list';
 import { API } from '../../configs/api.config';
+import { GatewayHttpError } from '../model/response.model';
 import { bleControllerCredentialChanges, CapacitorBleControllerCredentialStore } from '../device-v2/ble-direct/credential-store';
 import { BleDirectCrypto } from '../device-v2/ble-direct/crypto';
 import { base64UrlEncode } from '../device-v2/ble-direct/wire';
@@ -291,6 +292,8 @@ describe('foreground Android lab registration directory', () => {
       cardEditor: { active: () => true, begin, editing, isEditingView: () => true, order: (_: unknown, order: string[]) => order },
     });
     expect(view.deviceDataList).toEqual([cloud]);
+    view.onContextMenu(ble, { preventDefault() {} }, h.data.device.dict[ble]);
+    expect(begin).not.toHaveBeenCalled();
     const route = view.registeredBle(cloud), event = { stopPropagation: vi.fn() };
     view.openRegisteredBle(route, event);
     expect(navigate).toHaveBeenCalledExactlyOnceWith(['/device', ble]);
@@ -301,7 +304,7 @@ describe('foreground Android lab registration directory', () => {
     expect(view.deviceDataList).toEqual(ids);
     expect(view.registeredBle(cloud)).toBeUndefined();
     h.data.device.dict[ble].config.isShared = false;
-    view.onContextMenu(cloud, { preventDefault() {} });
+    view.onContextMenu(cloud, { preventDefault() {} }, h.data.device.dict[cloud]);
     expect(begin).toHaveBeenCalledWith(undefined, ids, cloud);
     editing.mockReturnValue(true);
     expect(view.deviceDataList).toEqual(ids);
@@ -500,6 +503,62 @@ describe('foreground Android lab registration directory', () => {
       } finally { h.directory.ngOnDestroy(); }
     });
 
+  it.each([ble, cloud])('keeps a separate verified pair when the gateway no longer sees %s', async missing => {
+    const h = fixture();
+    const otherBle = 'ble_' + base64UrlEncode(new Uint8Array(16).fill(3));
+    const otherCloud = 'device_22222222-2222-4222-8222-222222222222';
+    const list = [...ids, otherBle, otherCloud];
+    const rows = list.map(id => {
+      const wifi = id === cloud || id === otherCloud;
+      return { logicalDeviceId: id, name: id, tenantId: 'same', state: 'active',
+        deviceType: wifi ? 'diy' : 'ble', cloudEnabled: wifi, gatewayRouted: false,
+        cloudReachable: false, cloudLastSeenAt: null };
+    });
+    let absent = false;
+    h.get.mockImplementation(url => {
+      const id = url.split('/').at(-2)!;
+      if (absent && id === missing) return throwError(() => new GatewayHttpError({
+        httpStatus: 404, code: 'NOT_FOUND', message: 'Device access request failed',
+      }));
+      return of(response(id, ids.includes(id) ? {} : {
+        rootBindingId: base64UrlEncode(new Uint8Array(16).fill(4)), materialOwnerLogicalDeviceId: otherCloud,
+        sourceLogicalDeviceId: otherCloud, targetLogicalDeviceId: otherBle,
+        sourceProduct: 'cloud', targetProduct: 'ble_direct',
+      }));
+    });
+    try {
+      h.data.loadGatewayData({ id: 'owner' } as any, rows as any);
+      await h.refresh();
+      expect(h.directory.project(list)).toEqual([cloud, otherCloud]);
+      const old = h.directory.alternate(otherCloud);
+      // Another phone removed one registration after this inventory was read.
+      absent = true;
+      h.get.mockClear();
+      await h.refresh();
+      expect(h.directory.alternate(cloud)).toBeUndefined();
+      expect(h.directory.project(list)).toEqual([...ids, otherCloud]);
+      expect(h.directory.alternate(otherCloud)?.ble).toBe(otherBle);
+      expect(h.directory.alternate(otherCloud)).not.toBe(old);
+      expect(h.data.device.list).toEqual(list);
+      expect(h.get.mock.calls.filter(([url]) => url === API.DEVICE_V2.REGISTRATION_BINDING(missing))).toHaveLength(1);
+    } finally { h.directory.ngOnDestroy(); }
+  });
+
+  it.each([{ code: 'HTTP_404' }, { code: 'NOT_FOUND', retryAfterSeconds: 10 }])(
+    'stops discovery on a route 404 or a gateway backoff (%o)', async failure => {
+      const h = fixture(), other = 'device_33333333-3333-4333-8333-333333333333';
+      h.data.device.list.push(other);
+      h.data.device.dict[other] = { ...card(other), cloudEnabled: true };
+      h.get.mockReturnValueOnce(throwError(() => new GatewayHttpError({
+        httpStatus: 404, message: 'Not Found', ...failure,
+      })));
+      try {
+        await h.refresh();
+        expect(h.get).toHaveBeenCalledTimes(1);
+        expect(h.directory.alternate(cloud)).toBeUndefined();
+      } finally { h.directory.ngOnDestroy(); }
+    });
+
   it.each([401, 403, 404, 429, 503])('stops an unsupported or rejected directory read (%i) and retires the previous pair', async httpStatus => {
     const h = fixture();
     const other = 'device_33333333-3333-4333-8333-333333333333';
@@ -548,6 +607,45 @@ describe('foreground Android lab registration directory', () => {
     await pending;
     expect(h.directory.project(ids)).toEqual(ids);
     h.directory.ngOnDestroy();
+  });
+
+  it('requires fresh two-sided evidence after a committed account replacement and a late old read', async () => {
+    const h = fixture();
+    const oldRead = new Subject<ReturnType<typeof response>>();
+    const currentBle = new Subject<ReturnType<typeof response>>();
+    const currentCloud = new Subject<ReturnType<typeof response>>();
+    h.get.mockImplementation(() => oldRead);
+    const pending = h.refresh();
+    try {
+      const oldRequests = h.get.mock.calls.length;
+      expect(oldRequests).toBeGreaterThan(0);
+      expect(await h.data.setAuthData({ uuid: 'replacement-owner', accessToken: 'replacement-access',
+        refreshToken: 'replacement-refresh', tokenType: 'Bearer' })).toBe(true);
+      expect(h.data.isAuthCommitted).toBe(true);
+      oldRead.next(response(ble));
+      await pending;
+      expect(h.directory.project(ids)).toEqual(ids);
+      expect(h.directory.alternate(cloud)).toBeUndefined();
+      expect(h.get).toHaveBeenCalledTimes(oldRequests);
+
+      h.data.loadGatewayData({ id: 'replacement-owner' } as any, ids.map(id => ({ logicalDeviceId: id,
+        tenantId: 'same', state: 'active', name: id, cloudEnabled: id === cloud })) as any);
+      h.get.mockImplementation(url => url.includes(cloud) ? currentCloud : currentBle);
+      const refreshed = h.refresh();
+      currentBle.next(response(ble, { bindingRevision: 2 }));
+      await vi.waitFor(() => expect(h.get).toHaveBeenCalledTimes(oldRequests + 2));
+      expect(h.directory.project(ids)).toEqual(ids);
+      expect(h.directory.alternate(cloud)).toBeUndefined();
+      currentCloud.next(response(cloud, { bindingRevision: 2 }));
+      await refreshed;
+      expect(h.directory.project(ids)).toEqual([cloud]);
+      expect(h.directory.alternate(cloud)?.ble).toBe(ble);
+      expect(h.data.auth?.uuid).toBe('replacement-owner');
+    } finally {
+      h.directory.ngOnDestroy();
+      oldRead.complete(); currentBle.complete(); currentCloud.complete();
+      await pending;
+    }
   });
 
   it('fails closed for foreign response fields or a hung endpoint', async () => {

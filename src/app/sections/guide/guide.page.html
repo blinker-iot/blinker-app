@@ -1,9 +1,9 @@
 <ion-header>
   <ion-toolbar>
     <ion-buttons slot="start">
-      <ion-back-button [defaultHref]="backHref" text=""></ion-back-button>
+      <ion-back-button defaultHref="/home/device" text=""></ion-back-button>
     </ion-buttons>
-    <ion-title>{{ titleKey | translate }}</ion-title>
+    <ion-title>{{ 'DEVICE_GUIDE.TITLE' | translate }}</ion-title>
   </ion-toolbar>
 </ion-header>
 
@@ -11,7 +11,7 @@
   <main>
     <section class="methods-section" aria-labelledby="methods-heading">
       <h2 id="methods-heading" class="section-label">
-        {{ sectionTitleKey | translate }}
+        {{ 'DEVICE_GUIDE.SECTION_TITLE' | translate }}
       </h2>
 
       <app-menu-list appearance="settings" [items]="methodItems" [detailed]="true"

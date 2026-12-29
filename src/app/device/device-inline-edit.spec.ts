@@ -5,7 +5,9 @@ import type { LegacyBinding, LegacyPanel } from '../core/device-v2/legacy-panel'
 import type { BlinkerDevice } from '../core/model/device.model';
 import type { DataService } from '../core/services/data.service';
 import { rememberNewDevice } from '../core/services/first-device-guide';
-import { homeCardStyle } from '../core/services/home-card-style';
+import { homeCardStyle, saveHomeCardStyle } from '../core/services/home-card-style';
+import { LegacyDeviceThemeService } from '../core/services/legacy-device-theme.service';
+import { ThemeLinkService } from '../core/services/theme-link';
 import type { DevicePanelRecord } from '../core/services/device-panel.service';
 import type { DeviceV2PageLayoutRecord } from '../core/services/device-v2-page-layout.service';
 import type { PanelEditorPage } from '../sections/device/panel-editor/panel-editor.page';
@@ -15,6 +17,7 @@ import { DeviceV2Page } from './v2/device-v2.page';
 
 interface V2SeedOwner {
   logicalDeviceId: string;
+  historySession: number;
   consoleRevision?: number;
   consoleSession?: number;
   consoleDevice?: BlinkerDevice;
@@ -55,6 +58,7 @@ describe('device detail inline editing ownership', () => {
     page.device = device; page.snapshot = snapshot;
     const owner = page as unknown as V2SeedOwner;
     owner.logicalDeviceId = id;
+    owner.historySession = host.sessionVersion;
     // Match loadLayout's successful cloud read. Console CAS revision and
     // layout revision are distinct, and the read belongs to this host/device.
     owner.consoleRevision = 100;
@@ -140,6 +144,33 @@ describe('device detail inline editing ownership', () => {
     expect(f.page.panelEditSession).toBeUndefined();
     expect(homeCardStyle()).toBe(before);
     expect(f.port.sendCommand).not.toHaveBeenCalled();
+  });
+
+  it.each([false, true])('keeps a guide-only 2.0 choice on this device with global linking enabled (existing palette: %s)', async active => {
+    const before = homeCardStyle();
+    cleanup.push(() => { saveHomeCardStyle(before); });
+    saveHomeCardStyle('modern');
+    const f = newOwnerHarness();
+    const data = f.source as unknown as DataService;
+    const themeLink = new ThemeLinkService(data, { get: () => ({ theme: 'light' }) } as never);
+    const legacyThemes = new LegacyDeviceThemeService(data);
+    Object.assign(f.page, { legacyThemes, themeLink });
+    Object.assign(f.shell, { themeLink });
+    if (active) expect(themeLink.selectDevice('natural')).toBe(true);
+    await Promise.resolve();
+    expect(f.shell.linksHomeTheme).toBe(true);
+    expect(f.shell.showGuide).toBe(true);
+    f.shell.finishGuide({ panel: 'legacy', edit: false });
+    expect(f.shell.originalThemeSelected).toBe(true);
+    expect(homeCardStyle()).toBe('modern');
+    expect(themeLink.enabled()).toBe(true);
+    expect(themeLink.deviceDefault()).toBe(active ? 'natural' : undefined);
+    const reopened = new LegacyDeviceThemeService(data);
+    expect(reopened.readNative(f.id)).toBe('legacy');
+    expect(reopened.readNative('another-device')).toBe('modern');
+    expect(f.port.sendCommand).not.toHaveBeenCalled();
+    expect(themeLink.selectDevice('natural')).toBe(true);
+    expect(reopened.readNative(f.id)).toBe('modern');
   });
 
   it('materializes the legacy view before entering it in the same turn as the theme change', async () => {

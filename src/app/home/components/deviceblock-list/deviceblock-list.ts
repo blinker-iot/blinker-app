@@ -305,8 +305,16 @@ export class DeviceblockListComponent implements AfterViewInit, OnDestroy {
       && this.router.url.split(/[?#]/, 1)[0] === '/home/device';
   }
 
-  control(deviceId: string, intent: HomeCardControlIntent): void {
-    if (!this.classicHome && this.controlsEnabled && Date.now() >= this.suppressNavigationUntil) void this.cardControls.control(deviceId, intent);
+  // A folded BLE card still exists in the dictionary. A replacement account
+  // can also own the same ID before Angular refreshes the tracked row.
+  private currentCard(deviceId: string, renderedDevice: object): boolean {
+    return !!renderedDevice && this.deviceDataDict[deviceId] === renderedDevice
+      && !this.navigation && this.deviceDataList.includes(deviceId);
+  }
+
+  control(deviceId: string, intent: HomeCardControlIntent, renderedDevice: object): void {
+    if (!this.classicHome && this.controlsEnabled && Date.now() >= this.suppressNavigationUntil
+      && this.currentCard(deviceId, renderedDevice)) void this.cardControls.control(deviceId, intent);
   }
 
   controlInteraction(active: boolean): void {
@@ -315,13 +323,17 @@ export class DeviceblockListComponent implements AfterViewInit, OnDestroy {
     this.syncInteraction();
   }
 
-  onCardClick(deviceId: string, event: Event): void {
-    if (this.editing) { event.stopPropagation(); this.configureCard(deviceId); return; }
+  onCardClick(deviceId: string, event: Event, renderedDevice: object): void {
+    if (this.editing) {
+      event.stopPropagation();
+      if (this.currentCard(deviceId, renderedDevice)) this.configureCard(deviceId);
+      return;
+    }
     // Native buttons emit their own click on Enter; the card's keyboard link
     // must not navigate first or turn a disabled control into navigation.
     if ((event.target as Element | null)?.closest('button, a, input, select, textarea')) return;
-    if (Date.now() < this.suppressNavigationUntil) return;
-    if (!this.deviceDataDict[deviceId]) return;
+    if (!this.controlsEnabled || Date.now() < this.suppressNavigationUntil
+      || !this.currentCard(deviceId, renderedDevice)) return;
 
     void this.router.navigate(getDeviceRoute(deviceId));
   }
@@ -332,7 +344,7 @@ export class DeviceblockListComponent implements AfterViewInit, OnDestroy {
     else this.cardEditor.openSettings(deviceId, key);
   }
 
-  onPress(deviceId: string, event: PointerEvent): void {
+  onPress(deviceId: string, event: PointerEvent, renderedDevice: object): void {
     this.cancelPress();
     if (this.editing || !this.appActive || !this.cardEditor.active()
       || event.isPrimary === false || event.button > 0
@@ -341,6 +353,9 @@ export class DeviceblockListComponent implements AfterViewInit, OnDestroy {
     const timer = setTimeout(() => {
       this.press = undefined;
       if (epoch !== this.dataService.sessionEpoch || account !== this.dataService.auth?.uuid || authority !== API.BASE_URL) return;
+      // Editing deliberately unfolds all cards. Verify the pressed row in the
+      // current projection before exposing that unprojected edit list.
+      if (!this.controlsEnabled || !this.currentCard(deviceId, renderedDevice)) return;
       if (this.cardEditor.begin(this.roomName, this.unprojectedList, deviceId)) {
         this.suppressEditorClickUntil = Date.now() + 350;
         this.suppressNavigationUntil = Number.POSITIVE_INFINITY;
@@ -361,10 +376,12 @@ export class DeviceblockListComponent implements AfterViewInit, OnDestroy {
     this.press = undefined;
   }
 
-  onContextMenu(deviceId: string, event: Event): void {
+  onContextMenu(deviceId: string, event: Event, renderedDevice: object): void {
     event.preventDefault();
     this.cancelPress();
-    if (this.appActive && this.cardEditor.active()) this.cardEditor.begin(this.roomName, this.unprojectedList, deviceId);
+    if ((this.controlsEnabled || this.interactiveEditor) && this.currentCard(deviceId, renderedDevice)) {
+      this.cardEditor.begin(this.roomName, this.unprojectedList, deviceId);
+    }
   }
 
   moveDevice(deviceId: string, delta: number, event: Event): void {

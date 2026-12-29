@@ -184,6 +184,21 @@ describe('normal discovery cancellation', () => {
     expect(page.isScanning).toBe(true);
     expect(plugin.startBleScan).toHaveBeenCalledTimes(2);
   });
+  it('maps permission revoked at native scan start after the permission request succeeded', async () => {
+    const { page, errors } = await fixture();
+    plugin.startBleScan.mockRejectedValueOnce(Object.assign(Error('native rejection'), { code: 'BLE_SCAN_PERMISSION' }));
+    await page.startBleScan();
+    expect(plugin.requestPermissions).toHaveBeenCalledOnce();
+    expect(plugin.startBleScan).toHaveBeenCalledOnce();
+    expect(errors).toHaveBeenCalledExactlyOnceWith(expect.stringContaining('权限'));
+    expect(page.phase).toBe('error');
+    expect(page.statusMessage).not.toMatch(/BLE_SCAN_PERMISSION|native rejection|重新打开 App/);
+    expect(page.scanFeedback.events.at(-1)).toMatchObject({ phase: 'native-start', outcome: 'failure', code: 'BLE_SCAN_PERMISSION' });
+    expect(page.nativeRestartRequired).toBe(false);
+    expect(page.canOperate).toBe(true);
+    expect(page.scanRetrySeconds).toBe(0);
+  });
+
   it('still fences an explicit close failure even if the rejected start message says cancelled', async () => {
     const { page, errors } = await fixture();
     plugin.startBleScan.mockRejectedValueOnce(Object.assign(Error('BLE_SCAN_CANCELLED'), { code: 'BLE_SCAN_CLOSE_FAILED' }));

@@ -312,7 +312,8 @@ describe('UI36 message production template preserves list, detail and session bo
     const known = message(), future = message({ id: 'ui36-future', category: 'future', unread: false, readAt: 100 });
     const f = await renderMessages(service => {
       service.items = [known, future]; service.errorMessage = 'LOCAL_FIXTURE_刷新失败';
-      service.unreadTotal = 1; service.summary.categories['device_sharing'] = 1;
+      Object.assign(service, { hasUnreadSummary: true, unreadTotal: 1 });
+      service.summary = { total: 1, categories: { device_sharing: 1 }, beforeCursor: known.id };
     });
     expect(f.element.querySelectorAll('.message-item')).toHaveLength(2);
     expect(f.element.querySelectorAll('.message-open')[0].getAttribute('aria-label')).toContain('未读');

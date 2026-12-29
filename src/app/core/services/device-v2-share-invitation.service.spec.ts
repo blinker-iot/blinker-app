@@ -11,7 +11,7 @@ const previewFixture = {
 describe('one share invitation flow', () => {
   function fixture(loggedIn = true) {
     const data: any = { auth: loggedIn ? { uuid: 'reader' } : null, sessionEpoch: 1,
-      isAuthCommitted: true, authDataChanged: new Subject<void>() };
+      isAuthCommitted: true, authDataChanged: new Subject<void>(), authCommitCompleted: new Subject<number>() };
     const api = { previewInvitation: vi.fn().mockResolvedValue(previewFixture), acceptInvitation: vi.fn(), declineInvitation: vi.fn() };
     const flow = new DeviceV2ShareInvitationService(data, api as any);
     const changeAccount = (id: string | null) => {
@@ -56,6 +56,44 @@ describe('one share invitation flow', () => {
     expect(f.api.acceptInvitation).not.toHaveBeenCalled();
   });
 
+  it.each(['DEVICE_V2_SHARE_OWNER_CANNOT_ACCEPT', 'DEVICE_V2_DEVICE_NOT_FOUND'])(
+    'allows a different native link after a terminal preview error %s in the same session', async code => {
+      const f = fixture(), original = 'diandeng://share/' + 'A'.repeat(43);
+      const abandon = f.flow.preparePastedInvitation(original, 'native')!;
+      f.api.previewInvitation.mockRejectedValueOnce({ code });
+      await f.flow.refresh();
+      expect(f.flow.state().phase).toBe('error');
+      expect(f.flow.preparePastedInvitation(original, 'native')).toBeUndefined();
+      expect(f.flow.preparePastedInvitation(replacementLink, 'home')).toBeUndefined();
+      expect(f.flow.preparePastedInvitation(replacementLink, 'manual')).toBeUndefined();
+      expect(f.flow.preparePastedInvitation(replacementLink, 'native')).toBeTypeOf('function');
+      abandon();
+      await f.flow.refresh();
+      expect(f.api.previewInvitation).toHaveBeenCalledTimes(2);
+      expect(f.api.previewInvitation).toHaveBeenLastCalledWith(replacementCode);
+      expect(f.flow.state().phase).toBe('preview');
+      expect(f.api.acceptInvitation).not.toHaveBeenCalled();
+      expect(f.api.declineInvitation).not.toHaveBeenCalled();
+      f.changeAccount('other');
+      expect(f.flow.hasPending).toBe(false);
+    },
+  );
+
+  it.each(['accept', 'decline'] as const)('keeps the original invitation for recheck when %s fails after preview', async action => {
+    const f = fixture(), id = 'A'.repeat(22);
+    f.api.previewInvitation.mockResolvedValue({ ...previewFixture, invitationId: id, targeted: true });
+    f.flow.stageDirected(id); await tick();
+    const decision = action === 'accept' ? f.api.acceptInvitation : f.api.declineInvitation;
+    decision.mockRejectedValueOnce({ code: 'DEVICE_V2_DEVICE_NOT_FOUND' });
+    await f.flow[action]();
+    expect(f.flow.state().phase).toBe('error');
+    expect(f.flow.preparePastedInvitation(replacementLink, 'native')).toBeUndefined();
+    await f.flow.refresh();
+    expect(f.api.previewInvitation).toHaveBeenCalledTimes(2);
+    expect(f.api.previewInvitation).toHaveBeenLastCalledWith({ invitationId: id });
+    expect(decision).toHaveBeenCalledOnce();
+  });
+
   it('protects an outstanding preview, a retryable error and a valid preview from another native link', async () => {
     const f = fixture(), code = 'A'.repeat(43);
     f.api.previewInvitation.mockRejectedValueOnce(new Error('offline'));
@@ -66,14 +104,18 @@ describe('one share invitation flow', () => {
     expect(f.flow.state().phase).toBe('error');
     expect(f.flow.preparePastedInvitation(replacementLink, 'native')).toBeUndefined();
     await f.flow.refresh();
+    expect(f.api.previewInvitation).toHaveBeenCalledTimes(2);
+    expect(f.api.previewInvitation).toHaveBeenLastCalledWith(code);
     expect(f.flow.state().phase).toBe('preview');
     expect(f.flow.preparePastedInvitation(replacementLink, 'native')).toBeUndefined();
     expect(f.flow.code).toBe(code);
   });
 
-  it.each(['expired', 'cancelled'])('does not replace a stale %s invitation during a session change', async kind => {
+  it.each(['expired', 'cancelled', 'owner', 'missing-device'])('does not replace a stale %s invitation during a session change', async kind => {
     const f = fixture(), code = 'A'.repeat(43);
     if (kind === 'expired') f.api.previewInvitation.mockResolvedValueOnce({ ...previewFixture, expiresAt: 1 });
+    else if (kind === 'owner') f.api.previewInvitation.mockRejectedValueOnce({ code: 'DEVICE_V2_SHARE_OWNER_CANNOT_ACCEPT' });
+    else if (kind === 'missing-device') f.api.previewInvitation.mockRejectedValueOnce({ code: 'DEVICE_V2_DEVICE_NOT_FOUND' });
     else f.api.previewInvitation.mockRejectedValueOnce({ code: 'DEVICE_V2_SHARE_INVITATION_EXPIRED' });
     f.flow.stage(code); await tick();
     f.data.isAuthCommitted = false;
@@ -114,9 +156,9 @@ describe('one share invitation flow', () => {
     expect(f.api.previewInvitation).toHaveBeenCalledOnce();
   });
 
-  it.each(['accept', 'decline'] as const)('retains one in-flight %s and its result through in-session renewals', async action => {
+  async function directedPreview() {
     const data = new DataService();
-    vi.spyOn(data as any, 'persistAuthData').mockResolvedValue(undefined);
+    const write = vi.spyOn(data as any, 'persistAuthData').mockResolvedValue(undefined);
     const pair = (n: number) => ({ accessToken: 'test-a-' + n, refreshToken: 'test-r-' + n, tokenType: 'Bearer' });
     data.auth = { ...pair(1), uuid: 'reader' };
     const id = 'A'.repeat(22);
@@ -124,6 +166,51 @@ describe('one share invitation flow', () => {
       acceptInvitation: vi.fn(), declineInvitation: vi.fn() };
     const flow = new DeviceV2ShareInvitationService(data, api as any);
     flow.stageDirected(id); await tick();
+    return { data, write, pair, id, api, flow };
+  }
+
+  it.each([
+    { action: 'accept', commit: true }, { action: 'accept', commit: false },
+    { action: 'decline', commit: true }, { action: 'decline', commit: false },
+  ] as const)('requires a new $action click after a pending token write (commit=$commit)', async ({ action, commit }) => {
+    const { data, write, pair, id, api, flow } = await directedPreview();
+    expect(flow.state().phase).toBe('preview');
+    let finish!: () => void;
+    write.mockImplementationOnce(() => new Promise<void>((resolve, reject) => {
+      finish = () => commit ? resolve() : reject(new Error('storage'));
+    }));
+    const rotating = data.replaceAuthData(pair(1), pair(2));
+    expect(data.isAuthCommitted).toBe(false);
+    await flow[action]();
+    await flow[action]();
+    expect(flow.state().phase).toBe('loading');
+    expect(flow.hasPending).toBe(true);
+    expect(api.previewInvitation).toHaveBeenCalledOnce();
+    expect(api.acceptInvitation).not.toHaveBeenCalled();
+    expect(api.declineInvitation).not.toHaveBeenCalled();
+
+    finish();
+    if (commit) await expect(rotating).resolves.toBe(true);
+    else await expect(rotating).rejects.toThrow('storage');
+    await tick();
+    expect(data.isAuthCommitted).toBe(true);
+    expect(api.previewInvitation).toHaveBeenCalledTimes(2);
+    expect(api.previewInvitation).toHaveBeenLastCalledWith({ invitationId: id });
+    expect(flow.state().phase).toBe('preview');
+    expect(api.acceptInvitation).not.toHaveBeenCalled();
+    expect(api.declineInvitation).not.toHaveBeenCalled();
+
+    api.acceptInvitation.mockResolvedValue({ logicalDeviceId: 'device-one', share: { state: 'active' } });
+    api.declineInvitation.mockResolvedValue({ state: 'declined' });
+    await flow[action]();
+    expect(api.acceptInvitation).toHaveBeenCalledTimes(action === 'accept' ? 1 : 0);
+    expect(api.declineInvitation).toHaveBeenCalledTimes(action === 'decline' ? 1 : 0);
+    expect(flow.state().phase).toBe(action === 'accept' ? 'accepted' : 'declined');
+    expect(flow.hasPending).toBe(false);
+  });
+
+  it.each(['accept', 'decline'] as const)('retains one in-flight %s and its result through in-session renewals', async action => {
+    const { data, pair, api, flow } = await directedPreview();
     let finish!: (value: unknown) => void;
     const call = action === 'accept' ? api.acceptInvitation : api.declineInvitation;
     call.mockReturnValue(new Promise(done => { finish = done; }));
@@ -165,6 +252,8 @@ describe('one share invitation flow', () => {
     expect(f.api.previewInvitation).not.toHaveBeenCalled();
     f.data.isAuthCommitted = false;
     f.changeAccount('reader'); await tick();
+    await f.flow.refresh();
+    expect(f.flow.hasPending).toBe(true);
     expect(f.api.previewInvitation).not.toHaveBeenCalled();
     f.data.isAuthCommitted = true;
     await f.flow.refresh();
@@ -177,6 +266,76 @@ describe('one share invitation flow', () => {
     expect(f.flow.preparePastedInvitation(code, 'manual')).toBeUndefined();
     expect(f.api.previewInvitation).toHaveBeenCalledOnce();
   });
+  it.each(['commit', 'clear', 'rollback', 'switch'] as const)('defers a returning preview until login settles: %s', async outcome => {
+    const f = fixture(false), code = 'A'.repeat(43);
+    f.flow.preparePastedInvitation(code, 'manual');
+    f.data.isAuthCommitted = false;
+    f.changeAccount('reader');
+    const epoch = f.data.sessionEpoch;
+    await f.flow.refresh();
+    await f.flow.refresh();
+    expect(f.api.previewInvitation).not.toHaveBeenCalled();
+    if (outcome === 'clear') f.flow.clear();
+    if (outcome === 'rollback') f.changeAccount(null);
+    if (outcome === 'switch') f.changeAccount('other');
+    f.data.isAuthCommitted = true;
+    f.data.authCommitCompleted.next(epoch - 1);
+    expect(f.api.previewInvitation).not.toHaveBeenCalled();
+    f.data.authCommitCompleted.next(epoch);
+    f.data.authCommitCompleted.next(f.data.sessionEpoch);
+    await tick();
+    expect(f.api.previewInvitation).toHaveBeenCalledTimes(outcome === 'commit' ? 1 : 0);
+    expect(f.flow.state().phase).toBe(outcome === 'commit' ? 'preview' : 'empty');
+    expect(f.api.acceptInvitation).not.toHaveBeenCalled();
+    expect(f.api.declineInvitation).not.toHaveBeenCalled();
+  });
+
+  it('previews a returning invitation only once after DataService saves the login', async () => {
+    const data = new DataService();
+    let save!: () => void;
+    vi.spyOn(data as any, 'persistAuthData').mockReturnValue(new Promise<void>(resolve => { save = resolve; }));
+    const api = { previewInvitation: vi.fn().mockResolvedValue(previewFixture) };
+    const flow = new DeviceV2ShareInvitationService(data, api as any);
+    flow.preparePastedInvitation(replacementLink, 'native');
+    await flow.refresh();
+    const login = data.setAuthData({
+      accessToken: 'test-a', refreshToken: 'test-r', tokenType: 'Bearer', uuid: 'reader'
+    });
+    await flow.refresh();
+    expect(flow.state().phase).toBe('loading');
+    expect(api.previewInvitation).not.toHaveBeenCalled();
+    save();
+    await expect(login).resolves.toBe(true);
+    await tick();
+    expect(api.previewInvitation).toHaveBeenCalledExactlyOnceWith(replacementCode);
+    expect(flow.state().phase).toBe('preview');
+  });
+
+  it.each([true, false])('waits for a token write or its rollback before previewing a code route (commit=%s)', async commit => {
+    const data = new DataService();
+    const pair = (n: number) => ({ accessToken: 'test-a-' + n, refreshToken: 'test-r-' + n, tokenType: 'Bearer' });
+    const write = vi.spyOn(data as any, 'persistAuthData').mockResolvedValue(undefined);
+    data.auth = { ...pair(1), uuid: 'reader' };
+    const api = { previewInvitation: vi.fn().mockResolvedValue(previewFixture) };
+    const flow = new DeviceV2ShareInvitationService(data, api as any);
+    let finish!: () => void;
+    write.mockImplementationOnce(() => new Promise<void>((resolve, reject) => {
+      finish = () => commit ? resolve() : reject(new Error('storage'));
+    }));
+    const rotating = data.replaceAuthData(pair(1), pair(2));
+    expect(data.isAuthCommitted).toBe(false);
+    flow.stage('A'.repeat(43));
+    flow.stage(replacementCode);
+    await flow.refresh();
+    expect(api.previewInvitation).not.toHaveBeenCalled();
+    finish();
+    if (commit) await expect(rotating).resolves.toBe(true);
+    else await expect(rotating).rejects.toThrow('storage');
+    await tick();
+    expect(api.previewInvitation).toHaveBeenCalledExactlyOnceWith(replacementCode);
+    expect(flow.state().phase).toBe('preview');
+  });
+
   it('preserves anonymous input across login without auto-accept and clears on logout/switch', async () => {
     const f = fixture(false); f.flow.stage('A'.repeat(43));
     expect(f.flow.state().phase).toBe('login'); expect(f.api.previewInvitation).not.toHaveBeenCalled();

@@ -3,6 +3,7 @@ import { ActivatedRoute, provideRouter } from '@angular/router';
 import { provideIonicAngular } from '@ionic/angular/standalone';
 import { BehaviorSubject, Subject } from 'rxjs';
 import { DeviceTrendsPage } from './device-trends.page';
+import { historyEndInput } from '../../../core/device-v2/history-window';
 import { GatewayHttpError } from '../../../core/model/response.model';
 import { DataService } from '../../../core/services/data.service';
 import { DeviceV2PeriodicHistoryService } from '../../../core/services/device-v2-periodic-history.service';
@@ -47,6 +48,19 @@ async function editRecordingDraft(f: Awaited<ReturnType<typeof render>>): Promis
 }
 describe('Online trends production template', () => {
   afterEach(() => { TestBed.resetTestingModule(); vi.restoreAllMocks(); });
+  it('renders exact uint64-only samples without an empty state or an approximated curve', async () => {
+    const f = await render();
+    const exact = { type: 2, cbor: 'G___________', encoding: 'uint64' as const, value: '18446744073709551615' };
+    f.page.state.update(s => ({ ...s, rows: [{ ...s.rows[0], state: exact }] }));
+    await f.fixture.whenStable();
+    expect(f.element.querySelector('.exact-only')?.textContent).toContain('仅显示原值');
+    expect(f.element.querySelector('.empty-state, .chart-card')).toBeNull();
+    expect(f.element.querySelector('.history-main span')?.textContent).toBe(exact.value);
+    await f.page.refresh(); await f.fixture.whenStable();
+    expect(f.element.querySelector('.exact-only')).toBeNull();
+    expect(f.element.querySelectorAll('svg circle')).toHaveLength(1);
+    expect(f.history.save).not.toHaveBeenCalled();
+  });
   it('uses the recorded float32 precision in the range and table, leaving samples untouched', async () => {
     const f = await render();
     const value = Math.fround(22.7);
@@ -85,9 +99,16 @@ describe('Online trends production template', () => {
     expect(field.options).toHaveLength(1);
     expect(field.value).toBe('');
     expect(end.value).toBe('');
+    expect(field.disabled).toBe(true);
+    expect(end.disabled).toBe(true);
+    expect(f.element.querySelector<HTMLSelectElement>('.window-width')!.disabled).toBe(true);
+    expect(f.element.querySelector<HTMLButtonElement>('.latest-window')!.disabled).toBe(true);
+    expect(f.element.querySelector<HTMLButtonElement>('.refresh-action')!.disabled).toBe(false);
     expect(f.page.state()).toMatchObject({ rangeMs: 86400000, from: 0, to: 0, nextCursor: null });
     expect(f.page.canSave).toBe(false);
-    await f.page.refresh();
+    await f.page.refresh(); await f.fixture.whenStable();
+    expect(field.disabled).toBe(false);
+    expect(end.disabled).toBe(false);
     const query = f.history.read.mock.calls.at(-1)![1];
     expect(query.key).toBeUndefined();
     expect(query.before).toBeUndefined();
@@ -142,10 +163,11 @@ describe('Online trends production template', () => {
     expect(f.history.save.mock.calls[1][1]).toEqual({ expectedRevision: 3, enabled: true,
       manifestFingerprint: hash, keys: ['reading', 'humidity'] });
   });
-  it.each(['window', 'filter', 'refresh'] as const)('DS-5 keeps an unsaved settings draft after an unrelated %s query at the same revision', async query => {
+  it.each(['window', 'filter', 'refresh', 'latest'] as const)('DS-5 keeps an unsaved settings draft after an unrelated %s query at the same revision', async query => {
     const f = await render({ secondField: true, empty: true });
     await editRecordingDraft(f);
     if (query === 'refresh') f.element.querySelector<HTMLButtonElement>('.refresh-action')!.click();
+    else if (query === 'latest') f.element.querySelector<HTMLButtonElement>('.latest-window')!.click();
     else if (query === 'filter') {
       const filter = f.element.querySelector<HTMLSelectElement>('.query-form select:not(.window-width)')!;
       filter.value = 'humidity'; filter.dispatchEvent(new Event('change', { bubbles: true }));
@@ -195,11 +217,14 @@ describe('Online trends production template', () => {
     f.element.querySelector<HTMLButtonElement>('.refresh-action')!.click(); await f.fixture.whenStable();
     expect(f.element.querySelector('[role="alert"]')!.textContent).toContain('手动刷新');
     expect(f.page.state().writeBlocked).toBe(true);
+    expect(f.element.querySelector('.runtime-phase')?.textContent).toContain('尚未确认');
+    expect(f.element.querySelector('.policy-note')).toBeNull();
     expect(f.page.state().draftKeys).toEqual(['reading', 'humidity']);
     expect(f.history.read).toHaveBeenCalledTimes(2); expect(f.history.detail).toHaveBeenCalledTimes(2);
     f.element.querySelector<HTMLButtonElement>('.refresh-action')!.click(); await f.fixture.whenStable();
     expect(f.page.state().draftEnabled).toBe(false); expect(f.page.state().draftKeys).toEqual(['reading', 'humidity']);
     expect(f.page.state().writeBlocked).toBe(false);
+    expect(f.element.querySelector('.runtime-phase')?.textContent).toContain('已收到归档样本');
     expect(f.history.read).toHaveBeenCalledTimes(3); expect(f.history.detail).toHaveBeenCalledTimes(3);
     expect(f.history.save).not.toHaveBeenCalled();
   });
@@ -299,17 +324,138 @@ describe('Online trends production template', () => {
     expect(f.history.save).not.toHaveBeenCalled();
     f.page.ionViewWillLeave();
   });
+  it('distinguishes historical types of one retired key in charts and rows but queries only by key', async () => {
+    const f = await render();
+    const original = f.page.state().rows[0];
+    const old = { ...original, key: 'retired', manifestFingerprint: 'b'.repeat(64) };
+    const older = { ...old, id: '99', type: 1, manifestFingerprint: 'c'.repeat(64),
+      segmentId: '00000000-1234-4234-9234-123456789abc', receivedAt: old.receivedAt - 60000,
+      state: { type: 1, cbor: 'AQ', value: 1 } };
+    f.page.state.update(s => ({ ...s, rows: [old, older, { ...original, id: '98' }] }));
+    await f.fixture.whenStable();
+    const titles = ['retired · 无符号整数', 'retired · 有符号整数', '数值别名'];
+    for (const selector of ['.chart-card h2', '.history-main strong']) {
+      expect([...f.element.querySelectorAll(selector)].map(el => el.textContent)).toEqual(titles);
+    }
+    expect([...f.element.querySelectorAll('.chart-card svg')].map(el => el.getAttribute('aria-label')))
+      .toEqual(titles.map(title => title + '服务器接收时间趋势'));
+    const filter = f.element.querySelector<HTMLSelectElement>('.query-form select:not(.window-width)')!;
+    expect([...filter.options].filter(option => option.value === 'retired').map(option => option.textContent)).toEqual(['retired']);
+    filter.value = 'retired'; filter.dispatchEvent(new Event('change', { bubbles: true }));
+    await f.fixture.whenStable();
+    expect(f.history.read.mock.calls.at(-1)![1].key).toBe('retired');
+    expect(f.history.save).not.toHaveBeenCalled();
+  });
+  it('distinguishes versions even on a short fingerprint collision without changing the key filter', async () => {
+    const f = await render();
+    const sample = f.page.state().rows[0];
+    const older = { ...sample, id: '99', receivedAt: sample.receivedAt - 60000,
+      manifestFingerprint: hash.slice(0, 63) + 'b', state: { type: 2, cbor: 'FA', value: 20 } };
+    const current = { ...sample, state: { type: 2, cbor: 'GEQ', value: 68 } };
+    f.page.state.update(s => ({ ...s, rows: [current, older] }));
+    await f.fixture.whenStable();
+    const titles = ['数值别名 · 版本 aaaaaaaa', '数值别名 · 版本 aaaaaaaa-2'];
+    for (const selector of ['.chart-card h2', '.history-main strong']) {
+      expect([...f.element.querySelectorAll(selector)].map(el => el.textContent)).toEqual(titles);
+    }
+    expect([...f.element.querySelectorAll('.chart-card svg')].map(el => el.getAttribute('aria-label')))
+      .toEqual(titles.map(title => title + '服务器接收时间趋势'));
+    expect([...f.element.querySelectorAll('.history-main span')].map(el => el.textContent)).toEqual(['68', '20']);
+    const filter = f.element.querySelector<HTMLSelectElement>('.query-form select:not(.window-width)')!;
+    expect([...filter.options].filter(o => o.value === 'reading').map(o => o.textContent)).toEqual(['数值别名']);
+    expect(f.history.read).toHaveBeenCalledTimes(1);
+    filter.value = 'reading'; filter.dispatchEvent(new Event('change', { bubbles: true }));
+    await f.fixture.whenStable();
+    expect(f.history.read).toHaveBeenCalledTimes(2);
+    expect(f.history.read.mock.calls.at(-1)![1].key).toBe('reading');
+    expect(f.element.querySelector('.chart-card h2')?.textContent).toBe('数值别名');
+    expect(f.history.save).not.toHaveBeenCalled();
+  });
+  it('labels a version with only exact integers without borrowing the numeric chart from another version', async () => {
+    const f = await render(), sample = f.page.state().rows[0];
+    const old = { ...sample, id: '99', manifestFingerprint: 'b'.repeat(64),
+      state: { type: 2, cbor: 'G___________', encoding: 'uint64' as const, value: '18446744073709551615' } };
+    f.page.state.update(s => ({ ...s, rows: [sample, old] }));
+    await f.fixture.whenStable();
+    expect([...f.element.querySelectorAll('.history-main strong')].map(el => el.textContent))
+      .toEqual(['数值别名 · 版本 aaaaaaaa', '数值别名 · 版本 bbbbbbbb']);
+    expect(f.element.querySelectorAll('.chart-card')).toHaveLength(1);
+    expect(f.element.querySelector('.chart-card h2')?.textContent).toBe('数值别名 · 版本 aaaaaaaa');
+    expect(f.element.querySelectorAll('.history-main span')[1].textContent).toBe(old.state.value);
+    expect(f.history.save).not.toHaveBeenCalled();
+  });
+  it('includes table-only types in conflicts and drops suffixes after a single-type refresh', async () => {
+    const f = await render();
+    const sample = f.page.state().rows[0];
+    const exact = { ...sample, state: { type: 2, cbor: 'G___________', encoding: 'uint64' as const, value: '18446744073709551615' } };
+    const prior = { ...sample, id: '99', type: 3, manifestFingerprint: 'c'.repeat(64), receivedAt: sample.receivedAt - 60000,
+      state: { type: 3, cbor: '-j_AAAA', value: 1.5 } };
+    f.page.state.update(s => ({ ...s, rows: [exact, prior] }));
+    await f.fixture.whenStable();
+    expect([...f.element.querySelectorAll('.history-main strong')].map(el => el.textContent))
+      .toEqual(['数值别名 · 无符号整数', 'reading · 单精度']);
+    expect(f.element.querySelector('.history-main span')?.textContent).toBe(exact.state.value);
+    expect(f.element.querySelectorAll('.chart-card')).toHaveLength(1);
+    expect(f.element.querySelector('.chart-card h2')?.textContent).toBe('reading · 单精度');
+    await f.page.refresh(); await f.fixture.whenStable();
+    expect(f.element.querySelector('.chart-card h2')?.textContent).toBe('数值别名');
+    expect(f.history.save).not.toHaveBeenCalled();
+  });
+  it('matches same-name sampling controls, filters and chart labels while preserving original keys', async () => {
+    const f = await render({ secondField: true });
+    const fields = f.data.device.dict[id].displayMetadata.capabilities;
+    fields.push({ ...fields[0], key: 'humidity' });
+    await f.page.refresh(); await f.fixture.whenStable();
+    const names = ['数值别名（reading）', '数值别名（humidity）'];
+    expect([...f.element.querySelectorAll('fieldset label span')].map(el => el.textContent)).toEqual(names);
+    const picker = f.element.querySelector<HTMLSelectElement>('.query-form select:not(.window-width)')!;
+    expect([...picker.options].slice(1).map(option => option.textContent)).toEqual(names);
+    expect(f.element.querySelector('.chart-card h2')?.textContent).toBe(names[0]);
+    expect(f.element.querySelector('.history-main strong')?.textContent).toBe(names[0]);
+    f.element.querySelectorAll<HTMLInputElement>('fieldset input')[1].click(); await f.fixture.whenStable();
+    expect(f.page.state().draftKeys).toEqual(['reading', 'humidity']);
+    expect(f.history.save).not.toHaveBeenCalled();
+  });
+  it('offers same-device state history even with sampling fields but no samples, until access is lost', async () => {
+    const f = await render({ empty: true, shared: true, phase: 'waiting' });
+    expect(f.element.querySelector('.history-link')?.getAttribute('href')).toContain('/device-manager/device_a/storage');
+    expect(f.element.querySelector('.save-recording-action')).toBeNull();
+    f.history.read.mockRejectedValueOnce(new GatewayHttpError({ httpStatus: 403, code: 'DENIED', message: 'denied' }));
+    await f.page.refresh(); await f.fixture.whenStable();
+    expect(f.element.querySelector('.history-link')).toBeNull();
+    expect(f.history.save).not.toHaveBeenCalled();
+  });
   it('separates enabled settings from waiting/fault phases and explains naturally missing numeric realtime capability', async () => {
     const f = await render({ fields: false, phase: 'unavailable', empty: true });
     expect(f.element.querySelector('.policy-note')!.textContent).toContain('已启用');
     expect(f.element.querySelector('.runtime-phase')!.textContent).toContain('暂未记录');
     expect(f.element.querySelector('.policy-card .empty-state')!.textContent).toContain('暂时没有可定时采样的数值');
     expect(f.element.querySelector('.sampling-help')!.textContent).toContain('onSample()');
+    expect(f.element.querySelector('.sampling-help')!.textContent).toContain('100 至 60,000 毫秒');
     expect(f.element.querySelector('.history-link')?.getAttribute('href')).toContain('/device-manager/device_a/storage');
     expect(f.element.querySelector('.enabled-control')).not.toBeNull();
     expect(f.element.querySelector('fieldset')).toBeNull();
     expect(f.element.querySelectorAll('.chart-card')).toHaveLength(0); expect(f.element.querySelector('.history-row')).toBeNull();
   });
+  it('does not diagnose missing sampling from a stale Manifest when the new history read fails', async () => {
+    const f = await render({ fields: false, phase: 'unavailable', empty: true });
+    expect(f.element.querySelector('.sampling-help')).not.toBeNull();
+    const updated = { ...f.detail, manifestFingerprint: 'b'.repeat(64), fields: [{ key: 'reading', type: 2 }],
+      runtime: { phase: 'manifest-changed', failures: 0 } };
+    f.history.detail.mockResolvedValue(updated);
+    f.history.read.mockRejectedValueOnce(Error('history timeout'));
+    await f.page.refresh(); await f.fixture.whenStable();
+    expect(f.page.state().writeBlocked).toBe(true);
+    expect(f.element.querySelector('.runtime-phase')?.textContent).toContain('尚未确认');
+    expect(f.element.querySelector('.policy-card .empty-state, .sampling-help, .unavailable-fields')).toBeNull();
+    expect(f.element.querySelector('.history-link')).not.toBeNull();
+    f.element.querySelector<HTMLButtonElement>('.refresh-action')!.click(); await f.fixture.whenStable();
+    expect(f.element.querySelector('.runtime-phase')?.textContent).toContain('设备能力已变化');
+    expect(f.element.querySelector('fieldset input')).not.toBeNull();
+    expect(f.page.state().writeBlocked).toBe(false);
+    expect(f.history.save).not.toHaveBeenCalled();
+  });
+
   it('offers history instead of unusable recording controls and distinguishes an absent manifest', async () => {
     const f = await render({ fields: false, phase: 'disabled', empty: true });
     f.page.state.update(s => ({ ...s, detail: { ...s.detail!, policy: null } }));
@@ -320,6 +466,44 @@ describe('Online trends production template', () => {
     await f.fixture.whenStable();
     expect(f.element.querySelector('.policy-card .empty-state')?.textContent).toContain('还没收到设备的功能列表');
     expect(f.element.querySelector('.sampling-help')).toBeNull();
+    expect(f.history.save).not.toHaveBeenCalled();
+  });
+  it('keeps the full selected label visible for empty results with long identical names', async () => {
+    const f = await render({ empty: true, secondField: true });
+    const fields = f.data.device.dict[id].displayMetadata.capabilities;
+    const name = '温度'.repeat(12);
+    fields[0].displayName = name;
+    fields.push({ ...fields[0], key: 'humidity' });
+    f.page.changeKey('humidity'); await f.fixture.whenStable();
+    expect(f.element.querySelector('.empty-state .selected-field')?.textContent).toBe(name + '（humidity）');
+    expect(f.history.read.mock.calls.at(-1)![1].key).toBe('humidity');
+    expect(f.history.save).not.toHaveBeenCalled();
+  });
+  it('disables widths that would start before the epoch until returning to the latest window', async () => {
+    const f = await render({ empty: true });
+    f.page.changeRange(3600000); await f.fixture.whenStable();
+    f.page.editEnd(historyEndInput(10800000)); f.page.applyWindow(); await f.fixture.whenStable();
+    const width = f.element.querySelector<HTMLSelectElement>('.window-width')!;
+    expect(f.page.state().to).toBe(10800000);
+    expect(width.selectedIndex).toBe(0);
+    expect([...width.options].map(option => option.disabled)).toEqual([false, true, true]);
+    f.element.querySelector<HTMLButtonElement>('.latest-window')!.click(); await f.fixture.whenStable();
+    expect([...width.options].every(option => !option.disabled)).toBe(true);
+    expect(f.history.save).not.toHaveBeenCalled();
+  });
+  it('explains why an empty pinned window stays empty until the user requests the latest window', async () => {
+    const to = Date.UTC(2026, 9, 20, 12), clock = vi.spyOn(Date, 'now').mockReturnValue(to);
+    const f = await render({ phase: 'waiting', empty: true });
+    const empty = f.element.querySelector('.empty-state')!;
+    expect(empty.textContent).toContain('重查当前时段');
+    expect(empty.textContent).toContain('回到最近窗口');
+    expect(f.element.querySelector('.chart-card, .exact-only, .history-row')).toBeNull();
+    clock.mockReturnValue(to + 60500);
+    f.element.querySelector<HTMLButtonElement>('.refresh-action')!.click(); await f.fixture.whenStable();
+    expect(f.history.read.mock.calls.at(-1)![1].to).toBe(to);
+    f.element.querySelector<HTMLButtonElement>('.latest-window')!.click(); await f.fixture.whenStable();
+    expect(f.history.read.mock.calls.at(-1)![1].to).toBe(to + 60000);
+    expect(f.history.read).toHaveBeenCalledTimes(3);
     expect(f.history.save).not.toHaveBeenCalled();
   });
   it('uses real local input/buttons without moving the applied UTC range until queried', async () => {

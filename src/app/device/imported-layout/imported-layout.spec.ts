@@ -283,6 +283,107 @@ describe('original Blinker document editing and safe endpoint binding', () => {
     return { data, record, view, root, board, send, generate, key, click, enterEditor };
   }
 
+  it('clears only draft components after confirmation, supports undo and preserves the chosen background on reopen', async () => {
+    let role = 'cancel';
+    const alerts = { create: vi.fn(async () => ({ present: async () => {}, onDidDismiss: async () => ({ role }) })) };
+    const { root, view, board, record, key, send, click, enterEditor } = await mountPasteEditor(alerts);
+    const original = JSON.stringify(record);
+    try {
+      enterEditor();
+      click('.edit-background');
+      click('.popup [aria-label="全屏背景 3"]');
+      click('.popup .actions button:last-child');
+      const picture = { img: 'assets/img/bg/f3.jpg', isFull: true };
+      expect(board.skin.background).toEqual(picture);
+      board.cells[0].grid.x = 2;
+      expect(root.querySelector('.clear-components')).not.toBeNull();
+      expect(root.querySelector('nav .restore')?.textContent).toContain('恢复原版');
+      click('.clear-components');
+      await view.whenStable();
+      expect(alerts.create).toHaveBeenCalledOnce();
+      expect(board.cells[0].grid.x).toBe(2);
+      role = 'clear';
+      click('.clear-components');
+      await vi.waitFor(() => expect(board.cells).toEqual([]));
+      view.detectChanges();
+      expect(board.skin.background).toEqual(picture);
+      expect(board.hasUnsavedChanges).toBe(true);
+      expect(localStorage.getItem(key)).toBeNull();
+      role = 'cancel';
+      expect(await board.canDeactivate()).toBe(false);
+      click('.undo-clear');
+      expect(board.cells[0].grid.x).toBe(2);
+      expect(board.cells[0].widget.key).toBe('old');
+      expect(board.skin.background).toEqual(picture);
+      role = 'clear';
+      click('.clear-components');
+      await vi.waitFor(() => expect(board.cells).toEqual([]));
+      click('.save-layout');
+      expect(JSON.parse(localStorage.getItem(key)!).items).toEqual([]);
+      view.componentRef.setInput('record', { ...record });
+      view.detectChanges();
+      expect(board.cells).toEqual([]);
+      expect(board.skin.background).toEqual(picture);
+      enterEditor();
+      expect(root.querySelector('.clear-components, .undo-clear')).toBeNull();
+      click('nav .restore');
+      expect(board.cells[0].widget.key).toBe('old');
+      click('.cancel-layout');
+      expect(board.cells).toEqual([]);
+      expect(board.skin.background).toEqual(picture);
+      expect(JSON.stringify(record)).toBe(original);
+      expect(send).not.toHaveBeenCalled();
+    } finally { view.destroy(); }
+  });
+
+  it('preserves a pending paste on clear and retires undo when that paste replaces the empty draft', async () => {
+    const alerts = { create: async () => ({ present: async () => {}, onDidDismiss: async () => ({ role: 'clear' }) }) };
+    const { root, view, board, key, click, enterEditor } = await mountPasteEditor(alerts);
+    try {
+      enterEditor();
+      const input = root.querySelector<HTMLTextAreaElement>('.paste-source')!;
+      input.value = '[]';
+      input.dispatchEvent(new Event('input'));
+      click('.parse-paste');
+      click('.clear-components');
+      await vi.waitFor(() => expect(board.cells).toEqual([]));
+      click('.save-layout');
+      expect(input.value).toBe('[]');
+      expect(root.querySelector('.draft-paste .paste-warning[role="alert"]')).not.toBeNull();
+      expect(root.querySelector('.undo-clear')).not.toBeNull();
+      click('.confirm-paste');
+      expect(root.querySelector('.undo-clear')).toBeNull();
+      board.undoClear();
+      expect(board.cells).toEqual([]);
+      click('.cancel-layout');
+      expect(board.cells[0].widget.key).toBe('old');
+      expect(localStorage.getItem(key)).toBeNull();
+    } finally { view.destroy(); }
+  });
+
+  it.each(['cancel', 'session', 'conflict', 'move', 'destroy'])(
+    'ignores a late clear-components confirmation after %s', async reason => {
+      let dismiss!: (role: { role: string }) => void;
+      const alerts = { create: vi.fn(async () => ({ present: async () => {},
+        onDidDismiss: () => new Promise<{ role: string }>(resolve => { dismiss = resolve; }) })) };
+      const { page, data } = fixture(alerts);
+      page.devicePage = true;
+      page.edit();
+      const pending = page.clearComponents();
+      await vi.waitFor(() => expect(dismiss).toBeDefined());
+      if (reason === 'cancel') { page.cancel(); page.edit(); }
+      if (reason === 'session') data.sessionEpoch++;
+      if (reason === 'conflict') page.layoutConflict = true;
+      if (reason === 'move') page.cells[0].grid.x = 4;
+      if (reason === 'destroy') page.ngOnDestroy();
+      dismiss({ role: 'clear' });
+      await pending;
+      expect(page.cells).toHaveLength(3);
+      expect(page.cells[0].grid.x).toBe(reason === 'move' ? 4 : 0);
+      expect(localStorage.length).toBe(0);
+      if (reason !== 'destroy') page.ngOnDestroy();
+    });
+
   it('keeps an edited caption mounted but isolates duplicate keys, replacements and cancelled drafts', async () => {
     const { root, view, board, enterEditor, click, send } = await mountPasteEditor();
     const tiles = () => Array.from(root.querySelectorAll('gridster-item'));
@@ -505,6 +606,59 @@ describe('original Blinker document editing and safe endpoint binding', () => {
     } finally { view.destroy(); localStorage.removeItem(key); }
   });
 
+  it('keeps a failed settings update on Back and route exit, then lets the same input be saved once', async () => {
+    const alerts = { create: vi.fn(async () => ({ present: async () => {}, onDidDismiss: async () => ({ role: 'cancel' }) })) };
+    const { click, board, root, view, key, send } = await mountPasteEditor(alerts);
+    try {
+      click('.more');
+      click('.open-config');
+      const box = root.querySelector<HTMLTextAreaElement>('.configzone')!;
+      const source = '[{"type":"tex","key":"temp","t0":"当前温度","x":0,"y":0,"cols":4,"rows":1}]';
+      box.value = source;
+      box.dispatchEvent(new Event('input'));
+      const write = vi.spyOn(localStorage, 'setItem').mockImplementationOnce(() => { throw Error('quota'); });
+      try { click('.btn40'); } finally { write.mockRestore(); }
+      expect(board.configPage?.error).toContain('未能保存到本机');
+      expect(board.cells[0].widget.key).toBe('old');
+      expect(localStorage.getItem(key)).toBeNull();
+      click('.menu-dismiss');
+      expect(await board.canDeactivate()).toBe(false);
+      view.detectChanges();
+      expect(alerts.create).toHaveBeenCalledTimes(1);
+      expect(root.querySelector<HTMLTextAreaElement>('.configzone')?.value).toBe(source);
+      click('.btn40');
+      expect(board.canDeactivate()).toBe(true);
+      click('.menu-dismiss');
+      click('.open-config');
+      expect(parseOriginalLayoutPaste(board.configPage!.source).document.dashboard[0].key).toBe('temp');
+      expect(localStorage.getItem(key)).toContain('当前温度');
+      expect(send).not.toHaveBeenCalled();
+    } finally { view.destroy(); localStorage.removeItem(key); }
+  });
+
+  it('discards only the failed configuration that was actually confirmed, never a later edit', async () => {
+    const alerts = { create: vi.fn(async () => ({ present: async () => {}, onDidDismiss: async () => ({ role: 'discard' }) })) };
+    const { click, board, view, key } = await mountPasteEditor(alerts);
+    try {
+      click('.more');
+      click('.open-config');
+      localStorage.setItem(key, 'another tab');
+      const page = board.configPage!;
+      page.source = '[]';
+      click('.btn40');
+      expect(page.error).toContain('请先复制配置');
+      const exit = board.canDeactivate();
+      page.source = '{"dashboard":[]}';
+      expect(await exit).toBe(false);
+      expect(board.configPage).toBe(page);
+      click('.menu-dismiss');
+      expect(await board.canDeactivate()).toBe(true);
+      expect(board.configPage).toBeUndefined();
+      expect(board.menuOpen).toBe(true);
+      expect(localStorage.getItem(key)).toBe('another tab');
+    } finally { view.destroy(); localStorage.removeItem(key); }
+  });
+
   it('does not overwrite a concurrent layout, or expose config on shared, disabled or stale accounts', async () => {
     const { click, board, root, view, key, data } = await mountPasteEditor();
     try {
@@ -520,6 +674,7 @@ describe('original Blinker document editing and safe endpoint binding', () => {
       view.componentRef.setInput('shared', true);
       view.detectChanges();
       expect(board.configPage).toBeUndefined();
+      expect(board.hasUnsavedChanges).toBe(false);
       click('.more');
       expect(root.querySelector('.open-config, .configzone, .quick-edit')).toBeNull();
       view.componentRef.setInput('shared', false);
@@ -960,7 +1115,7 @@ describe('original Blinker document editing and safe endpoint binding', () => {
     view.destroy();
   });
 
-  it('guards info Back, Escape and route exit, keeping the exact preview until discard', async () => {
+  it('prevents nested settings and guards info Back, Escape and route exit until discard', async () => {
     let role = 'cancel';
     const alerts = { create: vi.fn(async () => ({ present: async () => {}, onDidDismiss: async () => ({ role }) })) };
     const { view, root, board, click, send, key } = await mountPasteEditor(alerts);
@@ -981,6 +1136,8 @@ describe('original Blinker document editing and safe endpoint binding', () => {
     click('.device-info .parse-paste');
     const decoded = root.querySelector<HTMLTextAreaElement>('.device-info .parsed-json')!.value;
     expect(decoded).toContain('当前温度');
+    // A nested settings → edit action would destroy the pending paste without confirmation.
+    expect(root.querySelector('.original-header .more')).toBeNull();
     click('.close-info');
     // A simultaneous route request must share the same confirmation.
     expect(await board.canDeactivate()).toBe(false);
@@ -997,6 +1154,7 @@ describe('original Blinker document editing and safe endpoint binding', () => {
     view.detectChanges();
     expect(board.infoOpen).toBe(false);
     expect(board.editing).toBe(false);
+    expect(root.querySelector('.original-header .more')).not.toBeNull();
     show();
     expect(root.querySelector<HTMLTextAreaElement>('.device-info .paste-source')!.value).toBe('');
     expect(root.querySelector('.device-info .parsed-json')).toBeNull();
@@ -1417,6 +1575,49 @@ describe('original Blinker document editing and safe endpoint binding', () => {
     page.save();
     expect(create().cells.map(c => [c.index, c.widget.key])).toEqual([[-1, 'power']]);
     expect(JSON.stringify(record)).toBe(raw);
+  });
+
+  it.each(['manual', 'adopted'])('keeps the %s draft when a new linked layout arrives during AI preview', kind => {
+    const { page, record, data } = fixture();
+    const entries = originalAiArrangement([power], originalAiTiles([power]));
+    Object.assign(page, { devicePage: true, generationActive: true, generationScope: 'lamp-v1', endpoints: [power] });
+    page.edit();
+    if (kind === 'adopted') {
+      page.openStudio();
+      page.applyGenerated(page.studio!, entries);
+    }
+    page.cells[0].widget['t0'] = '保留此修改';
+    const draft = page.cells;
+    page.openStudio();
+    const pending = page.studio!;
+    expect(pending).toBeDefined();
+
+    page.layoutConflict = true;
+    page.applyGenerated(pending, entries);
+    expect(page.cells).toBe(draft);
+    page.ngOnChanges({ layoutConflict: {} as any });
+    expect(page.studio).toBeUndefined();
+    expect(page.canGenerate).toBe(false);
+    page.openStudio();
+    expect(page.studio).toBeUndefined();
+    page.applyGenerated(pending, entries);
+    page.save();
+    expect(page.editing).toBe(true);
+    expect(page.cells).toBe(draft);
+    expect(page.cells[0].widget['t0']).toBe('保留此修改');
+    expect(localStorage.getItem(originalDraftKey(record, data.auth)!)).toBeNull();
+
+    page.layoutConflict = false;
+    page.ngOnChanges({ layoutConflict: {} as any });
+    page.openStudio();
+    const fresh = page.studio!;
+    expect(fresh).toBeDefined();
+    page.applyGenerated(pending, entries);
+    expect(page.studio).toBe(fresh);
+    expect(page.cells).toBe(draft);
+    page.applyGenerated(fresh, entries);
+    expect(page.cells).not.toBe(draft);
+    expect(page.cells.map(c => c.widget.key)).toEqual(['power']);
   });
 
   it('retires requests on backgrounding, permission, account and device changes, including already adopted edits', () => {

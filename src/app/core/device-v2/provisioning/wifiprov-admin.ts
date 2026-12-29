@@ -42,11 +42,13 @@ export class WiFiProvAdmin {
    * The transport separately enforces its physical provisioning/PoP contract;
    * these Cloud/Admin metadata checks are not device-side root authentication.
    */
-  async inspectExistingNetwork(context: DeviceKeyContext, info: BlinkerConfigInfo): Promise<WiFiProvIdentity> {
-    return this.inspectExistingFacts(context, info);
+  async inspectExistingNetwork(context: DeviceKeyContext, info: BlinkerConfigInfo,
+    binding: 'resolved' | 'first-install' = 'resolved'): Promise<WiFiProvIdentity> {
+    return this.inspectExistingFacts(context, info, binding);
   }
 
-  private async inspectExistingFacts(context: DeviceKeyContext, info: BlinkerConfigInfo): Promise<WiFiProvIdentity> {
+  private async inspectExistingFacts(context: DeviceKeyContext, info: BlinkerConfigInfo,
+    binding: 'resolved' | 'first-install' = 'resolved'): Promise<WiFiProvIdentity> {
     this.assertCurrent();
     const expected = allocationContext(context);
     if (!(info?.deviceInstanceId instanceof Uint8Array) || info.deviceInstanceId.length !== 16
@@ -63,6 +65,7 @@ export class WiFiProvAdmin {
       this.assertCurrent();
       const source = credential?.source ?? 'enrollment';
       if (!credential || credential.state !== 'active' || credential.keyRotation !== undefined
+        || (binding === 'first-install' && (source !== 'wifiprov' || credential.originalAdmin !== undefined))
         || credential.permissions !== 0x0f || credential.credentialVersion !== 1
         || credential.logicalDeviceId !== expected.logicalDeviceId
         || !(credential.deviceInstanceId instanceof Uint8Array) || !sameBytes(credential.deviceInstanceId, instance)

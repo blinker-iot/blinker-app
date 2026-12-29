@@ -1,5 +1,5 @@
 import { DatePipe } from '@angular/common';
-import { ChangeDetectionStrategy, Component, DoCheck, ElementRef, Injector, NgZone, OnDestroy, OnInit, signal, ViewChild } from '@angular/core';
+import { afterNextRender, AfterRenderRef, AfterViewChecked, ChangeDetectionStrategy, ChangeDetectorRef, Component, DoCheck, ElementRef, Injector, NgZone, OnDestroy, OnInit, signal, ViewChild } from '@angular/core';
 import { ActivatedRoute, Router, RouterModule } from '@angular/router';
 
 import {
@@ -27,6 +27,7 @@ import { AppVisibilityService } from 'src/app/core/services/app-visibility.servi
 import { DeviceV2ShareInvitationService, openDirectedInvitation } from 'src/app/core/services/device-v2-share-invitation.service';
 import { DEVICE_ALARM_MESSAGE_CATEGORY, MessageItem } from './message.model';
 import { MessageService } from './message.service';
+import { DotStorageFull } from './message-local-dots';
 
 interface FailedNotification {
   readonly id: string;
@@ -62,7 +63,7 @@ interface ReadAttempt {
     RouterModule,
   ],
 })
-export class MessagePage implements OnInit, DoCheck, OnDestroy {
+export class MessagePage implements OnInit, DoCheck, AfterViewChecked, OnDestroy {
   private readonly currentDetail = signal<MessageItem | null>(null);
   private readonly detailFetched = signal(false);
   private detailEpoch = -1;
@@ -71,6 +72,7 @@ export class MessagePage implements OnInit, DoCheck, OnDestroy {
   private expiryTimer?: ReturnType<typeof setTimeout>;
   private expiryChecked = false;
   private expiryRecovery?: Subscription;
+  private expiryRecoveryDue = false;
   readonly expiryUnconfirmed = signal(false);
   private readonly expiryCheck = signal<{ item: MessageItem } | null>(null);
   private destroyed = false;
@@ -99,6 +101,7 @@ export class MessagePage implements OnInit, DoCheck, OnDestroy {
   set detailItem(item: MessageItem | null) {
     this.cancelExpiry();
     this.expiryRecovery?.unsubscribe();
+    this.expiryRecoveryDue = false;
     this.expiryUnconfirmed.set(false);
     this.expiryChecked = false;
     this.currentDetail.set(item);
@@ -157,12 +160,20 @@ export class MessagePage implements OnInit, DoCheck, OnDestroy {
   private returningHome = false;
   @ViewChild(IonContent) private content?: IonContent;
   private inboxElement?: HTMLElement;
+  private entered = false;
+  private rowObserver?: IntersectionObserver;
+  private observedRows?: readonly MessageItem[];
+  private visibilityTimer?: ReturnType<typeof setTimeout>;
+  private stopCoverWatch?: () => void;
+  private rowRefresh?: Subscription;
+  private rowRender?: AfterRenderRef;
   private returnRow?: { epoch: number; category: MessageService['categoryFilter']; id: string; nextId?: string; top: number };
 
   // The loading card temporarily collapses the Ionic scroll area. Restore by
   // message identity, since an incoming alarm can shift all the row indices.
   @ViewChild('inbox')
   private set inbox(value: ElementRef<HTMLElement> | undefined) {
+    this.stopWatchingRows();
     const list = this.inboxElement = value?.nativeElement;
     const anchor = this.returnRow;
     if (!list || !anchor) return;
@@ -210,8 +221,30 @@ export class MessagePage implements OnInit, DoCheck, OnDestroy {
     return this.messageService.items;
   }
 
+  // DatePipe is pure. Retained cards need a new Date on resume after a
+  // system time-zone change, but a stable reference during change detection.
+  private readonly displayDates = signal(new WeakMap<MessageItem, Date>());
+  displayDate(item: MessageItem): Date {
+    const dates = this.displayDates();
+    const cached = dates.get(item);
+    if (cached && cached.getTime() === item.createdAt) return cached;
+    const date = new Date(item.createdAt);
+    dates.set(item, date);
+    return date;
+  }
+
   get unreadTotal(): number {
     return this.messageService.unreadTotal;
+  }
+
+  get dotTotal(): number {
+    return this.messageService.dotTotal ?? this.unreadTotal;
+  }
+
+  dotFor(row: MessageItem): 'unseen' | 'seen' | null {
+    if (!row.unread) return null;
+    const mark = this.messageService.localMarks?.get(row.id);
+    return mark === 'dismissed' ? null : mark ?? 'unseen';
   }
 
   get sharingUnreadCount(): number {
@@ -313,7 +346,18 @@ export class MessagePage implements OnInit, DoCheck, OnDestroy {
     if (!item || !this.expiryUnconfirmed() || !this.foreground || !this.visible || this.destroyed ||
         this.detailLoading || this.openingInvitation || (this.routeMessageId && this.routeMessageId !== item.id)) return;
     this.expiryRecovery?.unsubscribe();
+    this.expiryRecoveryDue = false;
     void this.checkExpiry(item, this.detailRequestId, this.detailEpoch);
+  }
+
+  private awaitExpiryRefresh(): void {
+    const item = this.detailItem;
+    if (!item || !this.expiryRecoveryDue || !this.visible || this.destroyed) return;
+    const request = this.detailRequestId, epoch = this.detailEpoch;
+    this.expiryRecovery?.unsubscribe();
+    this.expiryRecovery = this.messageService.inboxRefreshed$.pipe(take(1)).subscribe(() => {
+      if (this.currentRequest(request, epoch) && this.detailItem === item) this.retryExpiry();
+    });
   }
 
   private async checkExpiry(item: MessageItem, request: number, epoch: number): Promise<void> {
@@ -332,9 +376,8 @@ export class MessagePage implements OnInit, DoCheck, OnDestroy {
     if (missing === null && !retry) {
       // Share one recovery opportunity across resume, push and manual list
       // refresh. Subsequent failures leave only the explicit read-only check.
-      this.expiryRecovery = this.messageService.inboxRefreshed$.pipe(take(1)).subscribe(() => {
-        if (this.currentRequest(request, epoch) && this.detailItem === item) this.retryExpiry();
-      });
+      this.expiryRecoveryDue = true;
+      this.awaitExpiryRefresh();
     }
     if (!missing || (this.routeMessageId && this.routeMessageId !== item.id)) return;
     this.closeDetail();
@@ -350,6 +393,147 @@ export class MessagePage implements OnInit, DoCheck, OnDestroy {
     }
   }
 
+  ionViewDidEnter(): void {
+    this.entered = true;
+    this.watchRows();
+  }
+
+  ngAfterViewChecked(): void {
+    this.watchRows();
+  }
+
+  // A foreground refresh can replace every row while Ionic retains the list.
+  // Never pair freshly returned messages with the previous render's elements.
+  private refreshRowWatch(): void {
+    const list = this.inboxElement;
+    if (!this.injector || !list || !this.entered || !this.visible || !this.foreground || this.destroyed ||
+      this.detailItem || this.openingLinkedDetail || this.observedRows === this.messages) return;
+    const rows = this.messages;
+    const epoch = this.messageService.sessionEpoch;
+    this.stopWatchingRows();
+    const render = afterNextRender(() => {
+      if (this.rowRender !== render) return;
+      this.rowRender = undefined;
+      if (this.inboxElement !== list || epoch !== this.messageService.sessionEpoch || this.messages !== rows) return;
+      this.watchRows();
+    }, { injector: this.injector });
+    this.rowRender = render;
+    this.injector.get(ChangeDetectorRef).markForCheck();
+  }
+
+  private stopWatchingRows(): void {
+    this.rowRender?.destroy();
+    this.rowRender = undefined;
+    this.rowObserver?.disconnect();
+    this.rowObserver = undefined;
+    this.observedRows = undefined;
+    this.stopCoverWatch?.();
+    clearTimeout(this.visibilityTimer);
+    this.visibilityTimer = undefined;
+  }
+
+  // Removing a fixed overlay does not change any intersection ratio. Watch
+  // only the elements blocking row centres and their direct ancestry.
+  private watchCovers(blockers: Set<Element>, settle: () => void): void {
+    if (!blockers.size || typeof MutationObserver === 'undefined') return;
+    const chain = new Set<Element>();
+    for (const blocker of blockers) {
+      for (let el: Element | null = blocker; el && !chain.has(el); el = el.parentElement) {
+        chain.add(el);
+      }
+    }
+    const changes = new MutationObserver(records => {
+      if (records.some(record => record.type === 'attributes'
+        || Array.from(record.removedNodes).some(node => chain.has(node as Element)))) settle();
+    });
+    const finished = (event: Event) => {
+      if (event.target === event.currentTarget) settle();
+    };
+    for (const el of chain) {
+      changes.observe(el, { childList: true, attributes: true, attributeFilter: ['class', 'style', 'hidden', 'open'] });
+      el.addEventListener('transitionend', finished);
+      el.addEventListener('animationend', finished);
+    }
+    this.stopCoverWatch = () => {
+      changes.disconnect();
+      for (const el of chain) {
+        el.removeEventListener('transitionend', finished);
+        el.removeEventListener('animationend', finished);
+      }
+      this.stopCoverWatch = undefined;
+    };
+  }
+
+  private watchRows(): void {
+    const list = this.inboxElement;
+    if (!list || !this.entered || !this.visible || !this.foreground || this.destroyed ||
+      this.detailItem || this.openingLinkedDetail || typeof IntersectionObserver === 'undefined') return;
+    const rows = this.messages;
+    if (this.observedRows === rows) return;
+    this.stopWatchingRows();
+    this.observedRows = rows;
+    const epoch = this.messageService.sessionEpoch;
+    const current = () => this.rowObserver === observer && this.inboxElement === list
+      && this.entered && this.foreground && this.visible && !this.destroyed && !document.hidden
+      && !this.detailItem && !this.openingLinkedDetail && epoch === this.messageService.sessionEpoch
+      && this.messages === rows;
+    const targets = new Map<Element, MessageItem>();
+    const intersecting = new Set<Element>();
+    // Require the viewport to settle on a row. Collapse initial intersections
+    // into one storage write, including after a retained Ionic view returns.
+    const settle = () => {
+      if (!current()) return;
+      clearTimeout(this.visibilityTimer);
+      if (!intersecting.size) {
+        this.stopCoverWatch?.();
+        return;
+      }
+      this.visibilityTimer = setTimeout(() => {
+        if (!current()) return;
+        this.visibilityTimer = undefined;
+        this.stopCoverWatch?.();
+        const blockers = new Set<Element>();
+        const seen: MessageItem[] = [];
+        for (const el of intersecting) {
+          const row = targets.get(el);
+          if (!row || !list.contains(el) || this.dotFor(row) !== 'unseen') continue;
+          const box = el.getBoundingClientRect();
+          if (box.width <= 0 || box.height <= 0) continue;
+          // Fullscreen ion-content can pass behind the toolbar or an overlay.
+          if (document.elementFromPoint) {
+            const hit = document.elementFromPoint(box.left + box.width / 2, box.top + box.height / 2);
+            if (!el.contains(hit)) {
+              if (hit) blockers.add(hit);
+              continue;
+            }
+          }
+          seen.push(row);
+        }
+        this.watchCovers(blockers, settle);
+        if (!seen.length) return;
+        try { this.messageService.markVisible(seen, epoch); }
+        catch { this.actionError = '未能在本机保存浏览状态，请稍后重试'; }
+      }, 300);
+    };
+    const observer: IntersectionObserver = new IntersectionObserver(entries => {
+      if (!current()) return;
+      for (const entry of entries) {
+        if (!targets.has(entry.target)) continue;
+        if (entry.isIntersecting && entry.intersectionRatio >= 0.5) intersecting.add(entry.target);
+        else intersecting.delete(entry.target);
+      }
+      settle();
+    }, { threshold: 0.5 });
+    this.rowObserver = observer;
+    list.querySelectorAll('.message-item').forEach((el, index) => {
+      const row = rows[index];
+      if (row && this.dotFor(row) === 'unseen') {
+        targets.set(el, row);
+        observer.observe(el);
+      }
+    });
+  }
+
   ngOnInit(): void {
     // The detail lives inside the inbox route. Let Ionic close overlays
     // first, but handle this view before ViewService pops the whole page.
@@ -360,14 +544,18 @@ export class MessagePage implements OnInit, DoCheck, OnDestroy {
       }
       next();
     });
+    this.rowRefresh = this.messageService.inboxRefreshed$?.subscribe(() => this.refreshRowWatch());
     this.visibilitySubscription = this.injector?.get(AppVisibilityService).active.subscribe(active => {
       this.foreground = active;
       if (active) {
+        this.displayDates.set(new WeakMap());
+        this.watchRows();
         this.scheduleExpiry();
         const pending = this.deferredRead;
         if (pending) void this.coordinateDetailRead(pending.item, pending.request, pending.epoch);
       }
       else {
+        this.stopWatchingRows();
         this.cancelExpiry();
         this.inviteRequest.set(null);
       }
@@ -442,6 +630,9 @@ export class MessagePage implements OnInit, DoCheck, OnDestroy {
     const link = this.linkOnEnter === this.detailRequestId ? this.currentLink : null;
     this.linkOnEnter = undefined;
     if (link) void this.openMessageById(link);
+    // A retained view dropped its subscription on leave. Only rebind the
+    // same detail's unused opportunity, never re-arm a dispatched retry.
+    else if (this.expiryRecoveryDue) this.awaitExpiryRefresh();
     else this.scheduleExpiry();
     const refresh = this.refreshOnEnter;
     this.refreshOnEnter = true;
@@ -456,6 +647,8 @@ export class MessagePage implements OnInit, DoCheck, OnDestroy {
   }
 
   ionViewWillLeave(): void {
+    this.entered = false;
+    this.stopWatchingRows();
     this.visible = false;
     this.alarmEntry = undefined;
     this.alarmQuery = false;
@@ -474,8 +667,10 @@ export class MessagePage implements OnInit, DoCheck, OnDestroy {
 
   ngOnDestroy(): void {
     this.destroyed = true;
+    this.stopWatchingRows();
     this.backSubscription?.unsubscribe();
     this.visibilitySubscription?.unsubscribe();
+    this.rowRefresh?.unsubscribe();
     this.resetDetail();
     this.routeSubscription?.unsubscribe();
   }
@@ -781,16 +976,19 @@ export class MessagePage implements OnInit, DoCheck, OnDestroy {
   }
 
   async markAllRead(): Promise<void> {
-    if (this.destroyed || !this.visible || this.markingAllRead || this.messageService.unreadUnavailable || this.unreadTotal === 0) return;
+    if (this.destroyed || !this.visible || !this.foreground || this.detailItem || this.openingLinkedDetail
+      || this.markingAllRead || this.messageService.unreadUnavailable || this.dotTotal === 0) return;
 
     const epoch = this.messageService.sessionEpoch;
     this.markingEpoch = epoch;
     this.actionError = '';
     try {
       await this.messageService.markAllRead();
-    } catch {
+    } catch (error) {
       if (this.destroyed || epoch !== this.messageService.sessionEpoch) return;
-      if (!this.messageService.errorMessage) this.actionError = '全部已读操作失败，请稍后重试';
+      this.actionError = error instanceof DotStorageFull
+        ? '本机存储空间不足，未完成全部已读。请清理空间或打开部分消息后重试。'
+        : '未能在本机全部标为已读，请刷新后重试';
     } finally {
       if (this.markingEpoch === epoch) this.markingEpoch = undefined;
     }
@@ -813,8 +1011,11 @@ export class MessagePage implements OnInit, DoCheck, OnDestroy {
     } catch {
       if (this.destroyed || epoch !== this.messageService.sessionEpoch) return;
       const fallback = '删除失败，请稍后重试';
+      const retry = this.messageService.retryTarget;
       if (this.detailItem?.id === message.id) {
         this.detailError = this.messageService.errorMessage || fallback;
+      } else if (retry && !('detailId' in retry)) {
+        this.actionError = '删除状态待确认，请刷新后核对。';
       } else if (!this.messageService.errorMessage) {
         this.actionError = fallback;
       }

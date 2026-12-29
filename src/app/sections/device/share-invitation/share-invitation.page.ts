@@ -43,10 +43,12 @@ import { UserService } from 'src/app/core/services/user.service';
 export class ShareInvitationPage implements OnInit, DoCheck, OnDestroy {
   private readonly entry = signal<{ view: ReturnType<DeviceV2ShareInvitationService['state']>; error?: string } | null>(null);
   private leavingForLogin = false;
+  private cancelling?: object;
   private visit: object | null = {};
   private watching?: DeviceV2SharePreview;
   private expiryTimer?: ReturnType<typeof setTimeout>;
   private visibilitySubscription?: Subscription;
+  private finishRecheck?: (resume?: boolean) => void;
 
   get previewExpired(): boolean {
     const { phase, preview } = this.invitation.state();
@@ -71,24 +73,39 @@ export class ShareInvitationPage implements OnInit, DoCheck, OnDestroy {
 
   ngOnInit(): void {
     let paused: { visit: object; epoch: number; preview: DeviceV2SharePreview } | undefined;
-    this.visibilitySubscription = this.visibility?.active.subscribe(active => {
+    this.visibilitySubscription = this.visibility?.active.subscribe(async active => {
       this.stopWatching();
       const { phase, preview } = this.invitation.state();
       if (!active) {
+        this.finishRecheck?.();
+        this.finishRecheck = undefined;
         paused = this.visit && phase === 'preview' && preview
           ? { visit: this.visit, epoch: this.data.sessionEpoch, preview } : undefined;
+        if (paused && !this.opening && !this.previewExpired && !this.route.snapshot.paramMap.get('code') &&
+            (paused.preview.state === 'pending' || paused.preview.currentShare?.state === 'active')) {
+          this.finishRecheck = this.invitation.holdNativeLinkUntilRecheck();
+        }
         return;
       }
       const previous = paused;
       paused = undefined;
       if (!this.visit) return;
       this.cd?.markForCheck();
+      if (!previous) return;
       // Only recheck the preview that was actually backgrounded. Never
       // interrupt a newer link, a decision or the directory check on entry.
-      if (previous?.visit !== this.visit || previous.epoch !== this.data.sessionEpoch ||
-          phase !== 'preview' || !preview || previous.preview !== preview || this.opening || this.previewExpired) return;
-      if (preview.state === 'pending' || (preview.state === 'accepted' && preview.currentShare?.state === 'active')) {
-        void this.invitation.refresh();
+      const finish = this.finishRecheck;
+      let resume = false;
+      try {
+        if (previous.visit !== this.visit || previous.epoch !== this.data.sessionEpoch ||
+            phase !== 'preview' || !preview || previous.preview !== preview || this.opening) return;
+        if (!this.previewExpired && (preview.state === 'pending' || (preview.state === 'accepted' && preview.currentShare?.state === 'active'))) {
+          await this.invitation.refresh();
+        }
+        resume = true;
+      } finally {
+        finish?.(resume);
+        if (this.finishRecheck === finish) this.finishRecheck = undefined;
       }
     });
   }
@@ -117,12 +134,14 @@ export class ShareInvitationPage implements OnInit, DoCheck, OnDestroy {
   }
 
   ngOnDestroy(): void {
+    this.cancelling = undefined;
     this.visibilitySubscription?.unsubscribe();
     this.ionViewWillLeave();
   }
 
   ionViewWillEnter(): void {
     this.visit = {};
+    this.cancelling = undefined;
     this.leavingForLogin = false;
 
     const code = this.route.snapshot.paramMap.get('code');
@@ -135,6 +154,8 @@ export class ShareInvitationPage implements OnInit, DoCheck, OnDestroy {
     // Stop automatic entry as soon as the user goes back. The acceptance or
     // catalog read can finish while Ionic is still animating the transition.
     this.visit = null;
+    this.finishRecheck?.();
+    this.finishRecheck = undefined;
     this.stopWatching();
     this.entry.set(null);
   }
@@ -142,7 +163,7 @@ export class ShareInvitationPage implements OnInit, DoCheck, OnDestroy {
   ionViewDidLeave(): void {
     this.ionViewWillLeave();
     // An outgoing Ionic page must not clear a new invitation opened during its transition.
-    if (!this.leavingForLogin && !/^\/share-invitation(?:\/|\?|$)/.test(this.router.url)) this.invitation.clear();
+    if (!this.cancelling && !this.leavingForLogin && !/^\/share-invitation(?:\/|\?|$)/.test(this.router.url)) this.invitation.clear();
   }
 
   async login(): Promise<void> {
@@ -162,9 +183,21 @@ export class ShareInvitationPage implements OnInit, DoCheck, OnDestroy {
     }
   }
 
-  cancel(): void {
+  async cancel(): Promise<void> {
+    const visit = this.visit;
+    if (!visit || this.cancelling || this.leavingForLogin) return;
+    this.cancelling = visit;
+    this.ionViewWillLeave();
     this.invitation.clear();
-    void this.nav.navigateBack('/share-manager');
+    const cleared = this.invitation.state();
+    try {
+      if (await this.nav.navigateBack('/share-manager')) return;
+    } catch { /* A failed return leaves the manual back action available. */ }
+    // Never revive an outgoing view over a newer invitation or page visit.
+    if (this.cancelling === visit && this.visit === null && this.invitation.state() === cleared) {
+      this.cancelling = undefined;
+      this.visit = visit;
+    }
   }
 
   async decline(): Promise<void> {

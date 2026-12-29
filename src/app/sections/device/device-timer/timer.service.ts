@@ -508,7 +508,8 @@ export class TimerService implements OnDestroy {
     // A phone-side status outage alone doesn't require another BLE scan. Keep
     // the same owner only for an explicit read, with fresh local admission
     // below and the usual authoritative bootstrap inside the task client.
-    const recheck = !!this.direct && this.readFailed && this.lastCode === 'TASK_BOOTSTRAP_STATUS_UNAVAILABLE'
+    const recheck = !!this.direct && this.readFailed
+      && (this.lastCode === 'TASK_BOOTSTRAP_STATUS_UNAVAILABLE' || this.lastCode === 'TASK_BOOTSTRAP_RATE_LIMITED')
       && !this.reconnectRequired && !this.direct.lostDuringRead
       && this.data.authRestoreCompleted?.value !== false && this.data.initCompleted?.value !== false;
     if (!this.controller || !this.displayedCarrier() || (this.direct && ((this.readFailed && !recheck) || !this.directReady()))) {

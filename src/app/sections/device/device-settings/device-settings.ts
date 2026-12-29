@@ -141,13 +141,11 @@ export class DeviceSettingsPage implements OnInit, OnDestroy {
 
   keyOperation: KeyOperation = '';
   keyError = '';
-  supportsWifiProvisioning = false;
   provisioningSwitch?: ProvisioningSwitch;
   private openingOriginalAdmin = false;
   private settingsActive = true;
   private viewGeneration = 0;
   private unbinding = false;
-  supportsGatewayEnrollment = false;
   displayOpen = false;
   displayBusy = false;
   displayError = '';
@@ -161,6 +159,7 @@ export class DeviceSettingsPage implements OnInit, OnDestroy {
   private secretGeneration = 0;
   private rotateIdempotencyKey = '';
   private confirmDialog?: HTMLIonAlertElement;
+  private pendingConfirmation?: { current: () => boolean; dialog?: HTMLIonAlertElement };
   private roomDialog?: HTMLIonAlertElement;
   private readonly subscriptions = new Subscription();
   private destroyed = false;
@@ -232,6 +231,18 @@ export class DeviceSettingsPage implements OnInit, OnDestroy {
 
   get hasDeviceKeyContext(): boolean {
     return this.deviceKeyContext !== null;
+  }
+
+  get supportsWifiProvisioning(): boolean {
+    return environment.deployment.directAccess && this.canEditDisplay && this.hasDeviceKeyContext
+      && this.device.state === 'active' && this.device.cloudEnabled === true;
+  }
+
+  get supportsGatewayEnrollment(): boolean {
+    return environment.deployment.directAccess && this.canEditDisplay && this.hasDeviceKeyContext
+      && this.device.deviceType === 'edge-hub'
+      && Number.isSafeInteger(this.device.cloudLastSeenAt)
+      && (this.device.cloudLastSeenAt ?? 0) > 0;
   }
 
   get isSharedDevice() {
@@ -350,12 +361,6 @@ export class DeviceSettingsPage implements OnInit, OnDestroy {
         description: '检查版本并更新设备固件',
         badge: this.hasNewVersion ? '有新版本' : undefined,
         route: `/device-manager/${this.id}/update`,
-      },
-      {
-        id: 'guide',
-        title: '设备配置',
-        icon: 'fa-gear',
-        description: '重新配置该设备网络和密钥',
       },
       {
         id: 'uic',
@@ -497,18 +502,8 @@ export class DeviceSettingsPage implements OnInit, OnDestroy {
       this.clearSecret();
     }
 
-    this.supportsWifiProvisioning = environment.deployment.directAccess && this.isOwner
-      && this.hasDeviceKeyContext
-      && this.device.state === 'active'
-      && this.device.cloudEnabled === true;
-
     this.bindProvisioningSwitch();
-
-    this.supportsGatewayEnrollment = environment.deployment.directAccess && this.isOwner
-      && this.hasDeviceKeyContext
-      && this.device.deviceType === 'edge-hub'
-      && Number.isSafeInteger(this.device.cloudLastSeenAt)
-      && (this.device.cloudLastSeenAt ?? 0) > 0;
+    this.dismissStaleConfirmation();
 
     if (this.device && this.device !== previous && this.device.config.mode !== 'bbp2') {
       void this.loadPanelMode();
@@ -709,7 +704,6 @@ export class DeviceSettingsPage implements OnInit, OnDestroy {
   ionViewWillLeave(): void {
     this.settingsActive = false;
     this.viewGeneration++;
-    if (this.unbinding) void this.confirmDialog?.dismiss();
     this.bindProvisioningSwitch();
     // Ionic may cache this page rather than destroy it on navigation.
     this.clearSecret();
@@ -891,15 +885,18 @@ export class DeviceSettingsPage implements OnInit, OnDestroy {
   async refreshKey(): Promise<void> {
     const context = this.deviceKeyContext;
 
-    if (!context || this.keyBusy) return;
+    if (!context || this.keyBusy || !this.settingsActive) return;
 
+    const stillOwner = this.revealGuard(context);
+    const canConfirm = () => stillOwner() && this.settingsActive && !this.keyBusy;
     const confirmed = await this.confirmAction(
       '刷新设备 Key？',
       '刷新后，使用旧 Key 的设备会立即离线且无法重新连接。你需要把新 Key 写入代码，或随后执行重新配网。',
       '确认刷新',
+      canConfirm,
     );
 
-    if (!confirmed) return;
+    if (!confirmed || !canConfirm()) return;
 
     const expected = captureDeviceV2AccountContext(this.dataService, API.BASE_URL);
     const current = () => {
@@ -983,19 +980,21 @@ export class DeviceSettingsPage implements OnInit, OnDestroy {
   }
 
   async startReconfigure(): Promise<void> {
-    if (!this.isOwner || !this.supportsWifiProvisioning || this.keyBusy
+    if (!this.settingsActive || !this.supportsWifiProvisioning || this.keyBusy
       || this.provisioningSwitch?.selection || this.provisioningSwitch?.pending) return;
     const context = this.deviceKeyContext;
     if (!context) return;
     const current = this.revealGuard(context);
+    const canConfirm = () => current() && this.settingsActive && this.supportsWifiProvisioning && !this.keyBusy
+      && !this.provisioningSwitch?.selection && !this.provisioningSwitch?.pending;
     const confirmed = (this.provisioningSwitch?.current && this.provisioningSwitch.ready) || await this.confirmAction(
       '先重置设备网络',
-      '请先在设备上触发 Blinker.resetNetwork()（或产品定义的网络重置操作），并确认设备开始广播 BLINKER_。仅重置网络时保留 Key 与 BLE 控制权；若清除了全部接入信息，重新配网将刷新 Key 并重建本地权限，仍保留原设备和控制页面。',
+      '请按设备说明重置网络，确认能搜到名称以 BLINKER_ 开头的设备。仅重置网络时保留 Key 和蓝牙控制权。如果清除了全部接入信息，配网时会刷新 Key 并重建本地权限，原设备和控制页面仍会保留。',
       '我已重置网络',
+      canConfirm,
     );
 
-    if (!confirmed || !current() || !this.settingsActive || this.keyBusy
-      || this.provisioningSwitch?.selection || this.provisioningSwitch?.pending) return;
+    if (!confirmed || !canConfirm()) return;
 
     const preferredTransport = this.provisioningSwitch?.readyTarget;
     await this.navCtrl.navigateForward('/tools/esp32-provision', {
@@ -1008,7 +1007,7 @@ export class DeviceSettingsPage implements OnInit, OnDestroy {
   }
 
   async startGatewayEnrollment(): Promise<void> {
-    if (!this.supportsGatewayEnrollment || this.keyBusy) return;
+    if (!this.settingsActive || !this.supportsGatewayEnrollment || this.keyBusy) return;
 
     await this.navCtrl.navigateForward(
       `/device/${encodeURIComponent(this.logicalDeviceId)}/gateway-enrollment`,
@@ -1372,7 +1371,9 @@ export class DeviceSettingsPage implements OnInit, OnDestroy {
         const expected = captureDeviceV2AccountContext(this.dataService, API.BASE_URL);
 
         const current = () => {
-          if (this.destroyed || this.logicalDeviceId !== id) throw Error('DEVICE_REMOVAL_CONTEXT_CHANGED');
+          if (this.destroyed || this.logicalDeviceId !== id || API.BASE_URL !== expected.authority) {
+            throw Error('DEVICE_REMOVAL_CONTEXT_CHANGED');
+          }
 
           assertDeviceV2AccountContext(this.dataService, expected);
 
@@ -1385,6 +1386,7 @@ export class DeviceSettingsPage implements OnInit, OnDestroy {
         let confirmation: Promise<void> | undefined;
         const { allocationCleanupPending } = await retirement.removeOwned(id, result => {
           current();
+          this.userService.forgetOwnedDevice(id);
           this.clearSecret(); this.cd.markForCheck();
           confirmation = this.noticeService.showToast(this.removalConfirmationMessage(result));
           void confirmation.catch(() => undefined);
@@ -1430,6 +1432,7 @@ export class DeviceSettingsPage implements OnInit, OnDestroy {
 
   private clearSecret(): void {
     ++this.secretGeneration;
+    this.dismissStaleConfirmation();
     this.revealedAuthKey = '';
     this.showKey = false;
     this.secretKey = '';
@@ -1440,30 +1443,43 @@ export class DeviceSettingsPage implements OnInit, OnDestroy {
     await Clipboard.write({ string: value });
   }
 
+  private dismissStaleConfirmation(): void {
+    const active = this.pendingConfirmation;
+    if (active?.dialog && !active.current()) {
+      void active.dialog.dismiss();
+      active.dialog = undefined;
+    }
+  }
+
   private async confirmAction(
     header: string,
     message: string,
     confirmText: string,
-    current?: () => boolean,
+    current: () => boolean,
     subHeader?: string,
   ): Promise<boolean> {
-    const dialog = await this.alertCtrl.create({
-      header,
-      subHeader,
-      message,
-      buttons: [
-        { text: '取消', role: 'cancel' },
-        { text: confirmText, role: 'confirm' },
-      ],
-    });
-
-    if (current && !current()) { dialog.remove(); return false; }
-    this.confirmDialog = dialog;
+    if (this.pendingConfirmation || !current()) return false;
+    const active: { current: () => boolean; dialog?: HTMLIonAlertElement } = { current };
+    this.pendingConfirmation = active;
+    let dialog: HTMLIonAlertElement | undefined;
     try {
+      dialog = await this.alertCtrl.create({
+        header,
+        subHeader,
+        message,
+        buttons: [
+          { text: '取消', role: 'cancel' },
+          { text: confirmText, role: 'confirm' },
+        ],
+      });
+      if (!current()) { dialog.remove(); return false; }
+      this.confirmDialog = dialog;
       await dialog.present();
-      if (current && !current()) { await dialog.dismiss(); return false; }
+      if (!current()) { await dialog.dismiss(); return false; }
+      active.dialog = dialog;
       return (await dialog.onDidDismiss()).role === 'confirm';
     } finally {
+      this.pendingConfirmation = undefined;
       if (this.confirmDialog === dialog) this.confirmDialog = undefined;
     }
   }
@@ -1506,15 +1522,6 @@ export class DeviceSettingsPage implements OnInit, OnDestroy {
     }
   }
 
-  showGuide() {
-    void this.navCtrl.navigateForward('/guide', {
-      queryParams: {
-        mode: 'reconfigure',
-        deviceId: this.device.id,
-      },
-    });
-  }
-
   selectMenuItem(item: MenuListItem): void {
     if (item.disabled) return;
     if (item.id === 'timer' && (!this.timerEntry.available || item.route !== `/device-manager/${this.id}/timer`)) return;
@@ -1535,12 +1542,6 @@ export class DeviceSettingsPage implements OnInit, OnDestroy {
 
     if (item.id === 'shortcut') {
       void this.addShortcut();
-
-      return;
-    }
-
-    if (item.id === 'guide') {
-      this.showGuide();
 
       return;
     }

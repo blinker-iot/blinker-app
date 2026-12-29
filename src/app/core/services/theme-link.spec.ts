@@ -69,6 +69,47 @@ describe('local home and device theme linking', () => {
     expect(link.deviceDefault()).toBeUndefined();
   });
 
+  it('retains independently confirmed panels until the next linked choice without changing the palette or other accounts', () => {
+    const { auth, data, link } = setup();
+    const choices = new LegacyDeviceThemeService(data);
+    const source = { sourceCollection: 'devices' as const, sourceId: 'a'.repeat(24) };
+    expect(choices.save(source, 'modern')).toBe(true);
+    expect(link.selectDevice('electronic')).toBe(true);
+    expect(choices.saveNative('strip', 'legacy')).toBe(true);
+    expect(choices.save(source, 'legacy')).toBe(true);
+    expect(choices.readNative('strip')).toBe('legacy');
+    expect(choices.readNative('other')).toBe('modern');
+    expect(choices.read(source)).toBe('legacy');
+    expect(link.deviceDefault()).toBe('electronic');
+    expect(homeCardStyle()).toBe('modern');
+    auth.uuid = 'another-owner';
+    expect(choices.readNative('strip')).toBe('modern');
+    auth.uuid = 'owner-a';
+    expect(choices.saveNative('strip', 'modern')).toBe(true);
+    expect(choices.readNative('strip')).toBe('modern');
+    expect(choices.read(source)).toBe('legacy');
+    expect(link.selectDevice('electronic')).toBe(true);
+    expect(choices.read(source)).toBe('modern');
+    expect(link.setEnabled(false)).toBe(true);
+    expect(choices.read(source)).toBe('modern');
+    expect(choices.readNative('strip')).toBe('modern');
+  });
+
+  it('preserves the linked palette and other panel choices when an individual save runs out of space', () => {
+    const { data, link } = setup();
+    const choices = new LegacyDeviceThemeService(data);
+    expect(link.selectDevice('legacy')).toBe(true);
+    expect(choices.saveNative('kept', 'modern')).toBe(true);
+    const before = new Map(values);
+    storage.setItem.mockImplementationOnce(() => { throw new Error('quota'); });
+    expect(choices.saveNative('second', 'modern')).toBe(false);
+    expect(values).toEqual(before);
+    expect(choices.readNative('kept')).toBe('modern');
+    expect(choices.readNative('second')).toBe('legacy');
+    expect(homeCardStyle()).toBe('classic');
+    expect(link.deviceDefault()).toBe('legacy');
+  });
+
   it('uses the actual panel luminance and preserves the current brightness for a classic home', () => {
     const { link, view } = setup();
     for (const [device, style, theme] of [
@@ -98,6 +139,101 @@ describe('local home and device theme linking', () => {
     expect(homeCardStyle()).toBe('classic');
     expect(link.enabled()).toBe(false);
     expect(link.deviceDefault()).toBeUndefined();
+  });
+
+  it.each(['default', 'on', 'natural'] as const)('restores individual choices after a linked import (%s)', mode => {
+    const { data, link } = setup();
+    const choices = new LegacyDeviceThemeService(data);
+    const a = { sourceCollection: 'devices' as const, sourceId: 'a'.repeat(24) };
+    const b = { ...a, sourceCollection: 'diy_devices' as const };
+    if (mode !== 'default') expect(link.setEnabled(false)).toBe(true);
+    expect(choices.save(a, 'modern')).toBe(true);
+    expect(choices.save(b, 'legacy')).toBe(true);
+    if (mode !== 'default') expect(link.setEnabled(true)).toBe(true);
+    if (mode === 'natural') expect(link.selectDevice('natural')).toBe(true);
+    expect(link.enabled()).toBe(true);
+    expect(link.deviceDefault()).toBe(mode === 'natural' ? 'natural' : undefined);
+
+    storage.setItem.mockClear();
+    const apply = vi.fn(() => link.applyImport('legacy'));
+    expect(choices.saveBatch([a, b], 'legacy', apply)).toBe(true);
+    expect(apply).toHaveBeenCalledTimes(1);
+    expect(homeCardStyle()).toBe('classic');
+    expect(link.deviceDefault()).toBe('legacy');
+    expect([choices.read(a), choices.read(b)]).toEqual(['legacy', 'legacy']);
+    expect(link.setEnabled(false)).toBe(true);
+    const reopened = new LegacyDeviceThemeService(data);
+    expect([reopened.read(a), reopened.read(b)]).toEqual(['modern', 'legacy']);
+    expect(storage.setItem.mock.calls.some(([key]) => key.startsWith('blinker:legacy-theme:1:'))).toBe(false);
+
+    // A later independent choice must survive the next linked batch, too.
+    expect(reopened.save(a, 'legacy')).toBe(true);
+    expect(link.setEnabled(true)).toBe(true);
+    expect(reopened.saveBatch([a, b], 'modern', () => link.applyImport('modern'))).toBe(true);
+    expect([reopened.read(a), reopened.read(b)]).toEqual(['modern', 'modern']);
+    expect(link.setEnabled(false)).toBe(true);
+    expect([reopened.read(a), reopened.read(b)]).toEqual(['legacy', 'legacy']);
+  });
+
+  it('rejects invalid linked batches before applying home and preserves preferences on a failed link write', () => {
+    const { data, link } = setup();
+    const choices = new LegacyDeviceThemeService(data);
+    const source = { sourceCollection: 'devices' as const, sourceId: 'a'.repeat(24) };
+    expect(choices.save(source, 'modern')).toBe(true);
+    expect(link.selectDevice('natural')).toBe(true);
+    const before = new Map(values);
+    const apply = vi.fn(() => link.applyImport('legacy'));
+    storage.setItem.mockClear();
+    expect(choices.saveBatch([source, { ...source }], 'legacy', apply)).toBe(false);
+    expect(choices.saveBatch([source, { ...source, sourceId: 'invalid' }], 'legacy', apply)).toBe(false);
+    expect(apply).not.toHaveBeenCalled();
+    expect(storage.setItem).not.toHaveBeenCalled();
+    storage.setItem.mockImplementation((key, value) => {
+      if (key.startsWith('blinker:theme-link:1:')) throw new Error('quota');
+      values.set(key, value);
+    });
+    try {
+      expect(choices.saveBatch([source], 'legacy', apply)).toBe(false);
+      expect(apply).toHaveBeenCalledTimes(1);
+      expect(values).toEqual(before);
+      expect(homeCardStyle()).toBe('modern');
+      expect(link.deviceDefault()).toBe('natural');
+      expect(storage.setItem.mock.calls.some(([key]) => key.startsWith('blinker:legacy-theme:1:'))).toBe(false);
+    } finally { storage.setItem.mockImplementation((key, value) => { values.set(key, value); }); }
+  });
+
+  it('persists only the imported batch and home when linking is explicitly off', () => {
+    const { data, link } = setup();
+    const choices = new LegacyDeviceThemeService(data);
+    const a = { sourceCollection: 'devices' as const, sourceId: 'a'.repeat(24) };
+    const other = { ...a, sourceId: 'b'.repeat(24) };
+    expect(link.setEnabled(false)).toBe(true);
+    expect(choices.save(a, 'modern')).toBe(true);
+    expect(choices.save(other, 'modern')).toBe(true);
+    expect(choices.saveBatch([a], 'legacy', () => link.applyImport('legacy'))).toBe(true);
+    const reopened = new LegacyDeviceThemeService(data);
+    expect(link.enabled()).toBe(false);
+    expect(homeCardStyle()).toBe('classic');
+    expect([reopened.read(a), reopened.read(other)]).toEqual(['legacy', 'modern']);
+  });
+
+  it('does not treat a failed link preference read as consent to overwrite individual choices', () => {
+    const { data, link } = setup();
+    const choices = new LegacyDeviceThemeService(data);
+    const source = { sourceCollection: 'devices' as const, sourceId: 'a'.repeat(24) };
+    expect(choices.save(source, 'modern')).toBe(true);
+    const before = new Map(values);
+    vi.stubGlobal('localStorage', { ...storage, getItem(key: string) {
+      if (key.startsWith('blinker:theme-link:1:')) throw new Error('unavailable');
+      return storage.getItem(key);
+    } });
+    const apply = vi.fn(() => link.applyImport('legacy'));
+    storage.setItem.mockClear();
+    expect(choices.saveBatch([source], 'legacy', apply)).toBe(false);
+    expect(apply).not.toHaveBeenCalled();
+    expect(link.applyImport('legacy')).toBe(false);
+    expect(storage.setItem).not.toHaveBeenCalled();
+    expect(values).toEqual(before);
   });
 
   it('does not reuse a theme selection across accounts, regions or signed-out sessions', () => {

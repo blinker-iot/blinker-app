@@ -6,21 +6,26 @@
 </ion-header>
 <ion-content [fullscreen]="true">
   <main>
+    @let options = keyOptions;
+    @let display = labelsFor(options);
     <section class="surface-card data-heading" aria-label="状态历史来源">
       <h1 class="device-context">{{ deviceName }}</h1>
       <p class="source-summary">云端状态变化 · 服务器确认时间 · 手机本地时间</p>
+      @if (canViewTrends) {
+        <a class="trends-link" [routerLink]="['/device-manager', id, 'trends']" [info]="trendsInfo" [replaceUrl]="true">查看在线趋势</a>
+      }
     </section>
     <section class="surface-card query-form" aria-label="历史查询范围">
       <h2>查询范围</h2>
       <label>时间范围
-        <select [ngModel]="state().rangeMs" (ngModelChange)="changeRange($event)" [disabled]="!canQuery">
+        <select [ngModel]="state().rangeMs" (ngModelChange)="changeRange($event)" [disabled]="!canFilter">
           @for (range of ranges; track range.value) { <option [ngValue]="range.value">{{ range.label }}</option> }
         </select>
       </label>
       <label>功能
-        <select [ngModel]="state().key" (ngModelChange)="changeKey($event)" [disabled]="!canQuery">
+        <select [ngModel]="state().key" (ngModelChange)="changeKey($event)" [disabled]="!canFilter">
           <option value="">全部功能</option>
-          @for (field of keyOptions; track field.key) { <option [value]="field.key">{{ field.label }}</option> }
+          @for (field of options; track field.key) { <option [value]="field.key">{{ display(field.key, field.label) }}</option> }
         </select>
       </label>
       <button class="secondary-action refresh-action" type="button" [disabled]="!canQuery || state().busy" (click)="refresh()">刷新</button>
@@ -39,16 +44,28 @@
     @if (state().ready) {
       <p class="range-note">{{ localText(state().from) }} 至 {{ localText(state().to) }}（不含结束时刻）</p>
       @if (!state().rows.length) {
-        <p class="surface-card empty-state" role="status">该范围暂无服务器观测的状态记录；不代表设备没有变化，也不会生成测试数据。</p>
+        <p class="surface-card empty-state" role="status">
+          @if (selectedField(options, state().key); as field) { <strong class="selected-field">{{ display(field.key, field.label) }}</strong><br> }
+          该范围暂无服务器观测的状态记录。不代表设备没有变化，也不会生成测试数据。
+        </p>
       } @else {
-        <p class="section-label">已读取 {{ state().rows.length }} 条，最新记录在前</p>
+        <p class="section-label">已读取 {{ state().rows.length }} 条，按服务器入库顺序从新到旧排列</p>
         <section class="surface-card history-list" aria-label="真实状态历史">
           @for (row of state().rows; track row.id) {
             <article class="history-row">
-              <div class="history-main"><strong>{{ fieldLabel(row) }}</strong><span>{{ valueLabel(row) }}</span></div>
+              @let blank = blankTextLabel(row);
+              <div class="history-main">
+                <strong>{{ display(row.key, fieldLabel(row)) }}</strong>
+                @if (blank) { <em class="blank-text">{{ blank }}</em> }
+                @else { <span>{{ valueLabel(row) }}</span> }
+              </div>
               <time [attr.datetime]="utcDate(row.observedAt)">{{ localText(row.observedAt) }}</time>
               <small class="event-label">{{ row.event === 'baseline' ? '状态基线（不是操作）' : '状态变化' }} · {{ typeLabel(row) }}</small>
-              <details><summary>记录详情</summary><small>{{ row.key }} · 状态修订 {{ row.revision }}<br />Manifest {{ row.manifestFingerprint }}</small></details>
+              <details>
+                <summary>记录详情</summary>
+                @if (blank) { <small>原文（转义显示）<code>{{ escapedBlankText(row) }}</code></small> }
+                <small>{{ row.key }} · 状态修订 {{ row.revision }}<br />Manifest {{ row.manifestFingerprint }}</small>
+              </details>
             </article>
           }
         </section>

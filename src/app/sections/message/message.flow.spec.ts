@@ -13,6 +13,8 @@ import { environment } from 'src/environments/environment';
 import { MessageItem } from './message.model';
 import { MessagePage } from './message.page';
 import { MessageService } from './message.service';
+import { bindAuthSessionScope, captureAuthSessionScope } from '../../core/services/auth-session-scope';
+import { DOT_STORAGE_KEY } from './message-local-dots';
 
 const api = API.MESSAGE;
 const deployment = environment.deployment;
@@ -47,7 +49,7 @@ function inbox() {
       if (method === 'GET' && url === api.COLLECTION) return of(response({items: server.items, nextCursor: null}));
       if (method === 'GET' && url === api.UNREAD_SUMMARY) {
         const total = server.items.filter(x => x.unread).length;
-        return of(response({ total, categories: { system: total }, beforeCursor: total ? 'before' : null }));
+        return of(response({ total, categories: { system: total }, beforeCursor: server.items.find(x => x.unread)?.id ?? null }));
       }
       for (const entry of server.items) {
         if (method === 'GET' && url === api.DETAIL(entry.id)) return of(response(entry));
@@ -473,6 +475,37 @@ describe('MessagePage with MessageService', () => {
       } finally { f.close(); }
     });
 
+    it.each(['missing', 'unknown'] as const)('rebinds the unused expiry check once on retained re-entry (%s)', async result => {
+      const f = await expiredLink();
+      try {
+        const detail = api.DETAIL(f.revoked.id);
+        f.server.override = req => req.url === detail
+          ? throwError(() => result === 'missing' ? missing() : new HttpErrorResponse({ status: 0 })) : undefined;
+        f.page.ionViewWillLeave();
+        f.inboxRecovered$.next(() => true);
+        await vi.advanceTimersByTimeAsync(0);
+        expect(f.calls.some(c => c.url === detail)).toBe(false);
+        f.page.ionViewWillEnter();
+        f.active.next(false);
+        f.active.next(true);
+        await vi.advanceTimersByTimeAsync(0);
+        expect(f.calls.filter(c => c.url === detail)).toHaveLength(1);
+        if (result === 'missing') {
+          expect(f.page.detailItem).toBeNull();
+          expect(f.page.actionError).toContain('已不可用');
+        } else {
+          f.page.ionViewWillLeave();
+          f.page.ionViewWillEnter();
+          f.inboxRecovered$.next(() => true);
+          await vi.advanceTimersByTimeAsync(30000);
+          expect(f.page.expiryUnconfirmed()).toBe(true);
+          expect(f.page.detailBody).toBe(f.revoked.body);
+          expect(f.calls.filter(c => c.url === detail)).toHaveLength(1);
+        }
+        expect(f.calls.every(c => c.method === 'GET')).toBe(true);
+      } finally { f.close(); }
+    });
+
     it('keeps an inconclusive retry manual across more reconnects and never marks read', async () => {
       const f = await expiredLink();
       try {
@@ -616,21 +649,18 @@ describe('MessagePage with MessageService', () => {
     { operation: 'delete', reason: 'conflicting error', reply: new HttpResponse({
       body: { status: 200, errorCode: 'MESSAGE_NOT_FOUND', data: { id: 'first', deletedAt: 1 } },
     }) },
-    { operation: 'all', reason: 'bad count', reply: response({ marked: -1, readAt: 1 }) },
-    { operation: 'all', reason: 'bad time', reply: response({ marked: 1, readAt: '1' }) },
   ])('keeps state on an unconfirmed $operation receipt ($reason)', async ({ operation, reply }) => {
     const f = inbox(), page = f.enter();
     await tick();
     f.calls.length = 0;
     f.server.override = req => req.method === 'GET' ? undefined : of(reply);
     if (operation === 'read') await page.openMessage(page.messages[0]);
-    else if (operation === 'delete') await page.deleteMessage(page.messages[0]);
-    else await page.markAllRead();
+    else await page.deleteMessage(page.messages[0]);
 
     expect(page.messages).toMatchObject([{ id: 'first', unread: true, readAt: null }]);
     expect(page.unreadTotal).toBe(1);
     expect(operation === 'read' ? page.detailError : page.listError).toContain('待确认');
-    expect(f.calls.filter(c => c.url === api.UNREAD_SUMMARY)).toHaveLength(operation === 'all' ? 1 : 0);
+    expect(f.calls.filter(c => c.url === api.UNREAD_SUMMARY)).toHaveLength(0);
     if (operation === 'read') {
       expect(page.detailItem?.unread).toBe(true);
       page.retryDetail();
@@ -844,77 +874,229 @@ describe('MessagePage with MessageService', () => {
     expect(f.calls.filter(c => c.method !== 'GET')).toEqual([]);
   });
 
+  // Bind the same public scope the real DataService assigns on restore. Other
+  // flow fixtures don't need device-local storage or an authenticated scope.
+  function dotInbox() {
+    const f = inbox();
+    bindAuthSessionScope(f.session.auth as never, captureAuthSessionScope(), () => true);
+    f.server.items.push(item('older'));
+    return f;
+  }
+
+  let previousDots: string | null;
+  beforeEach(() => {
+    previousDots = localStorage.getItem(DOT_STORAGE_KEY);
+    localStorage.removeItem(DOT_STORAGE_KEY);
+  });
+  afterEach(() => {
+    if (previousDots === null) localStorage.removeItem(DOT_STORAGE_KEY);
+    else localStorage.setItem(DOT_STORAGE_KEY, previousDots);
+  });
+
+  it('leaves server unread after seen and dismiss, then sends one real receipt on detail only', async () => {
+    const f = dotInbox(), page = f.enter();
+    try {
+      await tick();
+      const [first] = page.messages;
+      f.service.markVisible(page.messages, f.session.sessionEpoch);
+      expect(page.dotFor(first)).toBe('seen');
+      expect(page.unreadTotal).toBe(0);
+      expect(page.dotTotal).toBe(2);
+      await page.markAllRead();
+      expect(page.dotFor(first)).toBeNull();
+      expect(page.dotTotal).toBe(0);
+      expect(f.server.items.every(row => row.unread)).toBe(true);
+      expect(f.calls.every(call => call.method === 'GET')).toBe(true);
+      await f.service.refresh();
+      expect(page.dotFor(page.messages[0])).toBeNull();
+      await page.openMessage(page.messages[0]);
+      expect(page.detailItem?.unread).toBe(false);
+      expect(f.calls.filter(c => c.method === 'POST').map(c => c.url)).toEqual([api.READ('first')]);
+      expect(f.server.items.map(row => row.unread)).toEqual([false, true]);
+      expect(page.unreadTotal).toBe(0);
+    } finally { page.ngOnDestroy(); f.service.reset(); }
+  });
+
+  it('does not partially dismiss if a read-only page fails, and leaves the button usable for retry', async () => {
+    const f = dotInbox(), page = f.enter();
+    try {
+      await tick();
+      const cursors: (string | null)[] = [];
+      f.server.override = req => {
+        if (req.url !== api.COLLECTION || req.params.has('unread')) return undefined;
+        const cursor = req.params.get('cursor');
+        cursors.push(cursor);
+        return of(response(cursor === 'first'
+          ? { items: [item('older')], nextCursor: null }
+          : { items: [item('first')], nextCursor: 'first' }));
+      };
+      await f.service.refresh();
+      f.server.online = false;
+      await page.markAllRead();
+      expect(page.actionError).toContain('本机');
+      expect(page.dotTotal).toBe(2);
+      expect(page.dotFor(page.messages[0])).toBe('unseen');
+      expect(f.service.nextCursor).toBe('first');
+      f.server.online = true;
+      await page.markAllRead();
+      expect(page.dotTotal).toBe(0);
+      expect(page.actionError).toBe('');
+      await page.loadMoreMessages();
+      expect(cursors).toEqual([null, 'first']);
+      expect(f.service.nextCursor).toBeNull();
+      expect(page.messages.map(row => row.id)).toEqual(['first', 'older']);
+      expect(page.messages.map(row => page.dotFor(row))).toEqual([null, null]);
+      expect(f.calls.every(c => c.method === 'GET')).toBe(true);
+    } finally { page.ngOnDestroy(); f.service.reset(); }
+  });
+
   it('ties the snapshot and mark-all request to the same account even across microtasks', async () => {
-    const f = inbox(), page = f.enter();
+    const f = dotInbox(), page = f.enter();
     await tick();
     const marking = page.markAllRead();
-    await Promise.resolve();
     f.changeAccount();
     await marking;
     expect(f.calls.filter(c => c.url === api.MARK_ALL_READ)).toEqual([]);
+    expect(localStorage.getItem(DOT_STORAGE_KEY)).toBeNull();
     expect(page.actionError).toBe('');
     expect(page.unreadTotal).toBe(0);
+    page.ngOnDestroy();
   });
 
   it.each([
-    { order: 'mark-first', to: 'device_alarm', emptySnapshot: false, failReload: false },
-    { order: 'switch-first', to: undefined, emptySnapshot: false, failReload: false },
-    { order: 'switch-first', to: 'device_alarm', emptySnapshot: true, failReload: false },
-    { order: 'mark-first', to: 'device_alarm', emptySnapshot: false, failReload: true },
-  ] as const)('keeps the pending filter when mark-all wins ($order, empty=$emptySnapshot, offline=$failReload)',
-    async ({ order, to, emptySnapshot, failReload }) => {
-      const f = inbox(), page = f.enter(), categories: (string | null)[] = [];
-      const late = new Subject<HttpEvent<unknown>>(), post = new Subject<HttpEvent<unknown>>();
+    { order: 'mark-first', to: 'device_alarm', fail: false },
+    { order: 'switch-first', to: undefined, fail: false },
+    { order: 'switch-first', to: 'device_alarm', fail: true },
+    { order: 'mark-first', to: 'device_alarm', fail: true },
+  ] as const)('keeps the pending category when local mark-all wins ($order, offline=$fail)',
+    async ({ order, to, fail }) => {
+      const f = dotInbox(), page = f.enter(), categories: (string | null)[] = [];
+      const late = new Subject<HttpEvent<unknown>>(), snapshot = new Subject<HttpEvent<unknown>>();
       try {
         await tick();
+        f.server.override = req => req.url === api.COLLECTION
+          ? of(response({ items: [item('first')], nextCursor: null })) : undefined;
         await page.selectCategory('device_sharing');
         f.server.override = req => {
-          if (req.url === api.MARK_ALL_READ) return post;
           if (req.url !== api.COLLECTION) return;
+          if (req.params.has('unread')) return snapshot;
           categories.push(req.params.get('category'));
-          if (categories.length === 1) return late;
-          if (categories.length === 2 && failReload) return throwError(() => new HttpErrorResponse({ status: 0 }));
-          const fresh = { ...item('fresh'), category: req.params.get('category') ?? 'system', readAt: 1001, unread: false };
-          return of(response({ items: [fresh], nextCursor: null }));
+          return late;
         };
         const first = order === 'mark-first' ? page.markAllRead() : page.selectCategory(to);
         await tick();
-        if (emptySnapshot) f.server.items = [];
         const second = order === 'mark-first' ? page.selectCategory(to) : page.markAllRead();
         await tick();
-        f.server.items = [];
-        if (!emptySnapshot) post.next(response({ marked: 1, readAt: 1001 }));
+        expect(snapshot.observed).toBe(true);
+        snapshot.next(response({ items: f.server.items, nextCursor: null }));
         await tick();
-        late.next(response({ items: [item('stale')], nextCursor: 'old-page' }));
+        expect(page.dotTotal).toBe(0);
+        expect(f.service.switchingCategory).toBe(to ?? 'all');
+        if (fail) late.error(new HttpErrorResponse({ status: 503 }));
+        else late.next(response({ items: f.server.items, nextCursor: null }));
         await Promise.all([first, second]);
-        expect(categories).toEqual([to ?? null, to ?? null]);
-        if (failReload) {
+        expect(categories).toEqual([to ?? null]);
+        if (fail) {
           expect(f.service.categoryFilter).toBe('device_sharing');
           expect(page.listError).toContain('设备报警');
-          expect(page.messages[0].id).toBe('first');
-          // A delivery may reconcile the visible rows, not discard the user's retry.
+          f.server.override = req => {
+            if (req.url === api.COLLECTION) categories.push(req.params.get('category'));
+            return undefined;
+          };
           f.messageIds$.next('fresh');
           await tick();
-          expect(categories[2]).toBe('device_sharing');
           expect(page.listError).toContain('设备报警');
           await page.loadFirst('list');
-          expect(categories[3]).toBe(to);
+          expect(categories).toEqual([to, 'device_sharing', to]);
         }
         expect(f.service.categoryFilter).toBe(to);
-        expect(page.messages.map(row => row.id)).toEqual(['fresh']);
+        expect(page.messages.every(row => row.unread && !page.dotFor(row))).toBe(true);
         expect(page.unreadTotal).toBe(0);
-        expect(f.service.nextCursor).toBeNull();
-        expect(f.calls.filter(call => call.method === 'POST')).toHaveLength(emptySnapshot ? 0 : 1);
+        expect(f.calls.every(call => call.method === 'GET')).toBe(true);
       } finally { page.ngOnDestroy(); f.service.reset(); }
     });
 
-  it.each(['success', 'failure'] as const)('retains a failed filter retry through a later mark-all %s', async outcome => {
-    const f = inbox(), page = f.enter(), categories: (string | null)[] = [];
-    const post = new Subject<HttpEvent<unknown>>();
+  it.each(['detail', 'read', 'delete'] as const)('keeps a newer failed alarm filter when a previous %s fails late', async operation => {
+    const f = inbox(), page = f.enter(), late = new Subject<HttpEvent<unknown>>();
+    const categories: (string | null)[] = [];
     try {
       await tick();
       f.server.override = req => {
-        if (req.url === api.MARK_ALL_READ) return post;
+        if (req.url === api.COLLECTION) categories.push(req.params.get('category'));
+        if (req.url === (operation === 'read' ? api.READ('first') : api.DETAIL('first'))) return late;
+      };
+      const action = operation === 'delete' ? page.deleteMessage(page.messages[0]) : page.openMessage(page.messages[0]);
+      await tick();
+      expect(late.observed).toBe(true);
+      if (operation !== 'delete') page.closeDetail();
+      f.server.online = false;
+      await page.selectCategory('device_alarm');
+      expect(page.listError).toContain('设备报警');
+      late.error(new HttpErrorResponse({ status: 503 }));
+      await action;
+      expect(page.listError).toContain('设备报警');
+      if (operation === 'delete') expect(page.actionError).toContain('删除状态待确认');
+      expect(f.service.retryTarget).toEqual({ filters: { category: 'device_alarm', limit: 15 } });
+      expect(page.messages.map(row => row.id)).toEqual(['first']);
+      f.server.online = true;
+      f.server.items = [{ ...item('alarm'), type: 'device.alarm', category: 'device_alarm' }];
+      const retryStart = f.calls.length;
+      await page.loadFirst('list');
+      expect(categories).toEqual(['device_alarm', 'device_alarm']);
+      expect(page.messages.map(row => row.id)).toEqual(['alarm']);
+      expect(f.calls.slice(retryStart).map(c => [c.method, c.url])).toEqual([
+        ['GET', api.COLLECTION], ['GET', api.UNREAD_SUMMARY],
+      ]);
+    } finally { page.ngOnDestroy(); f.service.reset(); }
+  });
+
+  it.each(['delete success', 'delete failure', 'mark-all failure'])('keeps an offline history cursor after a pending %s', async outcome => {
+    const f = dotInbox(), late = new Subject<HttpEvent<unknown>>();
+    const cursors: (string | null)[] = [];
+    f.server.override = req => {
+      if (req.method === 'DELETE' || req.params.has('unread')) return late;
+      if (req.url !== api.COLLECTION) return;
+      const cursor = req.params.get('cursor');
+      cursors.push(cursor);
+      if (f.server.online) return of(response(cursor ? { items: [item('older')], nextCursor: null }
+        : { items: [f.server.items[0]], nextCursor: 'older-page' }));
+    };
+    const page = f.enter();
+    try {
+      await tick();
+      const action = outcome === 'mark-all failure' ? page.markAllRead() : page.deleteMessage(page.messages[0]);
+      await tick();
+      expect(late.observed).toBe(true);
+      f.server.online = false;
+      await page.loadMoreMessages();
+      expect(f.service.retryTarget).toEqual({ cursor: 'older-page' });
+      f.server.online = true;
+      if (outcome === 'delete success') {
+        f.server.items = [];
+        late.next(response({ id: 'first', deletedAt: 2000 }));
+      } else late.error(new HttpErrorResponse({ status: 503 }));
+      await action;
+      expect(f.service.retryTarget).toEqual({ cursor: 'older-page' });
+      if (outcome === 'delete failure') expect(page.actionError).toContain('删除状态待确认');
+      if (outcome === 'mark-all failure') expect(page.actionError).toContain('本机');
+      const before = f.calls.length;
+      await page.loadFirst('list');
+      expect(cursors).toEqual([null, 'older-page', 'older-page']);
+      expect(f.calls.slice(before).map(c => [c.method, c.url])).toEqual([['GET', api.COLLECTION]]);
+      expect(page.messages.map(row => row.id)).toEqual(outcome === 'delete success' ? ['older'] : ['first', 'older']);
+    } finally { page.ngOnDestroy(); f.service.reset(); }
+  });
+
+  it.each(['success', 'failure'] as const)('retains a failed filter retry through a later mark-all %s', async outcome => {
+    const f = dotInbox(), categories: (string | null)[] = [];
+    const snapshot = new Subject<HttpEvent<unknown>>();
+    f.server.override = req => req.url === api.COLLECTION
+      ? of(response({ items: [item('first')], nextCursor: 'first' })) : undefined;
+    const page = f.enter();
+    try {
+      await tick();
+      f.server.override = req => {
+        if (req.params.has('unread')) return snapshot;
         if (req.url === api.COLLECTION) categories.push(req.params.get('category'));
       };
       const marking = page.markAllRead();
@@ -923,19 +1105,18 @@ describe('MessagePage with MessageService', () => {
       await page.selectCategory('device_alarm');
       expect(page.listError).toContain('设备报警');
       f.server.online = true;
-      if (outcome === 'success') {
-        f.server.items = [{ ...item('first'), unread: false, readAt: 1001 }];
-        post.next(response({ marked: 1, readAt: 1001 }));
-      } else post.error(new HttpErrorResponse({ status: 503 }));
+      if (outcome === 'success') snapshot.next(response({ items: f.server.items, nextCursor: null }));
+      else snapshot.error(new HttpErrorResponse({ status: 503 }));
       await marking;
       expect(f.service.categoryFilter).toBeUndefined();
-      expect(page.messages[0].unread).toBe(outcome === 'failure');
+      expect(page.messages[0].unread).toBe(true);
+      expect(page.dotFor(page.messages[0])).toBe(outcome === 'failure' ? 'unseen' : null);
       expect(page.listError).toContain('设备报警');
-      expect(categories).toEqual(outcome === 'success' ? ['device_alarm', null] : ['device_alarm']);
+      expect(categories).toEqual(['device_alarm']);
       await page.loadFirst('list');
       expect(f.service.categoryFilter).toBe('device_alarm');
       expect(page.listError).toBe('');
-      expect(f.calls.filter(call => call.method === 'POST')).toHaveLength(1);
+      expect(f.calls.every(call => call.method === 'GET')).toBe(true);
     } finally { page.ngOnDestroy(); f.service.reset(); }
   });
 
@@ -1193,6 +1374,38 @@ describe('MessagePage with MessageService', () => {
     expect(cursors).toEqual([null, 'again', null, null, null]);
     expect(page.detailItem).toBeNull();
     expect(f.calls.filter(call => call.method !== 'GET')).toEqual([]);
+  });
+
+  it.each(['success', 'missing', 'failure'])('keeps a newer alarm retry when an earlier delete settles with %s', async outcome => {
+    const f = inbox(), page = f.enter(), pending = new Subject<HttpEvent<unknown>>();
+    try {
+      await tick();
+      f.server.override = req => {
+        if (req.method === 'DELETE') return pending;
+        if (req.url === api.DETAIL('remote')) return throwError(() => new HttpErrorResponse({ status: 0 }));
+      };
+      const deleting = page.deleteMessage(page.messages[0]);
+      f.routeTo('remote');
+      await tick();
+      expect(f.service.retryTarget).toEqual({ detailId: 'remote' });
+      if (outcome !== 'failure') f.server.items = [];
+      if (outcome === 'success') pending.next(response({ id: 'first', deletedAt: 1001 }));
+      else if (outcome === 'missing') pending.error(new HttpErrorResponse({ status: 404, error: { errorCode: 'MESSAGE_NOT_FOUND' } }));
+      else pending.error(new HttpErrorResponse({ status: 503 }));
+      await deleting;
+      expect(f.service.retryTarget).toEqual({ detailId: 'remote' });
+      expect(page.pageError).toContain('网络');
+      expect(page.messages).toHaveLength(outcome === 'failure' ? 1 : 0);
+      expect(page.failedNotification?.id).toBe('remote');
+      f.server.override = () => undefined;
+      f.server.items.push({ ...item('remote'), type: 'device.alarm', category: 'device_alarm' });
+      f.calls.length = 0;
+      await page.loadFirst();
+      expect(page.detailItem).toMatchObject({ id: 'remote', unread: false });
+      expect(f.calls.map(c => [c.method, c.url])).toEqual([
+        ['GET', api.DETAIL('remote')], ['POST', api.READ('remote')], ['GET', api.UNREAD_SUMMARY],
+      ]);
+    } finally { page.ngOnDestroy(); f.service.reset(); }
   });
 
   it('keeps an explicit notification retry after a foreground refresh restores only the first page', async () => {

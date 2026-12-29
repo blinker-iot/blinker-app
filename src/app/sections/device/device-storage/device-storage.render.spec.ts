@@ -1,5 +1,5 @@
 import { TestBed } from '@angular/core/testing';
-import { ActivatedRoute, provideRouter } from '@angular/router';
+import { ActivatedRoute, provideRouter, Router } from '@angular/router';
 import { provideIonicAngular } from '@ionic/angular/standalone';
 import { BehaviorSubject, of, Subject } from 'rxjs';
 import { DeviceStoragePage } from './device-storage.page';
@@ -84,10 +84,92 @@ describe('State history production template and read API', () => {
     if (mode === 'failed') expect(f.element.querySelector('[role="alert"]')?.textContent).toContain('尚未取得');
     else expect(f.element.querySelector('[role="status"]')).not.toBeNull();
   });
+  it('passes only a transient filter reference through the real trends link', async () => {
+    const f = await render('empty');
+    f.page.changeKey('power'); await f.fixture.whenStable();
+    const router = TestBed.inject(Router);
+    const navigate = vi.spyOn(router, 'navigateByUrl').mockResolvedValue(true);
+    try {
+      f.element.querySelector<HTMLAnchorElement>('.trends-link')!.click();
+      expect(navigate).toHaveBeenCalledTimes(1);
+      const [target, extras] = navigate.mock.calls[0];
+      expect(target.toString()).toBe('/device-manager/device_a/trends');
+      expect(extras?.replaceUrl).toBe(true);
+      expect(extras?.info).toBeDefined();
+      expect(JSON.stringify(extras?.info)).toBe('{}');
+      expect(extras?.state).toBeUndefined();
+    } finally { navigate.mockRestore(); }
+  });
+  it('keeps the full selected label visible for empty results on a filtered rolling window', async () => {
+    const f = await render('empty');
+    const name = '电源开关'.repeat(6);
+    f.data.device.dict[id].displayMetadata.capabilities[0].displayName = name;
+    f.page.changeKey('power'); await f.fixture.whenStable();
+    expect(f.element.querySelector('.empty-state .selected-field')?.textContent).toBe(name);
+    expect(f.element.querySelector('.history-row')).toBeNull();
+  });
   it('displays genuine empty server results without inserting any samples', async () => {
     const f = await render('empty');
     expect(f.element.querySelector('.empty-state')?.textContent).toContain('该范围暂无服务器观测');
     expect(f.element.querySelector('.history-row')).toBeNull(); expect(f.element.querySelector('.policy-note')).not.toBeNull();
+    expect(f.element.querySelector('.trends-link')?.getAttribute('href')).toContain('/device-manager/device_a/trends');
+    expect(f.http.get).toHaveBeenCalledTimes(1);
+  });
+  it('distinguishes empty and whitespace text from literal labels and preserves the raw values', async () => {
+    const f = await render();
+    const fields = [['', 'YA'], [' ', 'YSA'], ['\n', 'YQo'], ['空文本', 'aeepuuaWh-acrA'], [' x ', 'YyB4IA']];
+    f.http.get.mockImplementationOnce((url: string) => {
+      const row = response(url).body.detail.items[0];
+      return of(response(url, fields.map(([value, cbor], i) => ({ ...row, id: String(100 - i),
+        key: 'note', type: 5, state: { type: 5, cbor, value } }))));
+    });
+    await f.page.refresh(); await f.fixture.whenStable();
+    expect(f.page.state().rows.map(row => row.state.value)).toEqual(fields.map(([value]) => value));
+    expect([...f.element.querySelectorAll('.blank-text')].map(el => el.textContent)).toEqual(['空文本', '仅含空白', '仅含空白']);
+    expect([...f.element.querySelectorAll('.history-row code')].map(el => el.textContent))
+      .toEqual(fields.slice(0, 3).map(([value]) => JSON.stringify(value)));
+    expect([...f.element.querySelectorAll('.history-main span')].map(el => el.textContent)).toEqual(['空文本', ' x ']);
+  });
+  it('makes zero-width and control-only text legible without stripping joined emoji or HTML-like text', async () => {
+    const f = await render();
+    // NUL is rejected by the wire codec. Other C0 controls can reach the view.
+    const hidden = ['\u200b', '\u200d', '\u2060', ' \u200c\t\u200d', '\u0001\u001b', '\ufeff', '\u007f\u0085'];
+    const visible = ['👩🏽‍🔬e\u0301', 'a\u200bb', '仅含不可见字符', '<b>x</b>'];
+    const values = [...hidden, '\u3000\n', ...visible];
+    f.http.get.mockImplementationOnce((url: string) => {
+      const row = response(url).body.detail.items[0];
+      return of(response(url, values.map((value, i) => {
+        const bytes = new TextEncoder().encode(value);
+        const cbor = btoa(String.fromCharCode(0x60 + bytes.length, ...bytes))
+          .replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+        return { ...row, id: String(100 - i), key: 'note', type: 5, state: { type: 5, value, cbor } };
+      })));
+    });
+    await f.page.refresh(); await f.fixture.whenStable();
+    expect(f.page.state().rows.map(row => row.state.value)).toEqual(values);
+    expect([...f.element.querySelectorAll('.blank-text')].map(el => el.textContent))
+      .toEqual([...hidden.map(() => '仅含不可见字符'), '仅含空白']);
+    const escaped = [...f.element.querySelectorAll('.history-row code')].map(el => el.textContent!);
+    expect(escaped).toEqual(['"\\u200b"', '"\\u200d"', '"\\u2060"', '" \\u200c\\t\\u200d"',
+      '"\\u0001\\u001b"', '"\\ufeff"', '"\\u007f\\u0085"', '"\\u3000\\n"']);
+    expect(escaped.map(value => JSON.parse(value))).toEqual(values.slice(0, escaped.length));
+    expect([...f.element.querySelectorAll('.history-main span')].map(el => el.textContent)).toEqual(visible);
+    expect(f.element.querySelector('.history-main b')).toBeNull();
+  });
+  it('disambiguates equal aliases in the picker and rows without querying the decorated text', async () => {
+    const f = await render();
+    const fields = f.data.device.dict[id].displayMetadata.capabilities;
+    fields.push({ ...fields[0], key: 'outlet' });
+    f.http.get.mockImplementation((url: string) => {
+      const row = response(url).body.detail.items[0];
+      return of(response(url, [{ ...row, key: 'outlet' }]));
+    });
+    await f.page.refresh(); await f.fixture.whenStable();
+    const select = f.element.querySelectorAll<HTMLSelectElement>('.query-form select')[1];
+    expect([...select.options].map(option => option.textContent)).toEqual(['全部功能', '电源开关（power）', '电源开关（outlet）']);
+    expect(f.element.querySelector('.history-main strong')?.textContent).toBe('电源开关（outlet）');
+    select.value = 'outlet'; select.dispatchEvent(new Event('change', { bubbles: true })); await f.fixture.whenStable();
+    expect(new URL(f.http.get.mock.calls.at(-1)![0]).searchParams.get('key')).toBe('outlet');
   });
   it('uses the real refresh/range DOM controls for bounded GETs without another State lease or mutation', async () => {
     const f = await render();
@@ -166,6 +248,7 @@ describe('State history production template and read API', () => {
     expect(f.element.querySelector('.history-row')).not.toBeNull();
     f.data.auth.uuid = 'other'; f.data.sessionEpoch += 1; f.data.authDataChanged.next(); await f.fixture.whenStable();
     expect(f.element.querySelector('.history-row')).toBeNull(); expect(f.element.querySelector('h1')?.textContent).toBe('设备');
+    expect(f.element.querySelector('.trends-link')).toBeNull();
     f.page.ionViewWillLeave(); await f.fixture.whenStable(); expect(f.http.get).toHaveBeenCalledTimes(2);
   });
 });

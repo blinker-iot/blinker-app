@@ -45,12 +45,19 @@ type WifiOtaState =
 interface WifiOtaTarget {
   id: string;
   name: string;
+  hostname?: string;
   host: string;
   port: number;
   uploadPath: string;
   username: string;
   password: string;
   txt: Record<string, string>;
+}
+
+interface DiscoveryScan {
+  listeners: PluginListenerHandle[];
+  watchStarted: boolean;
+  timer?: ReturnType<typeof setTimeout>;
 }
 
 interface HttpUpload {
@@ -107,18 +114,18 @@ export class WifiOtaPage implements OnInit, OnDestroy {
   protected unconfirmedUpload = false;
   statusMessage = '请选择固件并填写目标地址';
   statusDetail = '';
-  isScanning = false;
 
   readonly isNative = Capacitor.isNativePlatform();
   readonly formatBytes = formatBytes;
   readonly signed = new SignedOta();
   signedMode = false;
 
-  private scanTimer?: ReturnType<typeof setTimeout>;
-  private watchStarted = false;
-  private discoverListener?: PluginListenerHandle;
-  private errorListener?: PluginListenerHandle;
-  private scanSession = 0;
+  // Every page uses the same native type/domain. Keep the owner visible
+  // through teardown so a replacement can await its final unwatch.
+  private static scanOwner?: WifiOtaPage;
+  private scan?: DiscoveryScan;
+  private scanTransition = Promise.resolve();
+  private discoveredTarget?: WifiOtaTarget;
   private activeUpload?: HttpUpload;
   private destroyed = false;
 
@@ -148,6 +155,10 @@ export class WifiOtaPage implements OnInit, OnDestroy {
 
   get isBusy(): boolean {
     return this.signed.busy || ['preparing', 'uploading', 'verifying'].includes(this.state);
+  }
+
+  get isScanning(): boolean {
+    return !!this.scan;
   }
 
   get canUpload(): boolean {
@@ -216,73 +227,82 @@ export class WifiOtaPage implements OnInit, OnDestroy {
   }
 
   async startDiscovery(): Promise<void> {
-    if (this.isBusy || this.signedMode) return;
+    if (this.destroyed || this.isBusy || this.signedMode) return;
     if (!this.isNative) {
       this.resetStatus('自动发现不可用', '浏览器不支持 mDNS 扫描，请手动填写设备地址', 'error');
       return;
     }
 
-    await this.stopDiscovery(false);
-    if (this.destroyed || this.isBusy || this.signedMode) return;
-    const session = ++this.scanSession;
-    this.targets = [];
-    this.isScanning = true;
+    // Retire the old selection before awaiting native listener cleanup.
+    this.replaceTargets([]);
+    const previous = WifiOtaPage.scanOwner;
+    if (previous && previous !== this && previous.isScanning) {
+      previous.replaceTargets([]);
+      if (previous.state === 'idle') previous.resetStatus('已停止搜索局域网 OTA 设备');
+    }
+    const stopping = (previous ?? this).stopDiscovery(false);
+    const scan: DiscoveryScan = { listeners: [], watchStarted: false };
+    WifiOtaPage.scanOwner = this;
+    this.scan = scan;
     this.resetStatus('正在搜索局域网 OTA 设备…', '通过 _arduino._tcp mDNS 服务发现');
 
+    // Native watch/unwatch share a service key. Register only after the old
+    // watch and both handles have settled, including any late registration.
+    const opening = stopping.then(() => this.openDiscovery(scan));
+    this.scanTransition = opening.catch(() => undefined); // cleanup also runs after partial setup
     try {
-      this.discoverListener = await Mdns.addListener('discover', (event) => {
-        if (
-          session !== this.scanSession ||
-          !this.isScanning ||
-          !this.isArduinoService(event.service)
-        )
-          return;
-        this.zone.run(() => this.handleDiscovery(event));
-      });
-
-      this.errorListener = await Mdns.addListener('error', (event) => {
-        if (
-          session !== this.scanSession ||
-          !this.isScanning ||
-          !this.isArduinoError(event)
-        )
-          return;
-        this.zone.run(() => this.handleDiscoveryError(event));
-      });
-
-      await Mdns.watch(MDNS_REQUEST);
-      if (this.destroyed || session !== this.scanSession || !this.isScanning) {
-        await Mdns.unwatch(MDNS_REQUEST).catch(() => undefined);
-        await this.removeDiscoveryListeners();
-        return;
-      }
-      this.watchStarted = true;
-      this.clearScanTimer();
-      this.scanTimer = setTimeout(() => void this.stopDiscovery(), 8000);
+      await opening;
     } catch (error) {
-      if (session !== this.scanSession) return;
-      await this.removeDiscoveryListeners();
-      if (session !== this.scanSession || this.destroyed || this.isBusy) return;
-      this.isScanning = false;
+      if (this.scan !== scan) return;
+      this.replaceTargets([]);
       const detail = this.errorMessage(error);
       this.resetStatus('自动发现不可用', detail, 'error');
-      await this.showToast(detail);
+      const closing = this.stopDiscovery(false);
+      const cleanup = this.scanTransition;
+      await closing;
+      if (cleanup === this.scanTransition && !WifiOtaPage.scanOwner && !this.destroyed && !this.isBusy && !this.signedMode) {
+        await this.showToast(detail);
+      }
     }
   }
 
+  private async openDiscovery(scan: DiscoveryScan): Promise<void> {
+    if (this.scan !== scan) return;
+    scan.listeners.push(await Mdns.addListener('discover', event => {
+      if (this.scan !== scan || !this.isArduinoService(event.service)) return;
+      this.zone.run(() => this.handleDiscovery(event));
+    }));
+    if (this.scan !== scan) return;
+    scan.listeners.push(await Mdns.addListener('error', event => {
+      if (this.scan !== scan || !this.isArduinoError(event)) return;
+      this.zone.run(() => this.handleDiscoveryError(event));
+    }));
+    if (this.scan !== scan) return;
+
+    await Mdns.watch(MDNS_REQUEST);
+    scan.watchStarted = true;
+    if (this.scan !== scan) return;
+    scan.timer = setTimeout(() => {
+      if (this.scan === scan) void this.stopDiscovery();
+    }, 8000);
+  }
+
   async stopDiscovery(updateStatus = true): Promise<void> {
-    this.clearScanTimer();
-    const wasScanning = this.isScanning;
-    this.scanSession += 1;
-    this.isScanning = false;
+    const scan = this.scan;
+    if (!scan || WifiOtaPage.scanOwner !== this) return this.scanTransition;
+    this.scan = undefined;
+    if (scan.timer !== undefined) clearTimeout(scan.timer);
 
-    if (this.watchStarted) {
-      this.watchStarted = false;
-      await Mdns.unwatch(MDNS_REQUEST).catch(() => undefined);
-    }
-    await this.removeDiscoveryListeners();
+    const closing = this.scanTransition.then(async () => {
+      if (scan.watchStarted) await Mdns.unwatch(MDNS_REQUEST).catch(() => undefined);
+      await Promise.all(scan.listeners.map(handle => handle.remove().catch(() => undefined)));
+    });
+    this.scanTransition = closing;
+    await closing;
 
-    if (wasScanning && updateStatus && !this.destroyed && !this.isBusy && !this.isScanning && this.state === 'idle') {
+    if (closing !== this.scanTransition || WifiOtaPage.scanOwner !== this) return;
+    WifiOtaPage.scanOwner = undefined;
+    if (updateStatus && !this.destroyed && !this.isBusy && this.state === 'idle') {
       this.resetStatus(
         this.targets.length ? `发现 ${this.targets.length} 台 OTA 设备` : '未发现 OTA 设备',
         this.targets.length ? '选择设备可自动填入连接参数' : '可在下方手动填写 IP 地址'
@@ -291,7 +311,8 @@ export class WifiOtaPage implements OnInit, OnDestroy {
   }
 
   selectTarget(target: WifiOtaTarget): void {
-    if (this.isBusy) return;
+    if (this.destroyed || this.isBusy || this.signedMode || !this.targets.includes(target)) return;
+    this.discoveredTarget = target;
     this.selectedTargetId = target.id;
     this.host = target.host;
     this.port = target.port;
@@ -303,8 +324,16 @@ export class WifiOtaPage implements OnInit, OnDestroy {
 
   connectionEdited(targetChanged = false): void {
     if (this.destroyed || this.isBusy || this.signedMode) return;
-    if (targetChanged) this.selectedTargetId = '';
-    if (this.isScanning) return;
+    if (targetChanged) {
+      this.selectedTargetId = '';
+      if (this.discoveredTarget) {
+        // A different destination must not inherit Basic auth. When only
+        // the port, path or scheme changed, we still rely on the mDNS host.
+        this.clearTargetCredentials();
+        if (this.host.trim() !== this.discoveredTarget.host) this.discoveredTarget = undefined;
+      }
+    }
+    if (this.isScanning && !targetChanged) return;
     // Keep actionable errors while editing settings for the same endpoint.
     if (!targetChanged && this.state === 'error' && !this.unconfirmedUpload) {
       this.progress = 0;
@@ -330,7 +359,13 @@ export class WifiOtaPage implements OnInit, OnDestroy {
       return;
     }
 
-    this.saveTarget();
+    try {
+      this.saveTarget();
+    } catch {
+      // No request has started. Keep any warning from an earlier transfer.
+      this.resetStatus('本次固件未发送', '无法保存 OTA 目标，请检查本机存储后重试。', 'error');
+      return;
+    }
     const attempt: HttpUpload = { awaitingResponse: false };
     this.activeUpload = attempt;
     this.unconfirmedUpload = false;
@@ -393,25 +428,53 @@ export class WifiOtaPage implements OnInit, OnDestroy {
     const request = this.activeUpload?.request;
     this.activeUpload = undefined;
     request?.abort();
-    this.clearScanTimer();
     void this.stopDiscovery(false);
+  }
+
+  private clearTargetCredentials(): void {
+    this.username = '';
+    this.password = '';
+    this.passwordVisible = false;
+  }
+
+  private replaceTargets(targets: WifiOtaTarget[]): void {
+    this.targets = targets;
+    if (!this.discoveredTarget || targets.includes(this.discoveredTarget)) return;
+
+    this.discoveredTarget = undefined;
+    this.selectedTargetId = '';
+    this.host = '';
+    this.port = 65280;
+    this.uploadPath = '/sketch';
+    this.clearTargetCredentials();
+    this.resetStatus('原 OTA 设备已移除或变更，请重新选择设备或手动填写地址', '', 'error');
   }
 
   private handleDiscovery(result: MdnsWatchEvent): void {
     if (this.destroyed || !this.isScanning) return;
+    // The watch already scopes type/domain. A removal may only carry the
+    // instance name. Only ignore a duplicate of a still-listed resolution.
+    const id = result.service.name?.toLowerCase();
     const target = this.serviceToTarget(result.service);
-    if (!target) return;
-
-    if (result.action === 'removed') {
-      this.targets = this.targets.filter((item) => item.id !== target.id);
-      return;
-    }
-
-    this.targets = [
-      target,
-      ...this.targets.filter((item) => item.id !== target.id),
-    ].sort((left, right) => left.name.localeCompare(right.name, 'zh-CN'));
+    if (result.action === 'resolved' && target && this.targets.some(item => this.sameResolution(item, target))) return;
+    const next = this.targets.filter(item => {
+      if (item.id === id) return false;
+      if (result.action === 'removed' && id) return true;
+      return !target || item.host !== target.host || item.port !== target.port;
+    });
+    if (result.action === 'resolved' && target && id) next.push(target);
+    this.replaceTargets(next.sort((left, right) => left.name.localeCompare(right.name, 'zh-CN')));
     this.cdr.detectChanges();
+  }
+
+  private sameResolution(a: WifiOtaTarget, b: WifiOtaTarget): boolean {
+    // A new fallback address can trigger another resolution. Compare the
+    // preferred endpoint and announcement, never the user's edited fields.
+    return a.id === b.id && a.name === b.name && a.hostname === b.hostname &&
+      a.host === b.host && a.port === b.port && a.uploadPath === b.uploadPath &&
+      a.username === b.username && a.password === b.password &&
+      Object.keys(a.txt).length === Object.keys(b.txt).length &&
+      Object.keys(a.txt).every(key => Object.prototype.hasOwnProperty.call(b.txt, key) && a.txt[key] === b.txt[key]);
   }
 
   private handleDiscoveryError(event: MdnsErrorEvent): void {
@@ -421,6 +484,7 @@ export class WifiOtaPage implements OnInit, OnDestroy {
       return;
     }
 
+    this.replaceTargets([]);
     this.resetStatus('自动发现不可用', this.errorMessage(event), 'error');
     void this.stopDiscovery(false);
   }
@@ -441,8 +505,9 @@ export class WifiOtaPage implements OnInit, OnDestroy {
       '/sketch'
     );
     return {
-      id: `${host}:${port}:${uploadPath}`,
+      id: service.name?.toLowerCase(),
       name: service.name || service.hostname || `${host}:${port}`,
+      hostname: service.hostname,
       host,
       port,
       uploadPath: this.normalizePath(uploadPath),
@@ -644,11 +709,6 @@ export class WifiOtaPage implements OnInit, OnDestroy {
       : detail;
   }
 
-  private clearScanTimer(): void {
-    if (this.scanTimer) clearTimeout(this.scanTimer);
-    this.scanTimer = undefined;
-  }
-
   private isArduinoService(service: MdnsService): boolean {
     return (
       service.type.toLowerCase() === MDNS_REQUEST.type &&
@@ -662,17 +722,6 @@ export class WifiOtaPage implements OnInit, OnDestroy {
     if (event.domain && event.domain.toLowerCase() !== MDNS_REQUEST.domain)
       return false;
     return true;
-  }
-
-  private async removeDiscoveryListeners(): Promise<void> {
-    const discoverListener = this.discoverListener;
-    const errorListener = this.errorListener;
-    this.discoverListener = undefined;
-    this.errorListener = undefined;
-    await Promise.all([
-      discoverListener?.remove().catch(() => undefined),
-      errorListener?.remove().catch(() => undefined),
-    ]);
   }
 
   private errorMessage(error: unknown): string {

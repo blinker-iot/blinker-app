@@ -4,6 +4,9 @@
 @include c.base;
 @include c.fills-rows;
 
+// Unparsed previews may reach this component before layout migration.
+:host(.slider-fallback) { display: contents; }
+
 .lv-row {
   flex: 1;
   min-width: 0;

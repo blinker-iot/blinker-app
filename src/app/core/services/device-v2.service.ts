@@ -7,6 +7,7 @@ import { getServiceRegion, type ServiceRegion } from '../../configs/service-regi
 import { assertDeviceV2AccountContext, captureDeviceV2AccountContext } from '../device-v2/account-scope';
 import { base64UrlEncode } from '../device-v2/base64url';
 import { DeviceV2AccountClient, DeviceV2AccountState, DeviceV2AccountSuspendedError } from '../device-v2/account-client';
+import { isGatewayRoutedDevice } from '../device-v2/device-routing';
 import { wiFiProvCloudBoundary } from '../device-v2/provisioning/wifiprov-cloud-boundary';
 import { openMqttDeviceV2Channel } from '../device-v2/mqtt-channel';
 import { GATEWAY_NO_AUTH_REPLAY } from '../injectable/server.interceptor';
@@ -14,6 +15,8 @@ import { AccountConnectionResponse, GatewayHttpError } from '../model/response.m
 import {
   BBP2_MAX_FRAME_BYTES,
   DeviceV2Ack,
+  DeviceV2CommandFeedback,
+  DeviceV2CommandScope,
   DeviceV2EndpointAccess,
   DeviceV2EndpointKind,
   DeviceV2Manifest,
@@ -27,6 +30,7 @@ import {
   decodeEndpointValue,
 } from '../protocol/device-v2';
 import { DataService } from './data.service';
+import { ReceivedShareRefreshService } from './received-share-refresh.service';
 import { UserService } from './user.service';
 import { DeviceV2ManifestCache } from './device-v2-manifest-cache.service';
 import { DeviceV2DemandOwner, DeviceV2DirectOwner } from '../protocol/device-v2/connection-demand';
@@ -59,8 +63,13 @@ interface BrokerSnapshotState extends BrokerSnapshotResource {
 export class DeviceV2Service implements OnDestroy {
   readonly state = new BehaviorSubject<DeviceV2AccountState>('idle');
   readonly store: DeviceV2Store;
+  private readonly commandChanges = new Subject<string>();
+  readonly commandFeedbackChanges = this.commandChanges.asObservable();
   private readonly client: DeviceV2AccountClient;
   private accountId?: string;
+  private inventoryReset?: Promise<void>;
+  private inventoryRead = 0;
+  private localGeneration = 0;
   private readonly unsubscribeBoundary: () => void;
   private readonly localPause = signal<{
     account: string; epoch: number; authority: string; blocked: boolean;
@@ -74,6 +83,7 @@ export class DeviceV2Service implements OnDestroy {
   // account epoch and grant. A null entry marks a late, unowned Store update.
   private readonly inventoryPresence = new Map<string, {
     scope: object; device: object; cloudReachable: boolean | null; cloudLastSeenAt: number | null;
+    presenceLost: boolean;
   } | null>();
 
   constructor(
@@ -85,6 +95,28 @@ export class DeviceV2Service implements OnDestroy {
     this.client = new DeviceV2AccountClient(
       signal => this.readConnectionCredential(signal),
       (response, signal) => openMqttDeviceV2Channel(response.mqtt, undefined, signal),
+      {
+        // This callback only supplies the local access fence. The session
+        // requests the actual field bitmap from the negotiated physical route.
+        commandAccess: ({ account }): DeviceV2CommandScope | undefined => {
+          if (!account?.accountId || account.accountId !== data.auth?.uuid) return;
+          const authority = API.BASE_URL;
+          const epoch = data.sessionEpoch;
+          return (id, _fingerprint, key) => {
+            if (authority !== API.BASE_URL || epoch !== data.sessionEpoch || account.accountId !== data.auth?.uuid
+              || wiFiProvCloudBoundary.blocked || !manifestCache.canDisplay(id)) return;
+            const device = data.getDevice(id);
+            if (device?.config?.mode !== 'bbp2' || !device.cloudEnabled || device.deviceType === 'edge-hub'
+              || isGatewayRoutedDevice(device) || device.config.disabled || device.config.isPreview) return;
+            if (device.config.isShared && (device.data?.canCommand !== true
+              || (device.data.commandEndpointKeys !== null && (!Array.isArray(device.data.commandEndpointKeys)
+                || !device.data.commandEndpointKeys.includes(key))))) return;
+            const grant = manifestCache.scope(id);
+            return grant ? { grant, device } : undefined;
+          };
+        },
+        onCommandFeedback: id => zone.run(() => this.commandChanges.next(id)),
+      },
     );
     this.store = this.client.store;
     // The account store outlives individual device grants. Presence updates
@@ -103,7 +135,7 @@ export class DeviceV2Service implements OnDestroy {
     this.unsubscribeBoundary = wiFiProvCloudBoundary.subscribe(blocked => {
       if (blocked) {
         this.rememberLocalPause();
-        this.cancelCloudWork();
+        this.cancelCloudWork('local');
       } else {
         // Release is not a new demand for MQTT. Keep the home action until
         // the user refreshes inventory or another permitted read reconnects.
@@ -126,9 +158,17 @@ export class DeviceV2Service implements OnDestroy {
         }
         return;
       }
-      if (current.device !== data.getDevice(logicalDeviceId)) return;
+      const device = data.getDevice(logicalDeviceId);
+      if (!device || current.device !== device) return;
+      const firstLoss = snapshot.cloudPresenceLost === true && !current.presenceLost;
+      current.presenceLost = snapshot.cloudPresenceLost === true;
       current.cloudReachable = snapshot.cloudReachable;
       current.cloudLastSeenAt = snapshot.cloudLastSeenAt;
+      if (firstLoss && device.config?.isShared && device.data?.shareId && !wiFiProvCloudBoundary.blocked
+        && !this.migrationRefresh && current.scope === manifestCache.scope(logicalDeviceId)
+        && manifestCache.canDisplay(logicalDeviceId)) {
+        this.injector.get(ReceivedShareRefreshService).hint();
+      }
       data.updateDeviceV2Presence(logicalDeviceId, current.cloudReachable, current.cloudLastSeenAt);
     }));
     data.deviceDataLoader.subscribe(loaded => {
@@ -144,23 +184,39 @@ export class DeviceV2Service implements OnDestroy {
       this.state.next(value);
     }));
     this.accountId = data.auth?.uuid;
+    let accountEpoch = data.sessionEpoch;
     data.authDataChanged.subscribe(() => {
       const nextAccountId = data.auth?.uuid;
       const identityChanged = !data.auth
         || (this.migrationRefresh && this.migrationRefresh.epoch !== data.sessionEpoch)
-        || (this.accountId !== undefined && nextAccountId !== this.accountId);
+        || (this.accountId !== undefined && (nextAccountId !== this.accountId || accountEpoch !== data.sessionEpoch));
       this.accountId = nextAccountId;
+      accountEpoch = data.sessionEpoch;
       if (identityChanged) {
         this.localPause.set(undefined);
-        void this.client.reset().catch(() => undefined);
+        void this.resetInventoryPresence().catch(() => undefined);
       }
     });
   }
 
+  private resetInventoryPresence(): Promise<void> {
+    ++this.inventoryRead;
+    // Stop the old channel immediately. Its asynchronous teardown clears the
+    // store, so a new inventory must wait for all prior closes.
+    const previous = this.inventoryReset;
+    const reset = this.client.reset();
+    const settled = Promise.all([previous, reset.catch(() => undefined)]).then(() => {
+      if (this.inventoryReset === settled) this.inventoryReset = undefined;
+    });
+    this.inventoryReset = settled;
+    return settled.then(() => reset);
+  }
+
   ngOnDestroy(): void {
     this.unsubscribeAccess();
-    this.cancelCloudWork();
+    this.cancelCloudWork('stop');
     this.cancelReads.complete();
+    this.commandChanges.complete();
     this.unsubscribeBoundary();
     void this.client.stop().catch(() => undefined);
   }
@@ -191,11 +247,14 @@ export class DeviceV2Service implements OnDestroy {
 
   stop(): Promise<void> {
     this.localPause.set(undefined);
-    this.cancelCloudWork();
+    this.cancelCloudWork('stop');
     return this.client.stop();
   }
 
-  private cancelCloudWork(): void {
+  private cancelCloudWork(reason: 'local' | 'stop'): void {
+    // Local pauses cloud demand but the current rows still need display state.
+    if (reason === 'local') ++this.localGeneration;
+    else ++this.inventoryRead;
     if (this.migrationRefresh) this.migrationRefresh.cancelled = true;
     this.cancelReads.next();
   }
@@ -246,7 +305,7 @@ export class DeviceV2Service implements OnDestroy {
     this.assertRefreshSession(refresh);
     this.cancelReads.next();
     try {
-      await this.client.reset();
+      await this.resetInventoryPresence();
     } finally {
       if (this.isCurrentRefresh(refresh)) {
         for (const id of this.data.device.list) {
@@ -292,8 +351,16 @@ export class DeviceV2Service implements OnDestroy {
     return this.client.reserveDirectPriority(logicalDeviceId, signal);
   }
 
-  command(logicalDeviceId: string, endpointKey: string, value: unknown): Promise<DeviceV2Ack> {
-    return this.client.command(logicalDeviceId, endpointKey, value);
+  command(logicalDeviceId: string, endpointKey: string, value: unknown, legacyOnly = false): Promise<DeviceV2Ack> {
+    return this.client.command(logicalDeviceId, endpointKey, value, legacyOnly);
+  }
+
+  commandFeedback(id: string, key: string): DeviceV2CommandFeedback | undefined {
+    return this.client.commandFeedback(id, key);
+  }
+
+  retireCommandFeedback(id: string): void {
+    this.client.retireCommandFeedback(id);
   }
 
   openTelemetry(
@@ -529,7 +596,14 @@ export class DeviceV2Service implements OnDestroy {
     return undefined;
   }
 
-  private watchInventoryPresence(data: DataService): Promise<void> {
+  private async watchInventoryPresence(data: DataService): Promise<void> {
+    const read = ++this.inventoryRead;
+    const blocked = wiFiProvCloudBoundary.blocked;
+    const localGeneration = this.localGeneration;
+    if (this.inventoryReset) {
+      await this.inventoryReset;
+      if (read !== this.inventoryRead || !data.auth || !data.deviceDataLoader.value) return;
+    }
     const logicalDeviceIds: string[] = [];
     for (const logicalDeviceId of data.device.list) {
       const device = data.device.dict[logicalDeviceId];
@@ -548,7 +622,7 @@ export class DeviceV2Service implements OnDestroy {
       const previous = this.inventoryPresence.get(logicalDeviceId);
       if (previous === null) this.store.clear(logicalDeviceId);
       const current = previous?.scope === scope ? previous
-        : { scope, device, cloudReachable: null, cloudLastSeenAt: null };
+        : { scope, device, cloudReachable: null, cloudLastSeenAt: null, presenceLost: false };
       current.device = device;
       this.inventoryPresence.set(logicalDeviceId, current);
       const presence = device.data;
@@ -572,7 +646,18 @@ export class DeviceV2Service implements OnDestroy {
         data.updateDeviceV2Presence(logicalDeviceId, current.cloudReachable, current.cloudLastSeenAt);
       }
     }
-    if (wiFiProvCloudBoundary.blocked && logicalDeviceIds.length) this.rememberLocalPause();
+    // A synchronous store listener may have replaced the login or the inventory.
+    if (read !== this.inventoryRead) return;
+    if ((blocked || localGeneration !== this.localGeneration) && logicalDeviceIds.length) {
+      this.rememberLocalPause();
+      if (!wiFiProvCloudBoundary.blocked) {
+        // Keep all cards for the next explicit connection, even if Local ended
+        // before the previous login's channel finished closing.
+        this.localPause.update(pause => this.state.value === 'stopped' && pause
+          ? { ...pause, blocked: false } : undefined);
+        return this.client.watchPresence(logicalDeviceIds, { connect: false });
+      }
+    }
     return this.client.watchPresence(logicalDeviceIds);
   }
 }

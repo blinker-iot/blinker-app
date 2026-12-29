@@ -4,12 +4,14 @@ import type { BlinkerDevice } from '../../../core/model/device.model';
 import type { LegacyImportRecord } from '../../../core/model/legacy-import.model';
 import type { DataService } from '../../../core/services/data.service';
 import { LegacyDeviceThemeService } from '../../../core/services/legacy-device-theme.service';
+import { ThemeLinkService } from '../../../core/services/theme-link';
+import { homeCardStyle, saveHomeCardStyle } from '../../../core/services/home-card-style';
 import type { LegacyImportService } from '../../../core/services/legacy-import.service';
 import { originalSkin, readOriginalDocument } from '../../../device/imported-layout/imported-document';
 import { originalAiArrangement, originalAiTiles } from '../../../device/imported-layout/original-ai-layout';
 import { originalDraftKey, restoreOriginalDraft, restoreOriginalSkin, storeOriginalDraft,
   type DraftEntry, type NativeOriginalContext } from '../../../device/imported-layout/original-draft';
-import { OriginalLayoutApplyService, OriginalLayoutDraftError } from './original-layout-apply.service';
+import { OriginalLayoutApplyService, OriginalLayoutDraftError, readTemplateLayout } from './original-layout-apply.service';
 import { markOriginalEditing } from './original-layout-editing';
 
 describe('OriginalLayoutApplyService', () => {
@@ -34,6 +36,69 @@ describe('OriginalLayoutApplyService', () => {
     return { device, data, imports, themes, service };
   }
   afterEach(() => { markOriginalEditing(native); localStorage.clear(); vi.restoreAllMocks(); });
+
+  const template = '{¨config¨{¨background¨{¨img¨¨assets/img/bg/1.jpg¨}}¨dashboard¨|{¨type¨¨tex¨¨t0¨¨温度¨}{¨type¨¨num¨¨key¨¨temp¨¨val¨Ê}÷}';
+  function templateTarget() {
+    const f = setup();
+    const data = Object.assign(f.data, { deviceLoadError: { value: null as unknown } });
+    Object.assign(f.device, { cloudEnabled: true, tenantId: 'owner-tenant' });
+    Object.assign(f.device.config, { disabled: false, isShared: false, canEditConsole: true });
+    const record = { logicalDeviceId: id, revision: 0, layout: null, defaultMode: 'normal', availableModes: ['normal'],
+      capabilities: { canEditConsole: true, canRead: true }, uiConfig: {} };
+    const consoles = { get: vi.fn(async () => record) };
+    const service = new OriginalLayoutApplyService(data as any, f.imports as any, f.themes, consoles as any);
+    return { ...f, data, record, consoles, service, key: originalDraftKey(native, data.auth)! };
+  }
+
+  it('loads the public template on an empty board, checks permission twice and keeps no old readings', async () => {
+    const { service, device, consoles, themes, key } = templateTarget();
+    const plan = await service.prepareTemplate(device, template, () => true);
+    expect(plan?.replacing).toBe(false);
+    expect(localStorage.getItem(key)).toBeNull();
+    expect(themes.readNative(id)).toBe('modern');
+    const [first, second] = await Promise.all([plan!.confirm(), plan!.confirm()]);
+    expect([first, second]).toEqual([true, false]);
+    expect(consoles.get.mock.calls).toEqual([[id], [id]]);
+    const saved = localStorage.getItem(key)!;
+    const layout = restoreOriginalDraft(saved, empty)!;
+    expect(layout.map(row => row.widget.type)).toEqual(['tex', 'num']);
+    expect(layout[0].widget['t0']).toBe('温度');
+    expect(layout[1].widget['val']).toBeUndefined();
+    expect(restoreOriginalSkin(saved, empty)?.background.img).toBe('assets/img/bg/1.jpg');
+    expect(themes.readNative(id)).toBe('legacy');
+  });
+
+  it.each(['epoch', 'lost-role', 'lost-edit', 'expired', 'preview', 'stale', 'custom', 'shared', 'revision',
+    'editing', 'draft', 'cancel', 'mode-save', 'wrong-id', 'debug'] as const)('protects existing 2.0 board on %s', async change => {
+    const f = templateTarget();
+    const previous = storeOriginalDraft(f.key, empty, entries, originalSkin(empty))!;
+    let active = true;
+    const plan = await f.service.prepareTemplate(f.device, template, () => active);
+    expect(plan?.replacing).toBe(true);
+    if (change === 'epoch') f.data.sessionEpoch++;
+    if (change === 'lost-role') f.record.capabilities.canEditConsole = false;
+    if (change === 'lost-edit') f.device.config.canEditConsole = false;
+    if (change === 'expired') f.device.config.disabled = true;
+    if (change === 'preview') f.device.config.isPreview = true;
+    if (change === 'stale') f.data.deviceLoadError.value = new Error();
+    if (change === 'custom') f.record.defaultMode = 'custom';
+    if (change === 'debug') f.device.config.component = 'TestDashboard';
+    if (change === 'shared') f.device.config.isShared = true;
+    if (change === 'revision') f.record.revision++;
+    if (change === 'wrong-id') f.record.logicalDeviceId = 'another';
+    if (change === 'editing') markOriginalEditing(native, id);
+    if (change === 'draft') localStorage.setItem(f.key, 'changed-elsewhere');
+    if (change === 'cancel') active = false;
+    if (change === 'mode-save') vi.spyOn(f.themes, 'saveNative').mockReturnValue(false);
+    expect(await plan!.confirm()).toBe(false);
+    expect(localStorage.getItem(f.key)).toBe(change === 'draft' ? 'changed-elsewhere' : previous);
+    expect(f.themes.readNative(id)).toBe('modern');
+  });
+
+  it('rejects embedded credentials even in unused metadata before handing the layout to the guide or clipboard', () => {
+    expect(() => readTemplateLayout('{"dashboard":[{"type":"tex","meta":{"authKey":"fixture"}}]}')).toThrow();
+    expect(() => readTemplateLayout('{"dashboard":[]}')).toThrow();
+  });
 
   it('uses the native editor key, writes only after confirmation and does not alter the modern config', async () => {
     const { service, device, data, themes } = setup();
@@ -266,6 +331,35 @@ describe('OriginalLayoutApplyService', () => {
     expect(await service.selectModern(device, () => true)).toBe(true);
     expect(read()).toBe('modern');
     expect(localStorage.getItem(key)).toBe(original);
+  });
+
+  it.each([true, false])('opens the confirmed AI layout over an opposite linked palette without changing other devices (migrated %s)', async migrated => {
+    const { service, device, data } = setup(migrated ? [linked] : []);
+    const owner = data as unknown as DataService;
+    const link = new ThemeLinkService(owner, { get: () => ({ theme: 'light' }) } as never);
+    const read = () => {
+      const reopened = new LegacyDeviceThemeService(owner);
+      return migrated ? reopened.read(linked) : reopened.readNative(id);
+    };
+    const previous = homeCardStyle();
+    try {
+      expect(link.selectDevice('natural')).toBe(true);
+      const preview = await service.prepare(device);
+      expect(read()).toBe('modern');
+      expect(preview!.confirm(entries, fields)).toBe(true);
+      expect(read()).toBe('legacy');
+      expect(link.deviceDefault()).toBe('natural');
+      expect(homeCardStyle()).toBe('modern');
+      expect(new LegacyDeviceThemeService(owner).readNative('other')).toBe('modern');
+      expect(link.selectDevice('legacy')).toBe(true);
+      expect(await service.selectModern(device, () => true)).toBe(true);
+      expect(read()).toBe('modern');
+      expect(link.deviceDefault()).toBe('legacy');
+      expect(homeCardStyle()).toBe('classic');
+      expect(new LegacyDeviceThemeService(owner).readNative('other')).toBe('legacy');
+      expect(link.selectDevice('legacy')).toBe(true);
+      expect(read()).toBe('legacy');
+    } finally { saveHomeCardStyle(previous); }
   });
 
   it('does not switch the preference when an account changes while resolving the device', async () => {

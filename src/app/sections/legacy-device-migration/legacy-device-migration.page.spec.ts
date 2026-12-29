@@ -543,9 +543,9 @@ describe('legacy device automatic import', () => {
       if (change !== 'destroy') page.ngOnDestroy();
     });
 
-  it('explains when only a card exists, then retries the detail without granting access from the card', async () => {
+  it.each([0, 425, 429])('explains when only a card exists (%i), then retries without granting access from the card', async status => {
     const { data, nav, router } = harness();
-    const detail = vi.fn().mockRejectedValueOnce(new HttpErrorResponse({ status: 0 }))
+    const detail = vi.fn().mockRejectedValueOnce(new HttpErrorResponse({ status }))
       .mockResolvedValueOnce(item);
     const route = { snapshot: { paramMap: convertToParamMap({ collection: item.sourceCollection, sourceId: item.sourceId }) } };
     const page = new LegacyDeviceMigrationPage({ detail } as any, data as any, route as any, nav as any, router as any);
@@ -1202,6 +1202,60 @@ describe('legacy device automatic import', () => {
     page.ngOnDestroy();
   });
 
+  it('retries the directory instead of applying a partial theme or asking for the old login during an outage', async () => {
+    const { imports, page: unused, themes, nav, data } = harness();
+    unused.ngOnDestroy();
+    const all = Array.from({ length: 100 }, (_, i): LegacyImportRecord => ({
+      ...item, sourceCollection: 'devices', sourceId: (i + 1).toString(16).padStart(24, '0'),
+    }));
+    const previews = all.slice(0, 12).map(row => ({ ...row, previewOnly: true as const }));
+    const load = vi.fn()
+      .mockImplementationOnce(async () => {
+        imports.records.next([...previews, ...all.slice(12)]);
+        throw new HttpErrorResponse({ status: 503 });
+      })
+      .mockImplementationOnce(async () => {
+        imports.records.next(previews);
+        throw new HttpErrorResponse({ status: 503 });
+      })
+      .mockImplementationOnce(async () => imports.records.next(all));
+    Object.assign(imports, { load });
+    await TestBed.configureTestingModule({ imports: [LegacyDeviceMigrationPage], providers: [
+      provideRouter([]), provideIonicAngular({ animated: false }),
+      { provide: DataService, useValue: data }, { provide: LegacyImportService, useValue: imports },
+      { provide: LegacyDeviceThemeService, useValue: themes }, { provide: NavController, useValue: nav },
+    ] }).compileComponents();
+    const fixture = TestBed.createComponent(LegacyDeviceMigrationPage);
+    const page = fixture.componentInstance;
+    const root: HTMLElement = fixture.nativeElement;
+    await page.ionViewWillEnter();
+    for (const count of [100, 12]) {
+      fixture.detectChanges();
+      expect(imports.records.value).toHaveLength(count);
+      expect(root.querySelector('.apply-existing, input[name=password]')).toBeNull();
+      expect(page.existingCount).toBe(0);
+      await page.showSaved();
+      await page.openWithTheme();
+      expect(page.themeCount).toBe(0);
+      expect(themes.saveBatch).not.toHaveBeenCalled();
+      expect(nav.navigateRoot).not.toHaveBeenCalled();
+      const retry = root.querySelector<HTMLButtonElement>('button.primary')!;
+      expect(retry.textContent).toContain('重新读取资料');
+      retry.click();
+      await vi.waitFor(() => expect(page.checkingDirectory).toBe(false));
+    }
+    fixture.detectChanges();
+    expect(root.querySelector('.apply-existing')?.textContent).toContain('全部 100 台');
+    await page.showSaved();
+    await page.openWithTheme();
+    expect(themes.saveBatch).toHaveBeenCalledExactlyOnceWith(all.map(({ sourceCollection, sourceId }) =>
+      ({ sourceCollection, sourceId })), 'legacy', expect.any(Function));
+    expect(load).toHaveBeenCalledTimes(3);
+    expect(imports.preview).not.toHaveBeenCalled();
+    expect(imports.sync).not.toHaveBeenCalled();
+    fixture.destroy();
+  });
+
   it('uses the receiving account directory on return and never reauthenticates to retry saving or returning home', async () => {
     const { imports, page, themes, nav } = harness();
     page.phone = page.password = '';
@@ -1220,10 +1274,100 @@ describe('legacy device automatic import', () => {
     nav.navigateRoot.mockResolvedValueOnce(false);
     await page.openWithTheme();
     expect(page.error).toContain('暂时无法返回首页');
+    expect(page.themeApplied).toBe(true);
+    themes.saveBatch.mockReturnValue(false);
     await page.openWithTheme();
+    expect(themes.saveBatch).toHaveBeenCalledTimes(2); // Initial failed write and one successful save.
     expect(nav.navigateRoot).toHaveBeenCalledTimes(2);
+    expect(page.error).toBe('');
     expect(imports.preview).not.toHaveBeenCalled();
     expect(imports.sync).not.toHaveBeenCalled();
+    page.ngOnDestroy();
+  });
+
+  it('saves an explicit change after a cancelled return and does not reuse the result for another batch', async () => {
+    const { imports, page, themes, nav } = harness();
+    const first: LegacyImportRecord = { ...item, sourceCollection: 'devices' };
+    imports.records.next([first]);
+    await page.showSaved();
+    nav.navigateRoot.mockRejectedValueOnce(new Error('cancelled')).mockResolvedValueOnce(false);
+    await page.openWithTheme();
+    expect(page.themeApplied).toBe(true);
+    page.themeChoice = 'modern';
+    expect(page.themeApplied).toBe(false);
+    await page.openWithTheme();
+    expect(themes.saveBatch.mock.calls.map(call => call[1])).toEqual(['legacy', 'modern']);
+    page.backToDevices();
+    const second = { ...first, sourceId: 'b'.repeat(24) };
+    imports.records.next([second]);
+    await page.showSaved();
+    page.themeChoice = 'modern';
+    await page.openWithTheme();
+    expect(themes.saveBatch).toHaveBeenCalledTimes(3);
+    expect(themes.saveBatch).toHaveBeenLastCalledWith([{ sourceCollection: 'devices', sourceId: second.sourceId }],
+      'modern', expect.any(Function));
+    page.ngOnDestroy();
+  });
+
+  it('rechecks a failed theme batch on re-entry without repeating migration, and clears it on destroy', async () => {
+    const { page, imports, themes } = harness();
+    const saved: LegacyImportRecord = { ...item, sourceCollection: 'devices' };
+    const load = vi.fn(async () => imports.records.next([saved]));
+    Object.assign(imports, { load });
+    imports.records.next([saved]);
+    await page.showSaved();
+    page.themeChoice = 'modern';
+    themes.saveBatch.mockReturnValueOnce(false);
+    await page.openWithTheme();
+    expect(page.error).toContain('部分主题可能未恢复');
+    page.ionViewWillLeave();
+    await page.ionViewWillEnter();
+    expect(load).toHaveBeenCalled();
+    expect(page.themeCount).toBe(1);
+    expect(page.themeChoice).toBe('modern');
+    expect(page.error).toContain('无需再次登录');
+    expect(imports.preview).not.toHaveBeenCalled();
+    expect(imports.sync).not.toHaveBeenCalled();
+    expect(themes.saveBatch).toHaveBeenCalledTimes(1);
+    load.mockImplementation(async () => imports.records.next([]));
+    page.ionViewWillLeave();
+    await page.ionViewWillEnter();
+    expect(page.error).toContain('设备清单已变化');
+    await page.openWithTheme();
+    expect(themes.saveBatch).toHaveBeenCalledTimes(1);
+    page.ngOnDestroy();
+    expect(page.themeCount).toBe(0);
+  });
+
+  it.each(['leave', 'pending login', 'stay'])('does not apply from a stale directory during theme recovery (%s)', async action => {
+    const { page, imports, themes, nav, data } = harness();
+    imports.records.next([{ ...item, sourceCollection: 'devices' }]);
+    await page.showSaved();
+    page.themeChoice = 'modern';
+    themes.saveBatch.mockReturnValueOnce(false);
+    await page.openWithTheme();
+    page.ionViewWillLeave();
+    let reject!: (reason: Error) => void;
+    let resolve!: () => void;
+    const load = vi.fn()
+      .mockImplementationOnce(() => new Promise<void>((_, fail) => { reject = fail; }))
+      .mockImplementationOnce(() => new Promise<void>(done => { resolve = done; }));
+    Object.assign(imports, { load });
+    const entering = page.ionViewWillEnter();
+    await page.openWithTheme();
+    expect(themes.saveBatch).toHaveBeenCalledTimes(1);
+    reject(new Error('offline'));
+    await entering;
+    expect(page.error).toContain('无法核对设备清单');
+    const retry = page.openWithTheme();
+    if (action === 'leave') page.ionViewWillLeave();
+    if (action === 'pending login') data.isAuthCommitted = false;
+    resolve();
+    await retry;
+    expect(themes.saveBatch).toHaveBeenCalledTimes(action === 'stay' ? 2 : 1);
+    expect(nav.navigateRoot).toHaveBeenCalledTimes(action === 'stay' ? 1 : 0);
+    expect(imports.sync).not.toHaveBeenCalled();
+    expect(imports.preview).not.toHaveBeenCalled();
     page.ngOnDestroy();
   });
 
@@ -1279,6 +1423,43 @@ describe('legacy device automatic import', () => {
     expect(page.preview).toBeUndefined();
     expect(page.step).toBe(4);
     page.ngOnDestroy();
+  });
+
+  it('resumes the last confirmed preview page after leaving during the next read, only on user action', async () => {
+    const { page, imports, data } = harness();
+    const continuation = new LegacyImportService({} as any, data as any);
+    Object.assign(imports, {
+      rememberInterrupted: continuation.rememberInterrupted.bind(continuation),
+      takeInterrupted: continuation.takeInterrupted.bind(continuation),
+      clearInterrupted: continuation.clearInterrupted.bind(continuation),
+    });
+    const delayed = new Subject<unknown>();
+    imports.preview.mockResolvedValueOnce(previewPage(1)).mockReturnValueOnce(firstValueFrom(delayed))
+      .mockResolvedValueOnce(previewPage(null));
+    imports.sync.mockResolvedValue({ results: [], nextOffset: null, summary: { saved: 0, failed: 1 } });
+    try {
+      const running = page.sync();
+      await vi.waitFor(() => expect(imports.preview).toHaveBeenCalledTimes(2));
+      page.ionViewWillLeave();
+      expect(page.preview).toBeUndefined();
+      expect(page.phone).toBe('');
+      expect(page.password).toBe('');
+      await page.ionViewWillEnter();
+      delayed.next(previewPage(null));
+      await running;
+      expect(page.step).toBe(2);
+      expect(page.preview?.nextPage).toBe(1);
+      expect(page.preview?.items).toEqual([]);
+      expect(continuation.takeInterrupted()).toBeUndefined();
+      expect(imports.preview).toHaveBeenCalledTimes(2);
+      expect(imports.sync).not.toHaveBeenCalled();
+      await page.sync();
+      expect(imports.preview.mock.calls[2][0]).toEqual({ authorization: 'opaque', page: 1 });
+      expect(imports.sync.mock.calls).toEqual([['opaque', 0]]);
+    } finally {
+      continuation.clearInterrupted();
+      page.ngOnDestroy();
+    }
   });
 
   it('resumes an interrupted read without saving before the last page', async () => {

@@ -22,6 +22,15 @@
           @if (!studio && !choosingSkin) {
             <button type="button" class="toggle-keys" aria-label="显示组件键名" [attr.aria-pressed]="showKeys"
               (click)="showKeys = !showKeys"><i [class]="showKeys ? 'original-icons icon-eye-open' : 'original-icons icon-eye-close'"></i></button>
+            @if (canManageComponents) {
+              @if (canUndoClear) {
+                <button type="button" class="undo-clear" aria-label="撤销清空" title="撤销清空"
+                  (click)="undoClear()"><i class="fal fa-undo" aria-hidden="true"></i></button>
+              } @else if (cells.length) {
+                <button type="button" class="clear-components" aria-label="清空组件" title="清空组件"
+                  [disabled]="confirmingClear" (click)="clearComponents()"><i class="original-icons icon-trash" aria-hidden="true"></i></button>
+              }
+            }
           }
         </div>
       } @else {
@@ -50,7 +59,7 @@
           <button type="button" class="save-layout" aria-label="保存布局" [disabled]="layoutConflict || !!form || !!studio || !!choosingSkin"
             (click)="save()"><i class="original-icons icon-lock"></i></button>
         </div>
-      } @else {
+      } @else if (!infoOpen) {
         <div class="view-actions">
           <button class="more" type="button" aria-label="设备菜单" [attr.aria-expanded]="menuOpen"
             (click)="openSettings()"><i class="original-icons icon-more"></i></button>
@@ -150,6 +159,7 @@
         @if (!menuOpen && !infoOpen) {
           <app-original-board [style.--plain-caption-ink]="imageReady ? null : '#333'"
             [chartLookup]="chartLookup" [cells]="cells" [endpoints]="endpoints" [hiddenKeys]="hiddenKeys" [pending]="pending"
+            [switchTargets]="devicePage && controlEnabled && !editing ? switchTargets : undefined"
             [offline]="devicePage && !connected" [editing]="editing" [showKeys]="showKeys && !choosingSkin"
             [enabled]="canControl" [controlScope]="controlScope" (command)="emit($event.item, $event.value)"
             (press)="beginPress($event)" (inspect)="select($event.item, $event.event)" />
@@ -193,6 +203,7 @@
         </nav>
       } @else if (!editing) {
         @for (msg of controlErrors(); track msg) { <p class="hint" role="status">{{ msg }}</p> }
+        @for (msg of switchNotices(); track $index) { <p class="hint" role="status">{{ msg }}</p> }
         @if (devicePage) {
           <ng-content select="[originalFooter]" />
         } @else if (record.previewOnly) { <p class="hint">仅供查看，未连接设备。</p> }

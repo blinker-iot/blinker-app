@@ -5,8 +5,8 @@ import { NativeService } from '../../core/services/native.service';
 import { DeviceV2EndpointKind, DeviceV2ValueType } from '../../core/protocol/device-v2';
 import { LayouterService } from '../layouter.service';
 import { WidgetButtonComponent } from '../layouter2/widgets/widget-button/widget-button';
-import type { OriginalWidget } from './imported-document';
-import { pastedDraftEntry } from './original-draft';
+import { readOriginalDocument, type OriginalWidget } from './imported-document';
+import { entriesOf, pastedDraftEntry } from './original-draft';
 import { parseOriginalLayoutPaste } from './original-layout-paste';
 import { acceptsOriginalCommand, canUseOriginalControl, originalField } from './original-binding';
 import { OriginalTileComponent } from './original-tile';
@@ -58,6 +58,71 @@ describe('imported original Blinker tiles', () => {
     set('interactive', interactive);
     return { fixture, host: fixture.nativeElement as HTMLElement, command, widget, set };
   }
+
+  it.each([false, true].flatMap(fromOn => [
+    { fromOn, peak: 12, lastMove: true },
+    { fromOn, peak: 12, lastMove: false },
+    { fromOn, peak: 21, lastMove: false },
+  ]))('cancels a deliberate reverse drag from $fromOn (peak $peak, last move $lastMove)', ({ fromOn, peak, lastMove }) => {
+    vi.useFakeTimers();
+    try {
+      const t = render('btn', { mode: 1, lstyle: fromOn ? 3 : 1 }, fromOn, true);
+      const face = t.host.querySelector<HTMLButtonElement>('button.face')!;
+      const widget = t.host.querySelector('widget-button')!;
+      const pointer = (type: string, offset = 0) => {
+        face.dispatchEvent(new MouseEvent(type, { clientX: 32 + (fromOn ? -offset : offset) }));
+        t.fixture.detectChanges();
+      };
+      pointer('pointerdown');
+      vi.advanceTimersByTime(310);
+      pointer('pointermove', peak);
+      // The browser may coalesce the final movement into pointerup.
+      if (lastMove) pointer('pointermove', 4);
+      pointer('pointerup', 4);
+      face.dispatchEvent(new MouseEvent('click', { detail: 1 }));
+      t.fixture.detectChanges();
+      expect(t.command).not.toHaveBeenCalled();
+      expect(widget.getAttribute('data-flight')).toBe('drag-returning');
+      expect(face.getAttribute('aria-pressed')).toBe(String(fromOn));
+      vi.advanceTimersByTime(351); t.fixture.detectChanges();
+      expect(t.host.querySelector('.toggle-glass-lens')).toBeNull();
+      face.click(); // Keyboard activation remains independent.
+      expect(t.command).toHaveBeenCalledExactlyOnceWith(!fromOn);
+    } finally { vi.useRealTimers(); }
+  });
+
+  it('keeps a quick tap, a new press after a cancelled drag and a committed drag distinct', () => {
+    vi.useFakeTimers();
+    try {
+      const t = render('btn', { mode: 1, lstyle: 1 }, false, true);
+      const face = t.host.querySelector<HTMLButtonElement>('button.face')!;
+      const pointer = (type: string, clientX = 0) => face.dispatchEvent(new MouseEvent(type, { clientX }));
+      const click = () => face.dispatchEvent(new MouseEvent('click', { detail: 1 }));
+      pointer('pointerdown');
+      vi.advanceTimersByTime(300);
+      pointer('pointermove', 12);
+      pointer('pointermove', 4);
+      pointer('pointercancel');
+      expect(t.command).not.toHaveBeenCalled();
+      pointer('pointerdown');
+      vi.advanceTimersByTime(299);
+      pointer('pointermove', 12);
+      pointer('pointermove', 4);
+      pointer('pointerup', 4);
+      click();
+      expect(t.command).toHaveBeenCalledExactlyOnceWith(true);
+      vi.advanceTimersByTime(1500);
+      pointer('pointerdown');
+      vi.advanceTimersByTime(300);
+      pointer('pointermove', 12);
+      pointer('pointermove', 4);
+      pointer('pointermove', 21);
+      pointer('pointerup', 21);
+      click();
+      expect(t.command).toHaveBeenCalledTimes(2);
+      expect(t.command).toHaveBeenLastCalledWith(true);
+    } finally { vi.useRealTimers(); }
+  });
 
   it.each([false, true])('does not invert an external State received during a press starting at %s', fromOn => {
     vi.useFakeTimers();
@@ -284,6 +349,31 @@ describe('imported original Blinker tiles', () => {
     expect(caption()).toBe('点我开关灯');
     t.set('widget', { ...t.widget, type: 'tex', lstyle: 2 });
     expect(t.host.querySelector('.subtitle')?.textContent).toBe('文本2');
+    expect(t.command).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { type: 'btn ', t1: '文本2', swi: 'on', bound: false },
+    { type: 'btn', t1: '文本2\u200c', swi: 'off', bound: true },
+  ])('hides the imported switch placeholder without changing its binding (bound=$bound)', ({ type, t1, swi, bound }) => {
+    // Direct imports retain swi. A pasted draft deliberately discards it.
+    const row = { type, key: 'lamp', mode: 1, swi, t0: '温室灯', t1, x: 0, y: 0, cols: 2, rows: 2, lstyle: 0 };
+    const doc = readOriginalDocument({ format: 'layouter', data: JSON.stringify({ dashboard: [row] }) })!;
+    const [{ widget }] = entriesOf(doc);
+    const lamp = { id: 1, key: 'lamp', role: 'property', valueType: 'boolean', value: true,
+      readable: true, writable: true, notifies: true,
+      manifestKind: DeviceV2EndpointKind.Property, manifestType: DeviceV2ValueType.Boolean } as const;
+    const field = originalField(widget, [lamp]);
+    expect(field).toBe(bound ? lamp : undefined);
+    const t = render(widget.type, widget, field?.value, !!field && canUseOriginalControl(widget, field));
+    t.set('endpoint', field);
+    const face = t.host.querySelector<HTMLButtonElement>('button.face')!;
+    expect(face.disabled).toBe(!bound);
+    expect(face.getAttribute('aria-pressed')).toBe('true');
+    expect(t.host.querySelector('widget-button .content')?.textContent).toBe('温室灯');
+    expect(face.getAttribute('aria-label')).toBe('温室灯');
+    expect(doc.dashboard[0]).toEqual(row);
+    expect(t.widget['t1']).toBe(t1);
     expect(t.command).not.toHaveBeenCalled();
   });
 
@@ -740,6 +830,21 @@ describe('imported original Blinker tiles', () => {
       const track = t.host.querySelector<HTMLElement>('.brightness .track')!;
       expect(track.style.getPropertyValue('--rgb')).toBe('#010203');
       expect(track.querySelector('span')!.style.left).toBe('20%');
+    }
+    expect(t.command).not.toHaveBeenCalled();
+  });
+
+  it('shows the lab video slot as a local still only, ignoring runtime URLs and clicks', () => {
+    const t = render('vid', { key: 'video', str: 'mjpg', url: 'assets/img/bg/3.jpg' }, 'https://invalid.example', true);
+    const image = t.host.querySelector('img')!;
+    expect(image.getAttribute('src')).toBe('assets/img/bg/3.jpg');
+    expect(t.host.querySelector('video,source,iframe,button,a')).toBeNull();
+    image.click();
+    t.set('value', 'assets/img/bg/2.jpg');
+    expect(t.host.querySelector('img')?.getAttribute('src')).toBe('assets/img/bg/3.jpg');
+    for (const url of ['https://invalid.example', 'assets/img/bg/../bg/3.jpg', 'assets/img/bg/3.jpg?x']) {
+      t.set('widget', { ...t.widget, url });
+      expect(t.host.querySelector('[src],video,iframe,a,button')).toBeNull();
     }
     expect(t.command).not.toHaveBeenCalled();
   });

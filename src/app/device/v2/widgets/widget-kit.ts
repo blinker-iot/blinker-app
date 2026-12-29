@@ -47,6 +47,8 @@ export interface WidgetAct {
 export interface PanelAction extends WidgetAct {
   field: DeviceUiEndpoint;
   widgetId?: string;
+  /** The live panel that rendered this input. Hold already carries its original target. */
+  rendered?: { scope: string; on?: boolean };
 }
 
 export function variantOf(widget: PageLayoutWidget): PageWidgetVariant {

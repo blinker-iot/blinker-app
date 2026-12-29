@@ -15,6 +15,10 @@ gridster-item {
   &.translucent { background-color: rgba(255,255,255,.5); }
   &.transparent { background: none; box-shadow: none; }
   &.round { border-radius: 50%; }
+  // Match the iOS 26.1 glass switch's normal card fill in legacy release 5263c120.
+  &.switch-cell:not(.translucent):not(.transparent):not(.round) {
+    background-color: rgba(248, 252, 255, 0.24);
+  }
   // The legacy lens extends 13px past either end of a 60px track. Allow
   // the non-interactive glass to extend beyond a narrow two-column cell.
   &.switch-cell, &.switch-cell app-original-tile { overflow: visible; }

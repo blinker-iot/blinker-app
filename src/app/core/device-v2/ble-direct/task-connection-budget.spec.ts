@@ -142,7 +142,12 @@ describe('actual private holder nonce reservation',()=>{
  it('supports generic budgets, defaults to full32, rejects impossible/invalid declared bounds',()=>{
   const binding={authority:'https://fixed',accountId:'a',deviceId:'d',authorityOperation:1 as const};
   expect(snapshotNonceBudget(binding)).toBe(32);
-  expect(snapshotNonceBudget({...binding,snapshotBudget:{maxTargets:7,maxRecords:9}})).toBe(19);
+  expect(snapshotNonceBudget({...binding,snapshotBudget:{maxTargets:7,maxRecords:9}})).toBe(18);
+  expect(snapshotNonceBudget({...binding,snapshotBudget:{maxTargets:0,maxRecords:0}})).toBe(3);
+  expect(snapshotNonceBudget({...binding,snapshotBudget:{maxTargets:1,maxRecords:4}})).toBe(7);
+  expect(snapshotNonceBudget({...binding,offlineAnchor:'warm',snapshotBudget:{maxTargets:1,maxRecords:4}})).toBe(8);
+  expect(snapshotNonceBudget({...binding,offlineAnchor:'warm',snapshotBudget:{maxTargets:24,maxRecords:4}})).toBe(31);
+  expect(()=>snapshotNonceBudget({...binding,offlineAnchor:'warm',snapshotBudget:{maxTargets:25,maxRecords:4}})).toThrow();
   expect(()=>snapshotNonceBudget({...binding,snapshotBudget:{maxTargets:29,maxRecords:0}})).toThrow();
   expect(()=>snapshotNonceBudget({...binding,snapshotBudget:{maxTargets:-1,maxRecords:4}})).toThrow();
   const profile={contract:'admin-ble-tasks/3',sealed:true,bindings:[{...binding,snapshotBudget:{maxTargets:7,maxRecords:9}}]};

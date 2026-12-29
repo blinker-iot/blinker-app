@@ -22,8 +22,8 @@
         class="header-action"
         [attr.aria-label]="messageService.unreadUnavailable ? '未读数暂不可用' :
           !messageService.hasUnreadSummary ? '尚未获取未读数' :
-          unreadTotal > 0 ? '将所有分类的消息标为已读，共' + unreadTotal + '条未读' : '暂无未读消息'"
-        [disabled]="markingAllRead || messageService.unreadUnavailable || unreadTotal === 0"
+          dotTotal > 0 ? '在本机将所有分类的消息标为已读，共' + dotTotal + '条' : '暂无未读消息'"
+        [disabled]="markingAllRead || messageService.unreadUnavailable || dotTotal === 0"
         (click)="markAllRead()"
       >
         @if (markingAllRead) {
@@ -40,7 +40,7 @@
         class="header-action"
         aria-label="删除当前消息"
 
-        [disabled]="isDeleting(detailItem)"
+        [disabled]="deletingMessageId !== null"
         (click)="deleteMessage(detailItem, $event)"
       >
         @if (isDeleting(detailItem)) {
@@ -94,6 +94,16 @@
       @if (categoryProgress && messages.length) {
         <div class="category-progress" role="status" data-testid="category-progress">{{ categoryProgress }}</div>
       }
+      @if (messageService.checkingLocalDots && !listError) {
+        <div class="category-progress" role="status">正在核对本机未读数…</div>
+      } @else if (messages.length ? listError || messageService.unreadUnavailable :
+          messageService.unreadUnavailable && !initialLoading && !listError && (!actionError || removalConfirmed)) {
+      <div class="status-banner status-banner--error" role="alert">
+        <i class="fa-light fa-circle-exclamation" aria-hidden="true"></i>
+        <span>{{ listError || '未读数暂不可用' }}</span>
+        <button type="button" [disabled]="retryBusy" (click)="loadFirst('list')">重试</button>
+      </div>
+      }
     }
 
     @if (openingLinkedDetail || (detailItem && detailLoading && !confirmingRead)) {
@@ -128,7 +138,7 @@
         <span class="detail-category">{{ categoryLabel(detailItem) }}</span>
         <h1>{{ detailItem.title }}</h1>
         <time [attr.datetime]="detailItem.createdAt">
-          {{ detailItem.createdAt | date:'yyyy-MM-dd HH:mm' }}
+          {{ displayDate(detailItem) | date:'yyyy-MM-dd HH:mm' }}
         </time>
         <p>{{ detailBody }}</p>
 
@@ -167,22 +177,17 @@
       <strong>{{ messageService.categoryFilter === 'device_sharing' ? '暂无分享消息' : messageService.categoryFilter === 'device_alarm' ? '暂无设备报警' : '暂无消息' }}</strong>
     </div>
     } @else if (messages.length > 0) {
-      @if (listError || messageService.unreadUnavailable) {
-      <div class="status-banner status-banner--error" role="alert">
-        <i class="fa-light fa-circle-exclamation" aria-hidden="true"></i>
-        <span>{{ listError || '未读数暂不可用' }}</span>
-        <button type="button" [disabled]="retryBusy" (click)="loadFirst('list')">重试</button>
-      </div>
-      }
-
     <section #inbox class="message-list" aria-label="消息列表" [attr.aria-busy]="messageService.loading">
       @for (message of messages; track message.id) {
-      <article class="message-item" [class.is-unread]="message.unread">
+      @let rowLabel = categoryTone(message) === 'alarm'
+        ? message.title + '，第' + ($index + 1) + '条，' + message.body : message.title;
+      @let dot = dotFor(message);
+      <article class="message-item" [class.is-unread]="dot === 'unseen'">
         <button
           type="button"
           class="message-open"
 
-          [attr.aria-label]="message.title + (message.unread ? '，未读' : '，已读')"
+          [attr.aria-label]="rowLabel + (dot === 'unseen' ? '，未读' : dot === 'seen' ? '，已浏览，未打开' : '，已读')"
           (click)="openMessage(message)"
         >
           <span
@@ -200,11 +205,11 @@
           </span>
           <span class="message-meta">
             <time [attr.datetime]="message.createdAt">
-              {{ message.createdAt | date:'MM-dd HH:mm' }}
+              {{ displayDate(message) | date:'MM-dd HH:mm' }}
             </time>
 
-            @if (message.unread) {
-            <span class="unread-dot" aria-label="未读"></span>
+            @if (dot) {
+            <span class="unread-dot" [class.is-seen]="dot === 'seen'" aria-hidden="true"></span>
             }
 
           </span>
@@ -213,8 +218,8 @@
           type="button"
           class="delete-action"
 
-          [attr.aria-label]="'删除消息：' + message.title"
-          [disabled]="isDeleting(message)"
+          [attr.aria-label]="'删除消息：' + rowLabel"
+          [disabled]="deletingMessageId !== null"
           (click)="deleteMessage(message, $event)"
         >
           @if (isDeleting(message)) {

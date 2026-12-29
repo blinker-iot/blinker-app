@@ -14,16 +14,21 @@ describe('QA5 stepper draft binding', () => {
     const fixture = TestBed.createComponent(StepperWidgetComponent), action = vi.fn();
     fixture.componentRef.setInput('card', model); fixture.detectChanges(); fixture.componentInstance.act.subscribe(action);
     const component = fixture.componentInstance;
-    const button: HTMLButtonElement = fixture.nativeElement.querySelector('button[aria-label="增加"]');
-    button.setPointerCapture = vi.fn();
+    const button = (label = '增加'): HTMLButtonElement => fixture.nativeElement.querySelector(`button[aria-label="${label}"]`);
+    const held = new Map<number, HTMLButtonElement>();
     const pointer = (type: string, pointerId = 7) => {
+      // Deliver a late release to the button on which this pointer started.
+      const target = held.get(pointerId) ?? button();
+      if (type === 'pointerdown') {
+        target.setPointerCapture = vi.fn();
+        held.set(pointerId, target);
+      } else held.delete(pointerId);
       const event = new Event(type, { bubbles: true, cancelable: true });
       Object.defineProperties(event, { pointerId: { value: pointerId }, button: { value: 0 } });
-      button.dispatchEvent(event); fixture.detectChanges();
+      target.dispatchEvent(event); fixture.detectChanges();
     };
-    return { fixture, component, action, get model() { return model; }, pointer,
-      update(next: PanelCard) { model = next; fixture.componentRef.setInput('card', next); fixture.detectChanges();
-        expect(fixture.nativeElement.querySelector('button[aria-label="增加"]')).toBe(button); },
+    return { fixture, component, action, get model() { return model; }, pointer, button,
+      update(next: PanelCard) { model = next; fixture.componentRef.setInput('card', next); fixture.detectChanges(); },
       nudge() { pointer('pointerdown'); pointer('pointerup'); },
       send() { fixture.nativeElement.querySelector('button[aria-label="发送"]').click(); fixture.detectChanges(); },
     };
@@ -37,6 +42,47 @@ describe('QA5 stepper draft binding', () => {
     vi.useFakeTimers();
   });
   afterEach(() => { TestBed.resetTestingModule(); vi.useRealTimers(); vi.unstubAllGlobals(); });
+
+  it.each([
+    [1, '增加', 'scope', 41],
+    [2, '减少', 'field', 39],
+    [1, '减少', 'disabled', 39],
+    [2, '增加', 'unavailable', 41],
+  ] as const)('retires the %i-row %s Space target across %s', (rows, label, boundary, expected) => {
+    const t = create('property', rows);
+    const old = t.button(label);
+    old.focus();
+    old.dispatchEvent(new KeyboardEvent('keydown', { key: ' ', code: 'Space', bubbles: true }));
+    if (boundary === 'scope') t.update({ ...t.model, controlScope: 'next' });
+    else if (boundary === 'field') t.update(rebound(t.model));
+    else {
+      const original = t.model;
+      t.update({ ...original, disabled: boundary === 'disabled', controlAvailable: boundary !== 'unavailable' });
+      expect(t.button(label).disabled).toBe(true);
+      t.update(original);
+    }
+    old.dispatchEvent(new KeyboardEvent('keyup', { key: ' ', code: 'Space', bubbles: true }));
+    // jsdom does not synthesize the native click on keyup. Replay its detail=0 tail.
+    old.dispatchEvent(new MouseEvent('click', { bubbles: true, detail: 0 }));
+    expect(t.action).not.toHaveBeenCalled();
+    expect(t.button(label)).not.toBe(old);
+    expect(old.ownerDocument.activeElement).not.toBe(old);
+    t.button(label).click();
+    expect(t.action).toHaveBeenCalledExactlyOnceWith({ kind: 'range', value: expected });
+  });
+
+  it('keeps the step button and focused Space activation across a same-binding report', () => {
+    const t = create('property');
+    const plus = t.button();
+    plus.focus();
+    plus.dispatchEvent(new KeyboardEvent('keydown', { key: ' ', code: 'Space', bubbles: true }));
+    t.update({ ...t.model, value: 55, widget: { ...t.model.widget, title: '新标题' } });
+    expect(t.button()).toBe(plus);
+    expect(plus.ownerDocument.activeElement).toBe(plus);
+    plus.dispatchEvent(new KeyboardEvent('keyup', { key: ' ', code: 'Space', bubbles: true }));
+    plus.click();
+    expect(t.action).toHaveBeenCalledExactlyOnceWith({ kind: 'range', value: 56 });
+  });
 
   it.each(['widget', 'endpoint', 'field-id'] as const)('does not send the old action draft after %s rebinding at the same reported value', binding => {
     const t = create(); t.nudge(); expect(t.component.value).toBe(41); expect(t.action).not.toHaveBeenCalled();
@@ -151,6 +197,20 @@ describe('QA5 stepper draft binding', () => {
     expect(t.component.local()).toBeNull(); expect(t.component.value).toBe(55);
     expect(t.fixture.nativeElement.querySelector('[aria-valuenow]').getAttribute('aria-valuenow')).toBe('55');
     vi.advanceTimersByTime(1600); expect(t.component.value).toBe(55); expect(t.action).not.toHaveBeenCalled();
+  });
+
+  it.each(['指令发送失败', '操作结果尚未确认'])('retires the check on %s without losing the draft', error => {
+    const t = create();
+    t.nudge(); t.send();
+    expect(t.component.sent()).toBe(true);
+    expect(t.fixture.nativeElement.querySelector('.ns-go app-ui-icon').getAttribute('name')).toBe('arrow');
+    t.update({ ...t.model, error });
+    expect(t.component.sent()).toBe(false);
+    expect(t.fixture.nativeElement.querySelector('.ns-go.sent')).toBeNull();
+    t.update({ ...t.model, error: '' });
+    expect(t.component.sent()).toBe(false);
+    expect(t.component.value).toBe(41);
+    expect(t.action).toHaveBeenCalledExactlyOnceWith({ kind: 'range', value: 41 });
   });
 
   it('clears sent feedback on rebinding without leaking its old timeout', () => {

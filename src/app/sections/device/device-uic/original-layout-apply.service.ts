@@ -4,6 +4,8 @@ import type { DeviceUiEndpoint } from '../../../core/device-v2/device-ui.port';
 import type { BlinkerDevice } from '../../../core/model/device.model';
 import { canStartLegacyCanvas, hasLegacyLayout, legacySource } from '../../../core/model/legacy-import.model';
 import { DataService } from '../../../core/services/data.service';
+import { captureAuthSessionScope, isAuthSessionScopeCurrent } from '../../../core/services/auth-session-scope';
+import { cloudConsole, DeviceConsoleService, installedConsoleRevision } from '../../../core/services/device-console.service';
 import { LegacyDeviceThemeService } from '../../../core/services/legacy-device-theme.service';
 import { LegacyImportService } from '../../../core/services/legacy-import.service';
 import { sameSource } from '../../../core/services/legacy-layout-preview';
@@ -12,9 +14,10 @@ import { readDevicePanelMode } from '../../../device/device-panel-mode';
 import { originalSkin, readOriginalDocument, type OriginalSkin } from '../../../device/imported-layout/imported-document';
 import { originalField } from '../../../device/imported-layout/original-binding';
 import { originalAiDraft } from '../../../device/imported-layout/original-ai-layout';
+import { parseOriginalLayoutPaste } from '../../../device/imported-layout/original-layout-paste';
 import {
   originalDraftKey, originalLinkedBlankDraftKey, originalPendingDraftKey,
-  restoreOriginalDraft, restoreOriginalSkin, storeOriginalDraft,
+  pastedDraftEntry, restoreOriginalDraft, restoreOriginalSkin, storeOriginalDraft,
   type DraftEntry, type OriginalLayoutContext,
 } from '../../../device/imported-layout/original-draft';
 
@@ -24,13 +27,32 @@ export interface OriginalLayoutApplication {
   confirm(entries: DraftEntry[], fields: readonly DeviceUiEndpoint[]): boolean;
 }
 
+export interface TemplateApplication {
+  readonly replacing: boolean;
+  confirm(): Promise<boolean>;
+}
+
+// Only bundled, public layouts may enter the template flow. Check the original
+// tree before projecting the fields the local editor can persist.
+export function readTemplateLayout(zipson: string) {
+  const parsed = parseOriginalLayoutPaste(zipson);
+  if (!parsed.document.dashboard.length) throw new Error('EMPTY_TEMPLATE');
+  JSON.parse(parsed.json, (name, value) => {
+    if (/^(authkey|devicekey|auth|accessToken|refreshToken|token|password|secret|credentials|ssid)$/i.test(name)) {
+      throw new Error('PRIVATE_TEMPLATE_FIELD');
+    }
+    return value;
+  });
+  return parsed.document;
+}
+
 /** A saved local edit exists, but its contents or source no longer match. */
 export class OriginalLayoutDraftError extends Error {}
 
 @Injectable({ providedIn: 'root' })
 export class OriginalLayoutApplyService {
   constructor(private readonly data: DataService, private readonly imports: LegacyImportService,
-    private readonly themes: LegacyDeviceThemeService) {}
+    private readonly themes: LegacyDeviceThemeService, private readonly consoles?: DeviceConsoleService) {}
 
   // Called only after the modern layout and component mode have both been
   // accepted. The original editor draft and its background stay untouched.
@@ -57,9 +79,76 @@ export class OriginalLayoutApplyService {
     }
   }
 
+  async prepare(device: BlinkerDevice): Promise<OriginalLayoutApplication | undefined> {
+    const target = await this.destination(device);
+    if (!target) return;
+    let consumed = false;
+    return {
+      replacing: target.replacing,
+      skin: { ...target.skin, background: { ...target.skin.background } },
+      confirm: (entries, fields) => {
+        if (consumed) return false;
+        consumed = true;
+        const keys = new Set(entries.map(entry => entry.widget.key));
+        if (!entries.length || keys.size !== entries.length ||
+          entries.some(entry => entry.index !== -1 || !originalField(entry.widget, fields))) return false;
+        return target.save(originalAiDraft(entries, fields), target.skin);
+      },
+    };
+  }
+
+  // The original editor belongs to an owner even if a share allows modern Console edits.
+  templateTarget(device?: BlinkerDevice): boolean {
+    const id = device?.deviceName;
+    return !!id && this.data.isAuthCommitted && !!this.data.auth?.uuid && !!this.data.auth.accessToken
+      && this.data.deviceLoadError.value === null && this.data.device.list.includes(id)
+      && this.data.device.dict[id] === device && device.id === id && !!device.tenantId
+      && device.config.mode === 'bbp2' && device.config.disabled === false && device.config.isShared === false
+      && !device.config.isPreview && device.config.canEditConsole === true
+      && (!device.config.component || ['DeviceV2', 'Layouter2Component', 'Layouter2'].includes(device.config.component))
+      && readDevicePanelMode(device) === 'normal' && !isOriginalEditing(id);
+  }
+
+  async prepareTemplate(device: BlinkerDevice, zipson: string, active: () => boolean): Promise<TemplateApplication | undefined> {
+    const scope = captureAuthSessionScope(), epoch = this.data.sessionEpoch, user = this.data.auth?.uuid;
+    const id = device.deviceName, tenant = device.tenantId, cloud = cloudConsole(device);
+    const current = () => active() && isAuthSessionScopeCurrent(scope) && this.data.sessionEpoch === epoch
+      && this.data.auth?.uuid === user && device.deviceName === id && device.tenantId === tenant
+      && cloudConsole(device) === cloud && this.templateTarget(device);
+    if (!current()) return;
+    const document = readTemplateLayout(zipson);
+    const entries = document.dashboard.map(pastedDraftEntry);
+    const skin = originalSkin(document);
+    const canWrite = async (expected?: number) => {
+      if (!cloud) return current();
+      const record = await this.consoles?.get(id);
+      return current() && record?.logicalDeviceId === id && record.capabilities.canRead === true
+        && record.capabilities.canEditConsole === true && record.defaultMode === 'normal'
+        && record.uiConfig.panelMode !== 'custom' && record.availableModes.includes('normal')
+        && record.revision >= (installedConsoleRevision(device) ?? 0)
+        && (expected === undefined || record.revision === expected) ? record.revision : false;
+    };
+    const revision = await canWrite();
+    if (revision === false || !current()) return;
+    const target = await this.destination(device);
+    if (!target || !current()) return;
+    let consumed = false;
+    return {
+      replacing: target.replacing,
+      confirm: async () => {
+        if (consumed || !current()) return false;
+        consumed = true;
+        // Recheck after the human confirmation. This is a local 2.0 board,
+        // never a PUT of the device's separate 3.0 Console.
+        if (typeof revision === 'number' && await canWrite(revision) === false) return false;
+        return current() && target.save(entries, skin);
+      },
+    };
+  }
+
   // Resolve the actual editor's source before offering to replace its local
   // layout. A missing or ambiguous directory response isn't a native device.
-  async prepare(device: BlinkerDevice): Promise<OriginalLayoutApplication | undefined> {
+  private async destination(device: BlinkerDevice) {
     const id = device.deviceName, epoch = this.data.sessionEpoch, account = this.data.auth?.uuid;
     const region = getServiceRegion();
     const owned = () => !!id && !!account && this.data.auth?.uuid === account && !!this.data.auth.accessToken
@@ -108,23 +197,17 @@ export class OriginalLayoutApplyService {
       throw new OriginalLayoutDraftError();
     }
     const skin = savedSkin ?? originalSkin(baseline);
-    let consumed = false;
     return {
       replacing: existing !== null || !!baseline.dashboard.length,
-      // The preview cannot mutate the background captured for the final write.
-      skin: { ...skin, background: { ...skin.background } },
-      confirm: (entries, fields) => {
-        if (consumed || !current() || originalDraftKey(record, this.data.auth) !== base
+      skin,
+      save: (entries: DraftEntry[], appearance: OriginalSkin) => {
+        if (!current() || originalDraftKey(record, this.data.auth) !== base
           || localStorage.getItem(key) !== previous
           || (pendingKey && localStorage.getItem(pendingKey) !== pending)
           || (pending !== null && (!blank || !canStartLegacyCanvas(blank)))) return false;
-        consumed = true;
-        const keys = new Set(entries.map(entry => entry.widget.key));
-        if (!entries.length || keys.size !== entries.length ||
-          entries.some(entry => entry.index !== -1 || !originalField(entry.widget, fields))) return false;
         // The preview may outlive another editor's save. Compare the whole
         // serialized board, including the background and widget properties.
-        const written = storeOriginalDraft(key, baseline, originalAiDraft(entries, fields), skin, previous);
+        const written = storeOriginalDraft(key, baseline, entries, appearance, previous);
         if (written === undefined) return false;
         let themeSaved = false;
         try {

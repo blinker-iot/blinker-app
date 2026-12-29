@@ -28,7 +28,7 @@ describe('company QA timer admission', () => {
   it('enables only the selected original card and retains BLE when its link is missing', () => {
     const { enabled, carrier } = resolve(company(row));
     expect(enabled).toBe(true);
-    expect(snapshotNonceBudget(carrier.bindings[0])).toBe(11);
+    expect(snapshotNonceBudget(carrier.bindings[0])).toBe(10);
     const api = new TypedBleTaskApi({} as never, {} as never, {
       captureAdminTaskPrivateContext: () => undefined,
     } as never, carrier, () => account);
@@ -66,7 +66,7 @@ describe('company QA timer admission', () => {
     const { enabled, carrier } = resolve(company(paired));
     expect(enabled).toBe(true);
     expect(carrier.bindings).toEqual([paired]);
-    expect(snapshotNonceBudget(carrier.bindings[0])).toBe(11);
+    expect(snapshotNonceBudget(carrier.bindings[0])).toBe(10);
     expect(() => resolve({ typedBleTaskCarrier: profile(paired) })).toThrow('CLOUD_PHONE_TIMER_PROFILE_INVALID');
     for (const invalid of [{ ...row, att20Pacing: paired.att20Pacing },
       { ...paired, authorityOperation: 1 }, { ...paired, authorityOperation: 2 },
@@ -82,7 +82,7 @@ describe('company QA timer admission', () => {
     const { enabled, carrier } = resolve(company({ ...row, authorityOperation: 2, offlineAnchor: 'warm' }));
     expect(enabled).toBe(true);
     expect(carrier.bindings[0]).toMatchObject({ authorityOperation: 2, offlineAnchor: 'warm' });
-    expect(snapshotNonceBudget(carrier.bindings[0])).toBe(12);
+    expect(snapshotNonceBudget(carrier.bindings[0])).toBe(11);
   });
 
   it('keeps ordinary builds off and local profiles separate', () => {

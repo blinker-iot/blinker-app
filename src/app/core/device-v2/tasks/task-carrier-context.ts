@@ -112,12 +112,17 @@ export function snapshotNonceBudget(binding:TaskCarrierProfile['bindings'][numbe
  const b=binding.snapshotBudget;
  if(!b)return 32;
  if(![b.maxTargets,b.maxRecords].every(v=>Number.isSafeInteger(v)&&v>=0&&v<=65535))throw Error('TASK_NONCE_BUDGET_EXCEEDED');
- const n=b.maxTargets+Math.max(1,b.maxRecords)+3+(binding.offlineAnchor==='warm'?1:0);
- if(!Number.isSafeInteger(n)||n<1||n>32)throw Error('TASK_NONCE_BUDGET_EXCEEDED');
- return n;
+ // A cold directory needs every Target. An empty table still needs one List,
+ // and the final Catalog closes the snapshot without another Metadata read.
+ const reads=2+b.maxTargets+Math.max(1,b.maxRecords)+(binding.offlineAnchor==='warm'?1:0);
+ // Keep the existing sealed-profile admission bound, including its spare slot.
+ if(reads+1>32)throw Error('TASK_NONCE_BUDGET_EXCEEDED');
+ return reads;
 }
 export interface TaskCarrierCheckpoint {
   readonly original:TaskCarrierJournalRecord;
+  /** The read-only status call failed before even a warm Metadata Prepare. */
+  bootstrapRejected?():void;
   update(next:TaskCarrierJournalRecord):Promise<void>;
 }
 export interface TaskCarrierApi extends TaskApi {

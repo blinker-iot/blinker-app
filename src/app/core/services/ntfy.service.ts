@@ -19,6 +19,10 @@ import { AuthSessionScope, captureAuthSessionScope, getAuthSessionBinding, isAut
 import { DataService } from './data.service';
 import { normalizeMessageId } from './message-deep-link';
 import { recoverAndroidAlarm } from './android-alarm-recovery';
+import {
+  ALARM_PREVIEW_BUDGET_MS, listenForAlarmPreviews, previewAndroidAlarm, previewCard, validPreviewInstallation,
+} from './android-alarm-preview';
+import { bindAlarmPreviewGrant, clearAlarmPreviewGrant } from './android-alarm-preview-grant';
 import { androidMessageAlerts } from './android-message-alerts';
 
 type InstallationState =
@@ -86,7 +90,28 @@ interface ErrorInfo {
 }
 
 const NOTIFICATION_IO_TIMEOUT_MS = 10_000;
+const REVIEW_WAIT_MS = 1_000;
 const NOTIFICATION_RECOVERY_TIMEOUT_MS = 20_000;
+
+interface StreamBinding {
+  credentials: NtfyCredentials;
+  epoch: number;
+}
+
+interface VerifiedStream extends StreamBinding {
+  previewsAllowed: boolean;
+  startReview?: { record: StoredInstallation; revision: number; done: Promise<boolean> };
+}
+
+interface StreamOpening extends StreamBinding {
+  reviewing: boolean;
+  revision: number;
+  record: StoredInstallation;
+  ids: Set<string>;
+  recheck: boolean;
+  wasLive: boolean;
+  previewReady: Subject<VerifiedStream>;
+}
 
 interface RecoverableSubscription {
   rejection?: 'ntfy HTTP 401' | 'ntfy HTTP 403';
@@ -117,6 +142,8 @@ export class NtfyService {
   private initialized = false;
   private initializing: Promise<void> | null = null;
   private visibilityWatch?: Subscription;
+  private grantOwnerWatch?: Subscription;
+  private knownGrantOwner: string | null = null;
   private statusRevision = 0;
   // A native read has a shorter lifetime than the user's opportunity to
   // retry a cancelled route. Only an uninterrupted recheck keeps this visit.
@@ -129,7 +156,7 @@ export class NtfyService {
   private storageReady: Promise<void> | null = null;
   private storageLoaded = false;
   private removeLegacyAfterWrite = false;
-  private verifiedStream: { credentials: NtfyCredentials; epoch: number } | null = null;
+  private verifiedStream: VerifiedStream | null = null;
   // The native worker announces reconnecting before it knows the HTTP result.
   // Keep one opportunity to recheck a previously verified stream across that gap.
   private readonly rejectionChecks = new WeakMap<NtfyCredentials, number>();
@@ -138,8 +165,10 @@ export class NtfyService {
   // read. Keep a hint for reconciliation only, never for accepting a tap.
   private pausedStream: { credentials: NtfyCredentials; epoch: number } | null = null;
   private interruptedStream: { credentials: NtfyCredentials; epoch: number } | null = null;
-  private opening: { revision: number; epoch: number; credentials: NtfyCredentials; ids: Set<string>; recheck: boolean; wasLive: boolean } | null = null;
+  private opening: StreamOpening | null = null;
   private readonly tapReads = new Set<TapRead>();
+  private readonly previewTickets = new Set<string>();
+  private readonly submittedPreviews = new Set<string>();
   private alarmCheckRevision?: number;
   private tapReadSequence = 0;
   private lastDeliveredTap = 0;
@@ -191,6 +220,14 @@ export class NtfyService {
       // touching credentials, cleanup intent, permissions, or closed HTTP APIs.
       await (this.disabledStop ??= Ntfy.stop().then(() => undefined, () => undefined));
       return;
+    }
+
+    // A failed installation read must not disable the logout/switch fence.
+    // Keep this small observer across startup retries, like the visibility watch.
+    if (!this.grantOwnerWatch) {
+      const duringStartup = () => { if (!this.initialized) this.checkGrantOwner(); };
+      this.grantOwnerWatch = this.dataService.authDataChanged.subscribe(duringStartup);
+      this.grantOwnerWatch.add(this.dataService.authRestoreCompleted.subscribe(duringStartup));
     }
 
     // Install this observer before the first native read. A temporary bridge
@@ -268,7 +305,18 @@ export class NtfyService {
         this.dataService.userDataLoader.pipe(skip(1)).subscribe(loaded => this.handleUserDataStateChanged(loaded)),
       );
       this.initialized = true;
-      await this.resumeSubscription();
+      this.checkGrantOwner();
+      // The plugin can drain a pending offer on registration. Let that event
+      // join the current opening without awaiting a bridge response first.
+      const resuming = this.resumeSubscription();
+      void listenForAlarmPreviews((value, claimRequired) => {
+        if (listening) void this.handleAlarmPreview(value, claimRequired).catch(() => undefined);
+      }).then(async handle => {
+        if (!handle) return;
+        if (listening) this.listeners.push(handle);
+        else await handle.remove();
+      }).catch(() => undefined);
+      await resuming;
     } catch {
       // Callbacks can outlive a rejected remove() or already be in flight.
       listening = false;
@@ -383,21 +431,83 @@ export class NtfyService {
   }
 
   private invalidateStatus(): void {
+    this.opening?.previewReady.complete();
     this.pausedTap = undefined;
     this.statusRevision++;
     this.tapVisit++;
   }
 
-  private confirmStream(credentials: NtfyCredentials, epoch: number, continued = false): void {
+  // Native status only identifies a destination. Pin the authenticated record and
+  // credential values as well, including rotations that reuse the same object.
+  private captureInstallation(record: StoredInstallation, credentials: NtfyCredentials) {
+    const { ownerAccountId, installationId, idempotencyKey, serverInstallationId } = record;
+    const expected = { ownerAccountId, installationId, idempotencyKey, scope: record.scope && { ...record.scope } };
+    const { username, token, baseUrl, topic } = credentials;
+    return () => this.storedInstallation === record && record.state === 'active'
+      && !!record.scope && this.matchesScope(record) && this.sameInstallation(record, expected)
+      && record.serverInstallationId === serverInstallationId && record.ntfy === credentials
+      && credentials.username === username && credentials.token === token
+      && credentials.baseUrl === baseUrl && credentials.topic === topic;
+  }
+
+  // A recovery intent can survive the authenticated active reply. Only a fresh
+  // native confirmation for that exact active installation can retire its flag.
+  private pendingReview(
+    record: StoredInstallation | null, credentials: NtfyCredentials, epoch: number, revision: number,
+    live: () => boolean = () => true,
+  ) {
+    if (!record?.manualReviewRequired || !record.scope || !this.validCredentials(credentials)
+      || !validPreviewInstallation(record.installationId, record.serverInstallationId)
+      || !/^blinker_[0-9a-f]{32}$/.test(credentials.topic)) return;
+    const matches = this.captureInstallation(record, credentials);
+    const current = () => live() && this.statusRevision === revision && this.initialized && this.isAndroid()
+      && this.visibility.active.value && this.dataService.isAuthCommitted && this.isCurrentSession(record.ownerAccountId, epoch)
+      && matches() && record.manualReviewRequired === true && !this.unsubmitted.has(record)
+      && !this.sessionCleanupInFlight && !this.revokeInFlight && !this.removeLegacyAfterWrite
+      && !this.pendingCleanup.some(item => item.ownerAccountId === record.ownerAccountId && this.matchesScope(item));
+    if (!current()) return;
+    return async (status: NtfyStatus) => {
+      let expired = false;
+      const deadline = performance.now() + REVIEW_WAIT_MS;
+      const confirmed = () => current() && status.notificationPermission === 'granted'
+        && this.connectedTo(status, credentials) && !expired && performance.now() < deadline;
+      try {
+        if (!confirmed()) return false;
+        const write = this.mutateStorage(async () => {
+          if (!confirmed()) return false;
+          const clean = { ...record, ntfy: { ...credentials } };
+          delete clean.manualReviewRequired;
+          await this.writeStorage(clean);
+          // A slow write still owns the storage slot. Restore the restriction if
+          // its authorization expired, without overwriting another installation.
+          if (confirmed()) {
+            delete record.manualReviewRequired;
+            return true;
+          }
+          if (this.storedInstallation === record && record.manualReviewRequired) await this.writeStorage(record);
+          return false;
+        });
+        // Limit only the optional review wait, never the serialized native write.
+        return await firstValueFrom(from(write).pipe(timeout(REVIEW_WAIT_MS)));
+      } catch {
+        expired = true;
+        return false;
+      }
+    };
+  }
+
+  private confirmStream(credentials: NtfyCredentials, epoch: number, status: NtfyStatus, continued = false): VerifiedStream {
     if (!continued) this.tapVisit++;
-    this.verifiedStream = { credentials, epoch };
+    this.verifiedStream = { credentials, epoch, previewsAllowed: status.notificationPermission === 'granted' };
     this.rejectionChecks.set(credentials, epoch);
     this.pausedStream = null;
     this.pending.set(false);
+    return this.verifiedStream;
   }
 
   private clearVerifiedStream(): void {
     this.verifiedStream = null;
+    this.submittedPreviews.clear();
   }
 
   private noteInterruption(status: NtfyStatus | null, credentials: NtfyCredentials, epoch: number, fromRead = false): void {
@@ -467,7 +577,13 @@ export class NtfyService {
     record: StoredInstallation, credentials: NtfyCredentials, epoch: number, deliveryHint = false, wasLive = false,
     rejection?: { error: string; cursor?: string }, pausedTap?: PausedTap,
   ): Promise<void> {
-    const opening = { revision: ++this.statusRevision, credentials, epoch, ids: new Set<string>(), recheck: false, wasLive };
+    this.opening?.previewReady.complete();
+    const revision = ++this.statusRevision;
+    const review = this.pendingReview(record, credentials, epoch, revision);
+    const opening: StreamOpening = {
+      revision, record, credentials, epoch, ids: new Set<string>(), recheck: false, wasLive,
+      reviewing: !!review, previewReady: new Subject<VerifiedStream>(),
+    };
     this.opening = opening;
     if (rejection) this.checkingRejection = { revision: opening.revision, ...rejection };
     const current = () => this.statusRevision === opening.revision && this.storedInstallation === record
@@ -494,11 +610,15 @@ export class NtfyService {
       // until the native destination has been verified.
       const recheck = first.rejected ? deliveryHint || opening.recheck : wasOffline && opening.recheck;
       if (recheck) {
+        // An earlier failed read cannot lend its tickets to a subsequent check.
+        opening.previewReady.complete();
+        opening.previewReady = new Subject<VerifiedStream>();
         snapshot = (await read()).status;
         if (!current()) return;
         this.noteInterruption(snapshot, credentials, epoch, true);
       }
       if (!snapshot || !this.connectedTo(snapshot, credentials)) {
+        opening.previewReady.complete();
         if (snapshot?.state === 'reconnecting') {
           if (rejection && (rejection.error !== snapshot.lastError || rejection.cursor !== snapshot.lastMessageId)) return;
           this.opening = null;
@@ -512,7 +632,14 @@ export class NtfyService {
       }
       // A second read may have recovered after a disconnect or bridge error.
       // It can authorize new taps, never resurrect an earlier retry.
-      this.confirmStream(credentials, epoch, wasLive && !recheck);
+      if (review) {
+        await review(snapshot);
+        if (!current()) return;
+      }
+      const verified = this.confirmStream(credentials, epoch, snapshot, wasLive && !recheck);
+      this.prepareNativePreview(verified, record);
+      opening.previewReady.next(verified);
+      opening.previewReady.complete();
       const interrupted = this.interruptedStream;
       this.interruptedStream = null;
       if (interrupted?.epoch === epoch && interrupted.credentials === credentials) {
@@ -556,6 +683,7 @@ export class NtfyService {
       }
     } catch { /* Keep pending until another native event or foreground. */ }
     finally {
+      opening.previewReady.complete();
       if (this.opening === opening) this.opening = null;
       if (this.checkingRejection?.revision === opening.revision) this.checkingRejection = undefined;
     }
@@ -776,6 +904,7 @@ export class NtfyService {
     if (!this.isAndroid()) return Promise.resolve(true);
     if (this.revokeInFlight) return this.revokeInFlight;
     this.invalidateStatus();
+    clearAlarmPreviewGrant();
 
     // Stop local delivery immediately on logout. The server can revoke even
     // if a native call stalls, but a new login must wait for the old clear.
@@ -1209,12 +1338,15 @@ export class NtfyService {
       };
       if (this.nativeStartInFlight) return false;
       const revision = ++this.statusRevision;
+      this.opening?.previewReady.complete();
       this.clearVerifiedStream();
       this.pausedStream = null;
       this.interruptedStream = null;
       this.opening = null;
       this.pending.set(true);
       let retired = false;
+      const startingRecord = this.storedInstallation;
+      const review = this.pendingReview(startingRecord, credentials, sessionEpoch, revision, () => !retired);
       const work = (async () => {
         const status = await Ntfy.start(options);
         const record = this.storedInstallation;
@@ -1228,7 +1360,19 @@ export class NtfyService {
           this.pending.set(true);
         } else if (owned && revision === this.statusRevision && this.visibility.active.value
           && this.connectedTo(status, credentials)) {
-          this.confirmStream(credentials, sessionEpoch);
+          const verified = this.confirmStream(credentials, sessionEpoch, status);
+          // Keep native start and ordinary messages independent of the storage write.
+          // Only this stream's first cards may join the existing, bounded review.
+          if (review && record === startingRecord && verified.previewsAllowed) {
+            const done = review(status);
+            verified.startReview = { record, revision, done };
+            void done.then(confirmed => {
+              delete verified.startReview;
+              if (confirmed) this.prepareNativePreview(verified, record);
+            });
+          } else if (record === startingRecord) {
+            this.prepareNativePreview(verified, record);
+          }
         }
       })();
       const tracked = work.finally(() => {
@@ -1316,7 +1460,7 @@ export class NtfyService {
     }
   }
 
-  private currentMessageId(message: NtfyMessage, stream = this.verifiedStream): string | null {
+  private currentMessageId(message: NtfyMessage, stream: StreamBinding | null = this.verifiedStream): string | null {
     const record = this.storedInstallation;
     if (this.logoutEpoch === this.dataService.sessionEpoch || !record || record.state !== 'active' || record.ownerAccountId !== this.currentAccountId()
       || stream?.epoch !== this.dataService.sessionEpoch || stream.credentials !== record.ntfy
@@ -1416,6 +1560,72 @@ export class NtfyService {
     }
   }
 
+  private prepareNativePreview(stream: VerifiedStream, record: StoredInstallation): void {
+    const { ownerAccountId, installationId, serverInstallationId, ntfy } = record;
+    if (!stream.previewsAllowed || record.scope?.region !== 'China' || !serverInstallationId || !ntfy
+      || stream.credentials !== ntfy || !this.validCredentials(ntfy)) return;
+    const revision = this.statusRevision;
+    const matches = this.captureInstallation(record, ntfy);
+    const current = () => this.initialized && this.isAndroid() && NTFY_CONFIG.showNotifications
+      && this.verifiedStream === stream && this.statusRevision === revision && this.visibility.active.value
+      && this.dataService.isAuthCommitted && this.isCurrentSession(ownerAccountId, stream.epoch)
+      && !this.sessionCleanupInFlight && !this.revokeInFlight && !record.manualReviewRequired
+      && !this.unsubmitted.has(record) && matches()
+      && !this.pendingCleanup.some(item => item.ownerAccountId === ownerAccountId && this.matchesScope(item));
+    // Grant handoff is independent of the existing JS ticket, inbox and tap flow.
+    void bindAlarmPreviewGrant(this.http, {
+      installationId, serverInstallationId, baseUrl: ntfy.baseUrl, topic: ntfy.topic, token: ntfy.token,
+    }, current);
+  }
+
+  private async handleAlarmPreview(value: unknown, claimRequired: boolean): Promise<void> {
+    const record = this.storedInstallation;
+    const verified = this.verifiedStream;
+    const opening = verified ? null : this.opening;
+    const source = verified ?? opening;
+    if (!record?.scope || !record.ntfy || !record.serverInstallationId || !source) return;
+    const { ownerAccountId, installationId, serverInstallationId, ntfy } = record;
+    const { baseUrl, topic } = ntfy;
+    const card = previewCard(value, topic);
+    const startReview = record.manualReviewRequired ? verified?.startReview : undefined;
+    if (!card || this.previewTickets.has(card.ticket) || this.submittedPreviews.has(card.ticket)
+      || this.previewTickets.size >= 8 || !validPreviewInstallation(installationId, serverInstallationId)
+      || (record.manualReviewRequired && !opening?.reviewing && !startReview)) return;
+    const matches = this.captureInstallation(record, ntfy);
+    const deadline = performance.now() + ALARM_PREVIEW_BUDGET_MS;
+    // A still-running background WebView may finish this read. Never infer
+    // ownership from a native event, paused stream or cached history alone.
+    const owned = () => this.initialized && this.isAndroid() && NTFY_CONFIG.showNotifications
+      && !this.sessionCleanupInFlight && !this.revokeInFlight
+      && this.dataService.isAuthCommitted && this.isCurrentSession(ownerAccountId, source.epoch)
+      && source.credentials === ntfy && matches()
+      && (!startReview || (startReview.record === record && startReview.revision === this.statusRevision && this.visibility.active.value))
+      && (!opening || (opening.record === record && opening.revision === this.statusRevision && this.visibility.active.value));
+    if (!owned()) return;
+    this.previewTickets.add(card.ticket);
+    try {
+      // Only join an existing check. A preview cannot open a stream, register
+      // a destination, or renew its budget while waiting.
+      if (startReview && !await startReview.done) return;
+      const stream = opening
+        ? await firstValueFrom(opening.previewReady.pipe(timeout(ALARM_PREVIEW_BUDGET_MS)), { defaultValue: null })
+        : verified;
+      if (!stream?.previewsAllowed || stream.credentials !== ntfy || stream.epoch !== source.epoch) return;
+      const current = () => this.verifiedStream === stream && !record.manualReviewRequired && owned();
+      if (!current() || performance.now() >= deadline) return;
+      // A missing or dismissed card still consumes its ticket. Match the native bound.
+      if (this.submittedPreviews.size >= 16) {
+        const oldest = this.submittedPreviews.values().next().value;
+        if (oldest !== undefined) this.submittedPreviews.delete(oldest);
+      }
+      this.submittedPreviews.add(card.ticket);
+      await previewAndroidAlarm(this.http, { baseUrl, topic, installationId, serverInstallationId },
+        card, current, deadline, claimRequired);
+    } finally {
+      this.previewTickets.delete(card.ticket);
+    }
+  }
+
   private handleMessage(message: NtfyMessage): void {
     // Android emits just one open event. A scoped message can request a
     // fresh read after a transient bridge failure, never establish trust.
@@ -1442,7 +1652,22 @@ export class NtfyService {
     this.messageIdSubject.next(messageId);
   }
 
+  private checkGrantOwner(): void {
+    if (!this.dataService.authRestoreCompleted.value) return;
+    const owner = this.currentAccountId();
+    const record = this.storedInstallation;
+    // A token awaiting its profile, or a retryable restore, does not prove logout.
+    const signedOut = !this.dataService.auth && !this.dataService.canRetryAuthRestore;
+    if (signedOut || (record?.scope && !this.matchesScope(record))
+      || (owner && ((record && record.ownerAccountId !== owner)
+        || (this.knownGrantOwner && this.knownGrantOwner !== owner)))) {
+      clearAlarmPreviewGrant();
+    }
+    if (owner || signedOut) this.knownGrantOwner = owner;
+  }
+
   private handleAuthStateChanged(pausedTap?: PausedTap): void {
+    this.checkGrantOwner();
     if (!this.initialized || !this.visibility.active.value || this.sessionCleanupInFlight) return;
     void this.resumeSubscription(pausedTap).catch(() => this.pending.set(true));
   }
@@ -1452,6 +1677,7 @@ export class NtfyService {
     const sessionEpoch = this.dataService.sessionEpoch;
     if (sessionEpoch !== this.observedSessionEpoch) {
       this.invalidateStatus();
+      clearAlarmPreviewGrant();
       this.awaitingAuthCommit = null;
       this.observedSessionEpoch = sessionEpoch;
       this.userDataReadyEpoch = null;

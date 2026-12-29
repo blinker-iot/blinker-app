@@ -98,7 +98,8 @@ export class PickerWidgetComponent extends WidgetBase implements OnChanges {
   }
 
   private send(rgb: number): void {
-    this.local.set(null);
+    // An explicit swatch or keyboard selection supersedes a captured wheel.
+    this.resetGesture();
     if (!this.inputBlocked && rgb !== numeric(this.card.value)) this.act.emit({ kind: 'range', value: rgb });
   }
 }

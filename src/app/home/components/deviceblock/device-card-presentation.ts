@@ -3,6 +3,7 @@ import type { DeviceUiEndpoint, DeviceUiSnapshot } from '../../../core/device-v2
 import { capabilityBooleanLabel, capabilityDisplayName, type DisplayEndpoint } from '../../../core/device-v2/display-metadata';
 import { compactNumber } from '../../../device/v2/widgets/widget-kit';
 import { deviceUiRange } from '../../../core/device-v2/endpoint-control';
+import { historyReading } from '../../../core/device-v2/state-history';
 import type { HomeCardBinding, HomeCardLayout, HomeCardMode } from '../../device-card-preferences';
 
 export interface DeviceCardMetric {
@@ -113,10 +114,16 @@ function reading(device: BlinkerDevice | undefined, endpoint: DisplayEndpoint,
   const value = field && scalarValue(field) ? field.value : undefined;
   const numeric = typeof value === 'bigint' || typeof value === 'number' && Number.isFinite(value);
   const unit = numeric || typeof value === 'string' ? field?.unit ?? '' : '';
+  if (numeric) {
+    // A step constrains controls, not the precision of reported samples.
+    const text = field?.manifestType === 3 && typeof value === 'number' && !Number.isInteger(value)
+      ? historyReading(field.manifestType, value) : String(value);
+    const display = value > -1000 && value < 1000 ? text : compactNumber(value);
+    return { label, unit, display, description: `${label}：${text}${unit}` };
+  }
   const display = typeof value === 'boolean' ? capabilityBooleanLabel(device, endpoint, value)
-    : typeof value === 'string' ? value
-    : numeric ? (value > -1000 && value < 1000 ? String(value) : compactNumber(value)) : '—';
-  return { label, unit, display, description: `${label}：${numeric ? String(value) : display}${unit}` };
+    : typeof value === 'string' ? value : '—';
+  return { label, unit, display, description: `${label}：${display}${unit}` };
 }
 
 export function deviceCardMetrics(device: BlinkerDevice | undefined, snapshot: DeviceUiSnapshot | undefined,

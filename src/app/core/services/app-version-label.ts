@@ -10,7 +10,8 @@ export async function installedBetaApp(): Promise<{ name: string; numbered: bool
     const { id, name, version, build } = await App.getInfo();
     if (id !== 'tech.diandeng.iot.beta' || typeof name !== 'string') return;
     if (name === 'Blinker 3.0 内测') return { name, numbered: false };
-    const label = /^点灯 测试(3\.0\.([1-9]\d*))$/.exec(name);
+    // Old APKs may still load this bundle and must show their own chooser name.
+    const label = /^点灯(?: ?测试)?(3\.0\.([1-9]\d{0,5}))$/.exec(name);
     if (label) {
       const numbered = version === `${label[1]}-beta`;
       const patch = Number(label[2]);
@@ -26,7 +27,12 @@ export async function installedBetaApp(): Promise<{ name: string; numbered: bool
 // Presentation only. A downloaded bundle can differ from the APK, so format
 // the actual version supplied by the updater, never substitute the APK label.
 export function createVersionLabel() {
-  const numbered = signal(false);
-  void installedBetaApp().then(app => numbered.set(app?.numbered === true));
-  return (version: string): string => numbered() ? version.replace(/^(3\.0\.[1-9]\d*)-beta$/, '测试$1') : version;
+  const prefix = signal<'测试' | '' | undefined>(undefined);
+  void installedBetaApp().then(app => {
+    if (app?.numbered) prefix.set(app.name.includes('测试') ? '测试' : '');
+  });
+  return (version: string): string => {
+    const label = prefix();
+    return label === undefined ? version : version.replace(/^(3\.0\.[1-9]\d*)-beta$/, label + '$1');
+  };
 }

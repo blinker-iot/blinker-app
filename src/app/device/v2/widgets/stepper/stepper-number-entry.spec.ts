@@ -43,6 +43,63 @@ describe('stepper native numeric entry', () => {
     };
   }
 
+  function liveFloat(card: PanelCard, sample: number, overrides: Partial<PanelCard['field']> = {}): PanelCard {
+    const value = Math.fround(sample);
+    return { ...card, controlAvailable: true, value, field: { ...card.field, value, manifestKind: 0,
+      manifestType: 3, minimum: 0, maximum: 30, step: 0.1, ...overrides } };
+  }
+
+  it('does not send when the same decoded Float32 step is re-entered, even with trailing zeroes', () => {
+    const t = create();
+    t.update(liveFloat(t.model, 23.7));
+    t.focus(); t.type('23.70'); t.blur();
+    expect(t.act).not.toHaveBeenCalled();
+    expect(t.input.value).toBe('23.7');
+    expect(t.input.getAttribute('aria-valuenow')).toBe('23.7');
+    expect(t.model.value).toBe(Math.fround(23.7));
+    t.focus(); t.type('24.2');
+    t.update(liveFloat(t.model, 23.9));
+    expect(t.input.value).toBe('24.2');
+    t.key('Enter'); t.blur();
+    expect(t.act).toHaveBeenCalledExactlyOnceWith({ kind: 'range', value: 24.2 });
+  });
+
+  it('disables plus at a Float32 upper step and decrements once from the confirmed step', () => {
+    const t = create();
+    t.update(liveFloat(t.model, 23.9, { maximum: 23.9 }));
+    expect(t.fixture.nativeElement.querySelector('button[aria-label="增加"]').disabled).toBe(true);
+    t.step('pointerdown', '减少'); t.step('pointerup', '减少');
+    expect(t.act).toHaveBeenCalledExactlyOnceWith({ kind: 'range', value: 23.8 });
+  });
+
+  it('does not infer a Float32 step from unavailable, mismatched, off-grid or ambiguous samples', () => {
+    const t = create();
+    const field = liveFloat(t.model, 23.7);
+    for (const next of [liveFloat(t.model, 23.7, { manifestType: 4 }), liveFloat(t.model, 23.75),
+      liveFloat(t.model, 23.7, { step: 1e-7 }), liveFloat(t.model, 23.7, { step: undefined }),
+      liveFloat(t.model, 23.7, { value: Math.fround(23.9) }), { ...field, controlAvailable: false }]) {
+      t.update(next);
+      expect(t.component.value).toBe(next.value);
+    }
+    expect(t.act).not.toHaveBeenCalled();
+  });
+
+  it('isolates invalid drafts and starts clean after destruction', () => {
+    const a = create(), b = create();
+    a.focus(); a.type('101'); a.key('Enter');
+    expect(a.component.numberInvalid).toBe(true); expect(a.act).not.toHaveBeenCalled();
+    expect(b.component.numberInvalid).toBe(false); expect(b.input.validationMessage).toBe('');
+    expect(b.input.value).toBe('40');
+    b.focus(); b.type('23'); b.key('Enter'); b.blur();
+    expect(b.act).toHaveBeenCalledExactlyOnceWith({ kind: 'range', value: 23 });
+    a.fixture.destroy(); a.input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter' }));
+    expect(a.act).not.toHaveBeenCalled();
+    const rebuilt = create();
+    expect(rebuilt.component.numberInvalid).toBe(false); expect(rebuilt.component.numberEditing).toBe(false);
+    expect(rebuilt.input.validationMessage).toBe(''); expect(rebuilt.input.value).toBe('40');
+    expect(rebuilt.act).not.toHaveBeenCalled();
+  });
+
   it.each([1, 2])('uses a real, bounded numeric input with the existing %s-row layout', rows => {
     const t = create('property', rows);
     expect(t.input.type).toBe('number'); expect(t.input.inputMode).toBe('decimal');
@@ -91,6 +148,62 @@ describe('stepper native numeric entry', () => {
     expect(t.act).toHaveBeenCalledTimes(1);
   });
 
+  it.each([0, -20])('distinguishes a missing reading from a reported minimum of %i on both step paths', minimum => {
+    for (const activation of ['pointer', 'assistive']) {
+      const t = create();
+      t.update({ ...t.model, field: { ...t.model.field, minimum }, value: undefined, controlAvailable: false });
+      t.update({ ...t.model, controlAvailable: true });
+      const decrement = () => {
+        t.focus(); t.type(String(minimum + 1));
+        if (activation === 'pointer') {
+          t.step('pointerdown', '减少');
+          expect(t.act).not.toHaveBeenCalled();
+          t.step('pointerup', '减少');
+        } else {
+          t.fixture.nativeElement.querySelector('button[aria-label="减少"]').click();
+        }
+        t.blur();
+      };
+      decrement();
+      expect(t.act).toHaveBeenCalledExactlyOnceWith({ kind: 'range', value: minimum });
+      expect(t.input.value).toBe(String(minimum));
+      t.update({ ...t.model, value: minimum });
+      t.act.mockClear();
+      decrement();
+      expect(t.act).not.toHaveBeenCalled();
+      t.fixture.destroy();
+    }
+  });
+
+  it.each([0, 7])('honors the first reading %i arriving before a typed decrement is released', value => {
+    const t = create();
+    t.update({ ...t.model, value: undefined, controlAvailable: true });
+    t.focus(); t.type('1'); t.step('pointerdown', '减少');
+    t.update({ ...t.model, value });
+    expect(t.act).not.toHaveBeenCalled();
+    t.step('pointerup', '减少'); t.blur();
+    if (value === 0) expect(t.act).not.toHaveBeenCalled();
+    else expect(t.act).toHaveBeenCalledExactlyOnceWith({ kind: 'range', value: 0 });
+  });
+
+  it.each(['cancel', 'rebind', 'revoke'])('discards a missing-reading decrement on %s', change => {
+    const t = create();
+    t.update({ ...t.model, value: undefined, controlAvailable: true });
+    t.focus(); t.type('1');
+    const button: HTMLButtonElement = t.fixture.nativeElement.querySelector('button[aria-label="减少"]');
+    t.step('pointerdown', '减少');
+    if (change === 'cancel') t.step('pointercancel', '减少');
+    else if (change === 'rebind') t.update({ ...t.model, controlScope: 'other' });
+    else t.update({ ...t.model, controlAvailable: false });
+    const up = new Event('pointerup', { bubbles: true });
+    Object.defineProperty(up, 'pointerId', { value: 3 });
+    button.dispatchEvent(up);
+    t.blur();
+    vi.advanceTimersByTime(500);
+    expect(t.act).not.toHaveBeenCalled();
+    expect(t.component.entryValue).toBe('');
+  });
+
   it('keeps the explicit send default on a stateless action', () => {
     const t = create('action');
     t.update({ ...t.model, value: undefined });
@@ -128,6 +241,33 @@ describe('stepper native numeric entry', () => {
     vi.advanceTimersByTime(400); t.step('pointerup', '减少');
     expect(t.component.value).toBe(70); expect(t.act).not.toHaveBeenCalled();
     t.send(); expect(t.act).toHaveBeenCalledExactlyOnceWith({ kind: 'range', value: 70 });
+  });
+
+  it.each(['property', 'action'] as const)('steps a focused %s draft once on assistive activation', role => {
+    const t = create(role);
+    t.focus(); t.type('72');
+    const less: HTMLButtonElement = t.fixture.nativeElement.querySelector('button[aria-label="减少"]');
+    less.click();
+    t.blur();
+    expect(t.component.value).toBe(71);
+    if (role === 'action') {
+      expect(t.act).not.toHaveBeenCalled();
+      t.send();
+    }
+    expect(t.act).toHaveBeenCalledExactlyOnceWith({ kind: 'range', value: 71 });
+  });
+
+  it('does not use a stale value for a click during composition or an invalid edit', () => {
+    const t = create();
+    const more: HTMLButtonElement = t.fixture.nativeElement.querySelector('button[aria-label="增加"]');
+    t.focus(); t.type('54');
+    t.input.dispatchEvent(new Event('compositionstart'));
+    more.click();
+    t.input.dispatchEvent(new Event('compositionend'));
+    t.type('101');
+    more.click();
+    expect(t.component.numberInvalid).toBe(true);
+    expect(t.act).not.toHaveBeenCalled();
   });
 
   it('restores the original value if a typed step is cancelled by scrolling', () => {

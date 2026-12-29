@@ -3,6 +3,7 @@ import { canStartLegacyCanvas, legacySource, type LegacyImportRecord, type Legac
 import { isLogicalDeviceReferenceId } from '../protocol/device-v2/logical-device-reference';
 import { legacyDeviceImage } from '../model/legacy-device-image';
 import { originalSkin, readOriginalDocument } from '../../device/imported-layout/imported-document';
+import { isDividedCaption, widgetValue } from '../../device/imported-layout/original-widget-values';
 
 const MAX_LENGTH = 256 * 1024;
 const MAX_RECORDS = 12;
@@ -42,9 +43,13 @@ function project(record: LegacyImportRecord): LegacyImportRecord | undefined {
   const dashboard = doc.dashboard.map(widget => {
     const out: Record<string, string | number> = {};
     for (const name of visual) {
-      const v = widget[name];
+      // Older tabs store the later slots as tex2…4 and icon1…4. Resolve
+      // those into the existing display fields, before filtering the value.
+      const v = widget.type === 'tab' && /^(?:t[2-4]|ico[1-4])$/.test(name)
+        ? widgetValue(widget, name) : widget[name];
       if (typeof v === 'number' && Number.isFinite(v)) out[name] = v;
-      else if (typeof v === 'string' && v.length <= 256 && !/(?:\/\/|(?:^|\s)(?:data|blob|file|javascript):)/i.test(v)) out[name] = v;
+      else if (typeof v === 'string' && v.length <= 256 &&
+        (!/(?:\/\/|(?:^|\s)(?:data|blob|file|javascript):)/i.test(v) || isDividedCaption(name, v))) out[name] = v;
     }
     return out;
   });

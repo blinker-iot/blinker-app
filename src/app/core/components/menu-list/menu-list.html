@@ -12,6 +12,7 @@
     <button
       type="button"
       class="menu-row"
+      [attr.data-menu-id]="item.id"
       [class.menu-row--muted]="item.muted"
       [class.menu-row--danger]="item.danger"
       [disabled]="item.disabled"

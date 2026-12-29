@@ -29,6 +29,31 @@ describe('QA5 action hold ownership', () => {
   }
   function advance(ms: number) { vi.advanceTimersByTime(ms); }
 
+  it.each([['circle', 'Enter'], ['card', ' ']] as const)(
+    'requires one continuous keyboard hold on the %s button', (shape, key) => {
+      const t = create(shape);
+      const down = (repeat = false) => t.button.dispatchEvent(new KeyboardEvent('keydown', { key, repeat, cancelable: true }));
+      const up = () => t.button.dispatchEvent(new KeyboardEvent('keyup', { key }));
+      expect(down()).toBe(false);
+      advance(799); up(); t.button.click(); advance(1);
+      expect(t.action).not.toHaveBeenCalled();
+      down(); advance(400); t.event('pointerleave'); down(true); advance(399);
+      expect(t.action).not.toHaveBeenCalled();
+      advance(1); expect(t.action).toHaveBeenCalledExactlyOnceWith({ kind: 'invoke' });
+      advance(700); down(true); advance(800); up(); t.button.click();
+      expect(t.action).toHaveBeenCalledTimes(1);
+    });
+
+  it('cancels keyboard holds on blur, Escape and rebinding', () => {
+    const t = create();
+    const down = (key = 'Enter') => t.button.dispatchEvent(new KeyboardEvent('keydown', { key, cancelable: true }));
+    down(); advance(400); t.event('blur'); advance(800);
+    down(); advance(400); down('Escape'); advance(800);
+    down(); advance(400); t.update({ ...t.model, controlScope: 'other-device' }); advance(800);
+    expect(t.action).not.toHaveBeenCalled();
+    expect(t.fixture.componentInstance.holding()).toBe(false);
+  });
+
   it.each(['circle', 'card'] as const)('never lets a cancelled %s timer submit the next short hold', shape => {
     const t = create(shape);
     t.event('pointerdown'); advance(400); t.event('pointercancel'); advance(100); t.event('pointerdown');

@@ -3,6 +3,7 @@ import { API } from '../../configs/api.config';
 import { getServiceRegion } from '../../configs/service-region.config';
 import { deviceV2AccountCacheScope, deviceV2AccountStoragePrefix } from '../device-v2/account-scope';
 import type { UiTheme } from '../device-v2/ui-theme';
+import type { LegacyDeviceTheme } from '../model/legacy-import.model';
 import { readStoredTheme, type AppTheme } from '../theme/theme';
 import { DataService } from './data.service';
 import { homeCardStyle, saveHomeCardStyle, type HomeCardStyle } from './home-card-style';
@@ -20,20 +21,69 @@ function isTheme(value: unknown): value is LinkedDeviceTheme {
   return value === 'legacy' || value === 'natural' || value === 'electronic' || value === 'dark';
 }
 
-// One account-local override above the per-device settings. A missing entry
-// enables linking for the next selection without changing existing panels.
-function preference(data: DataService): LinkedDeviceTheme | 'off' | 'on' {
+// Single-panel actions (guide and AI) must survive reopening without changing
+// the home or the rest of the account. An exception means the opposite layout
+// type, not a different palette. The next explicit linked selection replaces
+// this one record, including its exceptions, even for the very same palette.
+interface LinkPreference {
+  theme: LinkedDeviceTheme | 'off' | 'on';
+  exceptions?: string[];
+}
+
+function readLink(key: string): LinkPreference {
+  const value = localStorage.getItem(key);
+  if (value === 'off' || isTheme(value)) return { theme: value };
+  if (value?.startsWith('{')) {
+    try {
+      const parsed = JSON.parse(value);
+      if (isTheme(parsed.theme) && Array.isArray(parsed.exceptions)
+        && parsed.exceptions.every((item: unknown) => typeof item === 'string')) {
+        return { theme: parsed.theme, exceptions: parsed.exceptions };
+      }
+    } catch { /* An unreadable preference has no active palette. */ }
+  }
+  return { theme: 'on' };
+}
+
+function preference(data: DataService): LinkPreference | undefined {
   try {
     const key = keyFor(data);
-    if (!key) return 'off';
-    const value = localStorage.getItem(key);
-    return value === 'off' || isTheme(value) ? value : 'on';
-  } catch { return 'off'; }
+    return key ? readLink(key) : undefined;
+  } catch { return undefined; }
+}
+
+// Only an explicit 'off' authorizes an import to replace individual preferences.
+export function themeLinkEnabled(data: DataService): boolean | undefined {
+  const theme = preference(data)?.theme;
+  return theme === undefined ? undefined : theme !== 'off';
 }
 
 export function linkedDeviceDefault(data: DataService): LinkedDeviceTheme | undefined {
-  const value = preference(data);
+  const value = preference(data)?.theme;
   return isTheme(value) ? value : undefined;
+}
+
+export function linkedPanelMode(data: DataService, panelKey: string): LegacyDeviceTheme | undefined {
+  const { theme, exceptions } = preference(data) ?? {};
+  if (!isTheme(theme)) return;
+  const opposite = exceptions?.includes(panelKey) ?? false;
+  return (theme === 'legacy') !== opposite ? 'legacy' : 'modern';
+}
+
+export function savePanelMode(data: DataService, panelKey: string, mode: LegacyDeviceTheme): boolean {
+  const key = keyFor(data);
+  if (!key) return false;
+  const { theme, exceptions = [] } = readLink(key);
+  if (!isTheme(theme)) {
+    localStorage.setItem(panelKey, mode);
+    return localStorage.getItem(panelKey) === mode;
+  }
+  const opposite = (theme === 'legacy') !== (mode === 'legacy');
+  if (exceptions.includes(panelKey) === opposite) return true;
+  const next = opposite ? [...exceptions, panelKey] : exceptions.filter(entry => entry !== panelKey);
+  const value = next.length ? JSON.stringify({ theme, exceptions: next }) : theme;
+  localStorage.setItem(key, value);
+  return localStorage.getItem(key) === value;
 }
 
 @Injectable({ providedIn: 'root' })
@@ -43,7 +93,7 @@ export class ThemeLinkService {
   available(): boolean {
     try { return !!keyFor(this.data); } catch { return false; }
   }
-  enabled(): boolean { return preference(this.data) !== 'off'; }
+  enabled(): boolean { return themeLinkEnabled(this.data) === true; }
   deviceDefault(): LinkedDeviceTheme | undefined { return linkedDeviceDefault(this.data); }
 
   setEnabled(value: boolean): boolean {
@@ -68,9 +118,11 @@ export class ThemeLinkService {
   // The wizard describes the scope before applying. In independent mode
   // only the home and the sources saved by the wizard are affected.
   applyImport(style: 'legacy' | 'modern'): boolean {
-    if (!this.available() || (style !== 'legacy' && style !== 'modern')) return false;
+    if (style !== 'legacy' && style !== 'modern') return false;
+    const linked = themeLinkEnabled(this.data);
+    if (linked === undefined) return false;
     const theme = style === 'legacy' ? 'legacy' : 'natural';
-    return this.applyHome(theme, this.enabled());
+    return this.applyHome(theme, linked);
   }
 
   private applyHome(theme: LinkedDeviceTheme, linked: boolean): boolean {

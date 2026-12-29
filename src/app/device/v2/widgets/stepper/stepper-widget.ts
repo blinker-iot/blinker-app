@@ -28,6 +28,7 @@ export class StepperWidgetComponent extends RangeWidgetBase implements OnDestroy
   numberInvalid = false;
   numberComposing = false;
   private numberStart = '';
+  private stepStartedEmpty = false;
   private sentTimer?: ReturnType<typeof setTimeout>;
   private binding?: string;
   lastStep = 0;
@@ -65,8 +66,11 @@ export class StepperWidgetComponent extends RangeWidgetBase implements OnDestroy
     // A pending command can briefly disable the card. Keep its feedback,
     // but stop active gestures and discard input when control is revoked.
     if (rebound || this.inputBlocked) this.cancelNumber();
-    if (rebound || this.readOnly || !this.card.field.writable || this.card.controlAvailable === false || (this.dragging && this.card.disabled)) {
-      this.resetInput();
+    const retire = rebound || this.readOnly || !this.card.field.writable || this.card.controlAvailable === false
+      || (this.dragging && this.card.disabled);
+    if (retire) this.resetInput();
+    // A rejected or unconfirmed send retires its feedback, not the user's draft.
+    if (retire || this.card.error) {
       clearTimeout(this.sentTimer);
       this.sentTimer = undefined;
       this.sent.set(false);
@@ -86,25 +90,42 @@ export class StepperWidgetComponent extends RangeWidgetBase implements OnDestroy
     return this.numberEditing && this.numberDraft !== this.numberStart ? this.parsedDraft ?? this.value : this.value;
   }
 
-  override repeatStart(event: PointerEvent, direction: number, hold = true): void {
-    if (this.inputBlocked || this.dragging) return;
-    if (!this.numberEditing) return super.repeatStart(event, direction, hold);
-
-    // Pointerdown precedes input blur. Consume the edit as the starting
-    // point of this gesture, without first submitting the unstepped value.
-    event.preventDefault();
+  // Use the live draft as the starting point without submitting it first.
+  private takeStepBase(): number | undefined {
+    if (!this.numberEditing) return this.value;
     const input = this.numberInput?.nativeElement;
-    if (!input || this.numberComposing) return;
+    if (!input || this.numberComposing) return undefined;
     if (this.parsedDraft === undefined) {
       this.finishNumber(input, true);
-      return;
+      return undefined;
     }
     const base = this.stepBase;
     this.cancelNumber(input, true);
+    return base;
+  }
+
+  override nudge(direction: number): void {
+    if (this.inputBlocked || this.dragging) return;
+    const editing = this.numberEditing;
+    const base = this.takeStepBase();
+    if (base === undefined) return;
+    const next = base + direction * this.step;
+    if (editing && !this.command && !this.missingReading && quantize(next, this.min, this.max, this.step) === this.value) return;
+    this.commit(next);
+  }
+
+  override repeatStart(event: PointerEvent, direction: number, hold = true): void {
+    if (this.inputBlocked || this.dragging) return;
+    this.stepStartedEmpty = this.numberEditing && this.missingReading;
+    if (!this.numberEditing) return super.repeatStart(event, direction, hold);
+
+    event.preventDefault();
+    const base = this.takeStepBase();
+    if (base === undefined) return;
     // Capture the pre-edit value for cancellation and keep all subsequent
     // repeats at one step, even when the typed value was far away.
     super.repeatStart(event, direction, hold);
-    this.preview(base + direction * this.step);
+    if (this.dragging) this.preview(base + direction * this.step);
   }
 
   beginNumber(input: HTMLInputElement): void {
@@ -185,15 +206,21 @@ export class StepperWidgetComponent extends RangeWidgetBase implements OnDestroy
     }
     const value = this.value;
     if (quantize(value, this.min, this.max, this.step) !== value) return;
-    this.act.emit({ kind: 'range', value });
     this.sent.set(true);
     clearTimeout(this.sentTimer);
     this.sentTimer = setTimeout(() => this.sent.set(false), SENT_MS);
+    this.act.emit({ kind: 'range', value });
   }
 
   protected override settle(startValue: number): void {
     if (this.command) this.dragging = false;
-    else super.settle(startValue);
+    else if (this.stepStartedEmpty && this.dragging) {
+      // The range's start was a fallback. Drop the preview to see any first
+      // report that arrived during the press before deciding whether to send.
+      const selected = this.local();
+      this.discardInteraction(null);
+      if (selected !== null && (this.missingReading || selected !== this.value)) this.commit(selected);
+    } else super.settle(startValue);
   }
 
   override ngOnDestroy(): void {

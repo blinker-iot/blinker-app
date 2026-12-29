@@ -132,6 +132,84 @@ describe('DeviceV2Service connection contract', () => {
       },
     );
 
+    it('cancels the old MQTT credential read on ordinary same-account login, not on same-epoch notifications', async () => {
+      await localLease!.retire(async () => undefined);
+      load(offline);
+      await Promise.resolve();
+      const old = http.expectOne(r => r.url === API.ACCOUNT.CONNECTION);
+      data.authDataChanged.next();
+      expect(old.cancelled).toBe(false);
+      data.auth = { ...data.auth!, accessToken: 'replacement' };
+      expect(old.cancelled).toBe(true);
+      http.expectNone(() => true);
+    });
+
+    it.each(['reload', 'stop', 'local-release', 'local-interruption', 'next-login'] as const)(
+      'waits for a delayed old channel close before installing replacement presence (%s)', async mode => {
+        if (mode === 'local-interruption') await localLease!.retire(async () => undefined);
+        const client = (service as any).client as DeviceV2AccountClient;
+        const stop = client.stop.bind(client);
+        let close!: () => void;
+        const closing = new Promise<void>(resolve => { close = resolve; });
+        const delayed = vi.spyOn(client, 'stop').mockImplementationOnce(async () => {
+          await stop();
+          await closing;
+        });
+        const watch = vi.spyOn(client, 'watchPresence');
+        const reset = vi.spyOn(client, 'reset');
+        try {
+          data.auth = null;
+          data.auth = { uuid: 'user-b', accessToken: 'fresh', refreshToken: 'fresh-r', tokenType: 'bearer' };
+          // A second reset can finish while the first teardown still owns its old channel.
+          data.auth = { ...data.auth!, accessToken: 'replacement' };
+          load(offline);
+          const released = mode === 'local-release' || mode === 'local-interruption' || mode === 'next-login';
+          if (released) {
+            data.loadGatewayData(user(), [
+              { ...device, ...online }, { ...device, logicalDeviceId: other, ...offline },
+            ] as any);
+          } else {
+            load(online);
+          }
+          if (mode === 'stop') await service.stop();
+          if (mode === 'local-interruption') localLease = wiFiProvCloudBoundary.enter();
+          if (released) await localLease!.retire(async () => undefined);
+          if (mode === 'next-login') data.auth = { ...data.auth!, uuid: 'user-c' };
+          expect(reset).toHaveBeenCalledTimes(mode === 'next-login' ? 3 : 2);
+          await reset.mock.results.at(-1)!.value;
+          expect(watch).not.toHaveBeenCalled();
+          close();
+          await Promise.all(reset.mock.results.map(result => result.value));
+          await vi.waitFor(() => expect((service as any).inventoryReset).toBeUndefined());
+          if (mode === 'reload') {
+            await vi.waitFor(() => expect(watch).toHaveBeenCalledExactlyOnceWith([id]));
+            expectPresence(online);
+          } else if (mode === 'local-release' || mode === 'local-interruption') {
+            await vi.waitFor(() => expect(service.inventoryCloudPause).toBe('released'));
+            expectPresence(online);
+            expect(service.snapshot(other)).toMatchObject(offline);
+            expect(watch).toHaveBeenCalledExactlyOnceWith([id, other], { connect: false });
+            http.expectNone(() => true);
+            const explicit = service.start().catch(error => error);
+            const request = http.expectOne(r => r.url === API.ACCOUNT.CONNECTION);
+            expect(service.inventoryCloudPause).toBeUndefined();
+            await service.stop();
+            await explicit;
+            expect(request.cancelled).toBe(true);
+          } else {
+            expect(watch).not.toHaveBeenCalled();
+            expect(service.snapshot(id)).toMatchObject(unknown);
+            expect(service.snapshot(other)).toMatchObject(unknown);
+            expect(service.inventoryCloudPause).toBeUndefined();
+          }
+          http.expectNone(() => true);
+        } finally {
+          close();
+          delayed.mockRestore(); watch.mockRestore(); reset.mockRestore();
+        }
+      },
+    );
+
     it('keeps the accepted subscription across missing, stale and contradictory directory values', () => {
       load();
       const cached = data.getDevice(id);
@@ -163,6 +241,60 @@ describe('DeviceV2Service connection contract', () => {
       expect(service.snapshot(id).cloudPresenceLost).toBe(true);
       service.store.applyPresence(id, online, true);
       expectPresence(online);
+    });
+
+    it('rechecks a lost viewer watch once and removes the card only after a complete received directory', async () => {
+      share('one', 'viewer', online);
+      await localLease!.retire(async () => undefined);
+      service.store.applyPresence(id, { cloudReachable: false, cloudLastSeenAt: 300 }, true);
+      await Promise.resolve();
+      http.expectNone(() => true);
+
+      service.store.losePresence(id);
+      await Promise.resolve();
+      const read = http.expectOne(API.DEVICE_V2.RECEIVED_SHARES);
+      expect(read.request.method).toBe('GET');
+      expect(data.getDevice(id)?.data.shareId).toBe('one');
+      expect(service.snapshot(id).cloudPresenceLost).toBe(true);
+      service.store.invalidate(id);
+      service.store.losePresence(id);
+      read.flush({ status: 200, data: { devices: [] } });
+      await vi.waitFor(() => expect(data.getDevice(id)).toBeUndefined());
+      expect(data.share.received).toEqual([]);
+      expect(data.device.list).not.toContain(id);
+      http.expectNone(() => true);
+    });
+
+    it('keeps the card on failure and rearms only after the subscription recovers', async () => {
+      share('one', 'operator', online);
+      await localLease!.retire(async () => undefined);
+      service.store.losePresence(id);
+      await Promise.resolve();
+      http.expectOne(API.DEVICE_V2.RECEIVED_SHARES).flush(null, { status: 503, statusText: 'Unavailable' });
+      await Promise.resolve();
+      await Promise.resolve();
+      service.store.losePresence(id);
+      await Promise.resolve();
+      http.expectNone(() => true);
+      expect(data.getDevice(id)?.data.shareId).toBe('one');
+      service.store.applyPresence(id, online, true);
+      service.store.losePresence(id);
+      await Promise.resolve();
+      http.expectOne(API.DEVICE_V2.RECEIVED_SHARES).flush({ status: 200, data: { devices: [] } });
+      await vi.waitFor(() => expect(data.getDevice(id)).toBeUndefined());
+    });
+
+    it('does not turn owner loss or release of the Local boundary into a directory request', async () => {
+      data.loadGatewayData(user(), [{ ...device, ...online, logicalDeviceId: other } as any], [
+        { ...device, ...online, share: { shareId: 'one', role: 'viewer', state: 'active' } } as any,
+      ]);
+      service.store.losePresence(id);
+      await localLease!.retire(async () => undefined);
+      service.store.invalidate(id);
+      service.store.losePresence(other);
+      await Promise.resolve();
+      http.expectNone(() => true);
+      expect(data.getDevice(id)?.data.shareId).toBe('one');
     });
 
     it('retires presence on a replacement share, role change, removal and account switch', () => {

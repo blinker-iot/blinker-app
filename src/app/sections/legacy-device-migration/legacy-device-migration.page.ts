@@ -172,6 +172,9 @@ export class LegacyDeviceMigrationPage implements OnDestroy {
   showAccountForm = false;
   directoryFailed = false;
   private savedBatch?: LegacySource[];
+  private appliedTheme?: LegacyDeviceTheme;
+  private themeSaveFailed = false;
+  private themeVisit = 0;
   private returningHome = false;
   selected?: LegacyImportRecord;
   modernPending = false;
@@ -180,10 +183,14 @@ export class LegacyDeviceMigrationPage implements OnDestroy {
   readonly path = legacyImportPath;
   readonly canUse = canUseLegacySource;
   readonly canStartCanvas = canStartLegacyCanvas;
+  get needsDirectoryRetry(): boolean {
+    return !this.showAccountForm && (this.directoryFailed || this.imports.directoryIncomplete);
+  }
   get existingCount(): number {
-    if (this.detail || !this.accountReady || this.showAccountForm || this.checkingDirectory) return 0;
+    if (this.detail || !this.accountReady || this.showAccountForm || this.checkingDirectory || this.needsDirectoryRetry) return 0;
     return this.imports.records.value.filter(r => !r.previewOnly).length;
   }
+  get themeApplied(): boolean { return this.appliedTheme === this.themeChoice; }
   get linkedThemes(): boolean { return !!this.link?.enabled?.(); }
   get themeCount(): number { return this.savedBatch?.length ?? 0; }
   get hasFailures(): boolean { return !!this.syncResult?.summary.failed || !!this.ownerNotice; }
@@ -271,7 +278,7 @@ export class LegacyDeviceMigrationPage implements OnDestroy {
     this.showAccountForm = true;
   }
 
-  private async checkDirectory(): Promise<void> {
+  protected async checkDirectory(): Promise<void> {
     if (this.detail || !this.data.auth?.accessToken || !this.imports.load || this.checkingDirectory) return;
     const generation = this.generation;
     this.checkingDirectory = true;
@@ -298,7 +305,8 @@ export class LegacyDeviceMigrationPage implements OnDestroy {
   }
 
   async showSaved(): Promise<void> {
-    if (!this.accountReady || this.loginPending || this.detail || this.busy || this.checkingDirectory) return;
+    if (!this.accountReady || this.loginPending || this.detail || this.busy || this.checkingDirectory
+      || this.showAccountForm || this.needsDirectoryRetry) return;
     const records = this.imports.records.value.filter(r => !r.previewOnly);
     if (!records.length) return;
     this.startThemes(records);
@@ -306,6 +314,8 @@ export class LegacyDeviceMigrationPage implements OnDestroy {
 
   private startThemes(sources: readonly LegacySource[]): void {
     if (!sources.length || this.detail) return;
+    this.themeSaveFailed = false;
+    this.appliedTheme = undefined;
     this.savedBatch = sources.map(legacySource);
     this.password = this.phone = this.error = '';
     this.sheet = undefined;
@@ -353,6 +363,8 @@ export class LegacyDeviceMigrationPage implements OnDestroy {
 
   backToDevices(): void {
     this.picture = undefined;
+    this.themeSaveFailed = false;
+    this.appliedTheme = undefined;
     this.savedBatch = undefined;
     this.choosingTheme = false;
     this.openingTheme = false;
@@ -397,19 +409,33 @@ export class LegacyDeviceMigrationPage implements OnDestroy {
   async openWithTheme(): Promise<void> {
     const sources = this.savedBatch;
     if (!sources?.length || this.detail || !this.choosingTheme || this.openingTheme
-        || this.busy || !this.accountReady || this.loginPending) return;
+        || this.busy || this.checkingDirectory || !this.accountReady || this.loginPending) return;
     this.openingTheme = true;
     this.error = '';
     try {
-      // Only sources in this batch, still in this account's directory, are eligible.
-      // An incomplete layout may use a theme. A local preview is not a directory entry.
-      if (!this.listed(sources)) {
-        this.error = '设备清单已变化，请返回首页刷新，重新打开已迁入的设备。';
-        return;
+      if (!this.themeApplied && this.themeSaveFailed && this.directoryFailed) {
+        const visit = this.themeVisit;
+        await this.checkDirectory();
+        if (visit !== this.themeVisit || sources !== this.savedBatch || !this.accountReady || this.loginPending) return;
+        if (this.directoryFailed) {
+          this.error = '暂时无法核对设备清单，请重试，无需再次登录。';
+          return;
+        }
       }
-      if (!this.themes?.saveBatch(sources, this.themeChoice, () => !!this.link?.applyImport(this.themeChoice))) {
-        this.error = '主题未能全部保存，请检查本机可用空间后重试。已迁入的设备不受影响。';
-        return;
+      // A failed navigation must not repeat an already successful home and batch write.
+      if (!this.themeApplied) {
+        if (!this.listed(sources)) {
+          this.error = '设备清单已变化，请返回首页刷新，重新打开已迁入的设备。';
+          return;
+        }
+        this.appliedTheme = undefined;
+        if (!this.themes?.saveBatch(sources, this.themeChoice, () => !!this.link?.applyImport(this.themeChoice))) {
+          this.themeSaveFailed = true;
+          this.error = '主题未能全部保存，部分主题可能未恢复。请检查本机存储空间后重试，无需再次登录。';
+          return;
+        }
+        this.appliedTheme = this.themeChoice;
+        this.themeSaveFailed = false;
       }
       this.returningHome = true;
       if (await this.nav.navigateRoot('/home/device')) return;
@@ -432,7 +458,18 @@ export class LegacyDeviceMigrationPage implements OnDestroy {
     }
     if (this.detail) await this.refresh();
     else if (this.router.lastSuccessfulNavigation()?.extras.info === 'reverify') this.useAnotherAccount();
-    else if (!this.busy && !this.syncResult && !this.preview && !this.choosingTheme && !this.phone && !this.password) {
+    else if (this.themeSaveFailed && this.savedBatch) {
+      const sources = this.savedBatch, visit = this.themeVisit;
+      if (!this.accountReady) { this.reset(); return; }
+      await this.checkDirectory();
+      if (visit !== this.themeVisit || sources !== this.savedBatch) return;
+      if (!this.accountReady) { this.reset(); return; }
+      this.error = this.directoryFailed
+        ? '暂时无法核对设备清单。已保留你的选择，请重试，无需再次登录。'
+        : !this.listed(sources)
+          ? '设备清单已变化，未应用主题。请返回首页核对已迁入的设备。'
+          : '部分主题可能未恢复。已保留你的选择，可重试，无需再次登录。';
+    } else if (!this.busy && !this.syncResult && !this.preview && !this.choosingTheme && !this.phone && !this.password) {
       const paused = this.imports.takeInterrupted?.();
       if (paused) {
         this.preview = paused.preview;
@@ -731,6 +768,9 @@ export class LegacyDeviceMigrationPage implements OnDestroy {
       return inactiveOwnerHint;
     }
     if (status === 401 || status === 403) this.preview = undefined;
+    if (this.detail && (status === 425 || status === 429)) {
+      return '暂时无法读取旧设备资料，本机还没有可预览的设备界面。请稍后重新读取。';
+    }
     if (status === 429) return '验证尝试过于频繁，请稍后重试';
     if (code === 'LEGACY_AUTH_EXPIRED' || code === 'LEGACY_AUTH_INVALID') {
       this.preview = undefined;
@@ -767,8 +807,12 @@ export class LegacyDeviceMigrationPage implements OnDestroy {
   }
 
   ionViewWillLeave(): void {
+    this.themeVisit++;
     this.picture = undefined;
-    if (!this.detail && !this.busy && !this.savingBatch && this.accountReady && this.preview) {
+    // Only a confirmed page can resume. The server can return that next
+    // preview page again, but a pending save must never be replayed here.
+    if (!this.detail && !this.savingBatch && this.accountReady && this.preview
+      && (!this.busy || (!this.syncResult && !this.preview.previewComplete && this.preview.nextPage !== null))) {
       this.imports.rememberInterrupted?.(this.preview, this.syncResult, this.previewNames);
     }
     if (!this.returningHome && this.step >= 3) {

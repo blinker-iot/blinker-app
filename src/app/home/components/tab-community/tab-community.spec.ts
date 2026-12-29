@@ -1,9 +1,14 @@
 import { TestBed } from '@angular/core/testing';
-import { provideRouter } from '@angular/router';
-import { provideIonicAngular } from '@ionic/angular/standalone';
+import { NavigationCancel, NavigationEnd, provideRouter, Router } from '@angular/router';
+import { ModalController, provideIonicAngular } from '@ionic/angular/standalone';
 import { TranslateService, provideTranslateService } from '@ngx-translate/core';
+import { EMPTY, Subject } from 'rxjs';
 import { PROJECT_FEED, publicProjectCards } from './project-feed';
 import { TabCommunityComponent } from './tab-community';
+import { OfficialTemplateOverlayComponent, type TemplateOverlayContent } from './official-template-overlay';
+import type { DataService } from '../../../core/services/data.service';
+import { officialTemplates } from './official-templates';
+import workspace from '../../../../../angular.json';
 
 const labels: Record<string, string> = {
   CATEGORY_PROJECTS: 'Project gallery', CATEGORY_TEMPLATES: 'Interface templates', CATEGORY_HARDWARE: 'Official hardware',
@@ -42,9 +47,11 @@ const categories = [
 
 describe('discover local content filtering', () => {
   function component() {
+    // Direct construction only needs the tab's router event stream.
+    const router: Pick<Router, 'events'> = { events: EMPTY };
     return new TabCommunityComponent({
       instant: (key: string) => labels[key.replace(/^COMMUNITY\./, '')] ?? key,
-    } as TranslateService);
+    } as TranslateService, router as unknown as Router, {} as ModalController, {} as DataService);
   }
 
   it.each(categories)('filters %s consistently across stories and products', (id, stories, products) => {
@@ -80,6 +87,496 @@ describe('discover local content filtering', () => {
   });
 });
 
+describe('official template overlay ownership', () => {
+  function modal() {
+    const el = document.createElement('div');
+    return Object.assign(el, {
+      present: vi.fn(async (): Promise<void> => {}),
+      dismiss: vi.fn(async () => true),
+      remove: vi.fn(),
+      fire: (event: string) => el.dispatchEvent(new CustomEvent(event)),
+    });
+  }
+
+  function community() {
+    const events = new Subject<NavigationEnd | NavigationCancel>();
+    const create = vi.fn(async (_options: Parameters<ModalController['create']>[0]) => modal());
+    const data = { sessionEpoch: 1, auth: { uuid: 'one' } };
+    const page = new TabCommunityComponent({} as TranslateService, { events } as unknown as Router,
+      { create } as unknown as ModalController, data as unknown as DataService);
+    const content = (index: number) => create.mock.calls[index][0].componentProps!['content'] as TemplateOverlayContent;
+    return { page, events, data, create, content };
+  }
+
+  async function opened() {
+    const f = community();
+    const dialog = modal();
+    f.create.mockResolvedValueOnce(dialog);
+    await f.page.openTemplate(officialTemplates[0]);
+    expect(dialog.present).toHaveBeenCalledTimes(1);
+    return { ...f, view: f.page.detail!, dialog, dismiss: dialog.dismiss };
+  }
+
+  it('closes both sibling overlays on external navigation without relying on a tab leave callback', async () => {
+    const { page, events, view, dismiss, create } = await opened();
+    const photo = modal(), pictureDismiss = photo.dismiss;
+    create.mockResolvedValueOnce(photo);
+    await page.openPicture(view.item.projectImages[0].path, view);
+    const image = page.picture!;
+    expect(image.owner).toBe(view);
+    expect(photo.present).toHaveBeenCalledTimes(1);
+    events.next(new NavigationCancel(1, '/device/a', 'cancelled'));
+    expect(pictureDismiss).not.toHaveBeenCalled();
+    expect(dismiss).not.toHaveBeenCalled();
+    events.next(new NavigationEnd(2, '/outside', '/device/a'));
+    expect(image.opened).toBe(false);
+    expect(view.opened).toBe(false);
+    expect(pictureDismiss).toHaveBeenCalledTimes(1);
+    expect(dismiss).not.toHaveBeenCalled();
+    expect(await view.closing).toBe(true);
+    expect(dismiss).toHaveBeenCalledTimes(1);
+    expect(page.picture).toBeUndefined();
+    expect(page.detail).toBeUndefined();
+    expect(events.observed).toBe(false);
+  });
+
+  async function withPicture() {
+    const fixture = await opened();
+    const { page, view } = fixture;
+    const photo = modal();
+    fixture.create.mockResolvedValueOnce(photo);
+    await page.openPicture(view.item.screenshot.path, view);
+    expect(photo.present).toHaveBeenCalledTimes(1);
+    return { ...fixture, photo, pictureDismiss: photo.dismiss, image: page.picture! };
+  }
+
+  async function withDelayedPictureExit() {
+    const fixture = await withPicture();
+    let hidden!: (ok: boolean) => void;
+    fixture.pictureDismiss.mockImplementationOnce(() => new Promise<boolean>(resolve => { hidden = resolve; }));
+    return { ...fixture, finishHiding: () => hidden(true) };
+  }
+
+  it('shares the whole leave operation and waits past picture didDismiss for Ionic to finish hiding it', async () => {
+    const { page, events, view, image, photo, pictureDismiss, dismiss, finishHiding } = await withDelayedPictureExit();
+    const closing = page.closeTemplate(view);
+    photo.fire('ionModalWillDismiss');
+    page.ionViewWillLeave();
+    events.next(new NavigationEnd(3, '/home/device', '/home/device'));
+    expect(page.closeTemplate(view)).toBe(closing);
+    expect(page.closePicture(image)).toBe(image.closing);
+    expect(pictureDismiss).toHaveBeenCalledTimes(1);
+    expect(dismiss).not.toHaveBeenCalled();
+    photo.fire('ionModalDidDismiss');
+    await Promise.resolve();
+    expect(page.picture).toBeUndefined();
+    expect(page.closeTemplate(view)).toBe(closing);
+    expect(dismiss).not.toHaveBeenCalled();
+    finishHiding();
+    expect(await closing).toBe(true);
+    expect(dismiss).toHaveBeenCalledTimes(1);
+    expect(page.detail).toBeUndefined();
+    expect(events.observed).toBe(false);
+  });
+
+  it('waits for a close button dismissal even if navigation starts just after picture didDismiss', async () => {
+    const { page, view, image, photo, pictureDismiss, dismiss, finishHiding } = await withDelayedPictureExit();
+    const pictureExit = page.closePicture(image);
+    photo.fire('ionModalDidDismiss');
+    const closing = page.closeTemplate(view);
+    await Promise.resolve();
+    expect(dismiss).not.toHaveBeenCalled();
+    finishHiding();
+    expect(await pictureExit).toBe(true);
+    expect(await closing).toBe(true);
+    expect(pictureDismiss).toHaveBeenCalledTimes(1);
+    expect(dismiss).toHaveBeenCalledTimes(1);
+  });
+
+  it('waits for an in-progress backdrop dismissal without starting another picture animation', async () => {
+    const { page, view, photo, pictureDismiss, dismiss } = await withPicture();
+    photo.fire('ionModalWillDismiss');
+    const closing = page.closeTemplate(view);
+    page.ionViewWillLeave();
+    await Promise.resolve();
+    expect(pictureDismiss).not.toHaveBeenCalled();
+    expect(dismiss).not.toHaveBeenCalled();
+    photo.fire('ionModalDidDismiss');
+    expect(dismiss).not.toHaveBeenCalled();
+    expect(await closing).toBe(true);
+    expect(dismiss).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(['false', 'throw'] as const)('keeps both views when picture dismiss returns %s and allows a retry', async failure => {
+    const { page, view, events, image, pictureDismiss, dismiss } = await withPicture();
+    if (failure === 'false') pictureDismiss.mockResolvedValueOnce(false);
+    else pictureDismiss.mockImplementationOnce(() => { throw new Error('picture dismissal'); });
+    expect(await page.closeTemplate(view)).toBe(false);
+    expect(page.detail).toBe(view);
+    expect(page.picture).toBe(image);
+    expect(events.observed).toBe(true);
+    expect(dismiss).not.toHaveBeenCalled();
+    expect(pictureDismiss).toHaveBeenCalledTimes(1);
+    const retry = failure === 'false' ? page.closeTemplate(view) : page.closePicture(image);
+    expect(await retry).toBe(true);
+    expect(pictureDismiss).toHaveBeenCalledTimes(2);
+    expect(dismiss).toHaveBeenCalledTimes(1);
+    expect(page.picture).toBeUndefined();
+    expect(page.detail).toBeUndefined();
+    expect(events.observed).toBe(false);
+  });
+
+  it('retries only the detail if the picture closed but the detail dismissal failed', async () => {
+    const { page, view, pictureDismiss, dismiss } = await withPicture();
+    dismiss.mockRejectedValueOnce(new Error('detail dismissal'));
+    expect(await page.closeTemplate(view)).toBe(false);
+    expect(page.picture).toBeUndefined();
+    expect(page.detail).toBe(view);
+    expect(await page.closeTemplate(view)).toBe(true);
+    expect(pictureDismiss).toHaveBeenCalledTimes(1);
+    expect(dismiss).toHaveBeenCalledTimes(2);
+    expect(page.detail).toBeUndefined();
+  });
+
+  it('does not dismiss a replacement detail when the earlier picture finishes late', async () => {
+    const { page, view, create, dialog, photo, dismiss, finishHiding } = await withDelayedPictureExit();
+    const closing = page.closeTemplate(view);
+    photo.fire('ionModalDidDismiss');
+    dialog.fire('ionModalDidDismiss');
+    const replacement = modal(), nextDismiss = replacement.dismiss;
+    create.mockResolvedValueOnce(replacement);
+    await page.openTemplate(view.item);
+    const next = page.detail!;
+    finishHiding();
+    expect(await closing).toBe(false);
+    expect(dismiss).not.toHaveBeenCalled();
+    expect(nextDismiss).not.toHaveBeenCalled();
+    expect(next).not.toBe(view);
+    expect(page.detail).toBe(next);
+    expect(next.opened).toBe(true);
+    page.ngOnDestroy();
+  });
+
+  it.each(['navigation', 'leave', 'destroy'] as const)('retires the standalone poster on %s', async reason => {
+    const { page, events, create } = community();
+    const poster = modal(), dismiss = poster.dismiss;
+    create.mockResolvedValueOnce(poster);
+    await page.openPicture(page.poster.path);
+    const image = page.picture!;
+    expect(image.path).toBe(page.poster.path);
+    expect(page.detail).toBeUndefined();
+    expect(poster.present).toHaveBeenCalledTimes(1);
+    events.next(new NavigationEnd(1, '/home/community', '/home/community#templates'));
+    expect(dismiss).not.toHaveBeenCalled();
+    if (reason === 'navigation') events.next(new NavigationEnd(2, '/home/device', '/home/device'));
+    if (reason === 'leave') page.ionViewWillLeave();
+    if (reason === 'destroy') page.ngOnDestroy();
+    expect(dismiss).toHaveBeenCalledTimes(1);
+    expect(image.opened).toBe(false);
+    await Promise.resolve();
+    expect(page.picture).toBeUndefined();
+    expect(events.observed).toBe(false);
+  });
+
+  it('ignores late events and resolution from an earlier opening of the same image', async () => {
+    const { page, view, events, create, dismiss, image: first, photo, content, finishHiding } = await withDelayedPictureExit();
+    const path = view.item.screenshot.path;
+    first.zoomed = true;
+    const closing = page.closePicture(first);
+    photo.fire('ionModalDidDismiss');
+    expect(page.detail).toBe(view);
+    expect(events.observed).toBe(true);
+    const replacement = modal(), nextDismiss = replacement.dismiss;
+    create.mockResolvedValueOnce(replacement);
+    await page.openPicture(path, view);
+    const next = page.picture!;
+    expect(next).not.toBe(first);
+    expect(next.zoomed).toBe(false);
+    finishHiding();
+    await closing;
+    content(1).close();
+    photo.fire('ionModalWillDismiss');
+    photo.fire('ionModalDidDismiss');
+    await page.closePicture(first);
+    expect(page.picture).toBe(next);
+    expect(next.opened).toBe(true);
+    expect(nextDismiss).not.toHaveBeenCalled();
+    expect(dismiss).not.toHaveBeenCalled();
+    await page.closeTemplate(view);
+    expect(nextDismiss).toHaveBeenCalledTimes(1);
+    expect(dismiss).toHaveBeenCalledTimes(1);
+    expect(events.observed).toBe(false);
+  });
+
+  it('cannot open a picture from a retired detail, an arbitrary path or a different template', async () => {
+    const { page, view } = await opened();
+    page.openPicture(officialTemplates[1].screenshot.path, view);
+    page.openPicture(page.poster.path);
+    expect(page.picture).toBeUndefined();
+    await page.closeTemplate(view);
+    page.openPicture(view.item.screenshot.path, view);
+    page.openPicture('https://unrelated.example/image');
+    expect(page.picture).toBeUndefined();
+  });
+
+  it('dismisses only after a committed route change even if the tab receives no further view checks', async () => {
+    const { page, events, view, dismiss } = await opened();
+    events.next(new NavigationCancel(1, '/guide/key', 'cancelled'));
+    events.next(new NavigationEnd(2, '/home/community', '/home/community?from=home'));
+    events.next(new NavigationEnd(3, '/home/community', '/home/community#templates'));
+    expect(view.opened).toBe(true);
+    expect(dismiss).not.toHaveBeenCalled();
+    events.next(new NavigationEnd(4, '/outside', '/home/device'));
+    expect(dismiss).toHaveBeenCalledTimes(1);
+    expect(view.opened).toBe(false);
+    await Promise.resolve();
+    expect(page.detail).toBeUndefined();
+    expect(events.observed).toBe(false);
+  });
+
+  it('coalesces simultaneous close signals and ignores a late dismissal from an earlier template', async () => {
+    const { page, events, view, dismiss, create, dialog, content } = await opened();
+    let finish!: (ok: boolean) => void;
+    dismiss.mockImplementationOnce(() => new Promise<boolean>(resolve => { finish = resolve; }));
+    const closing = page.closeTemplate(view);
+    page.ionViewWillLeave();
+    events.next(new NavigationEnd(1, '/guide/key', '/guide/key'));
+    expect(view.opened).toBe(false);
+    expect(page.detail).toBe(view);
+    expect(dismiss).toHaveBeenCalledTimes(1);
+    dialog.fire('ionModalDidDismiss');
+    page.ionViewWillEnter();
+    const replacement = modal(), nextDismiss = replacement.dismiss;
+    create.mockResolvedValueOnce(replacement);
+    await page.openTemplate(officialTemplates[1]);
+    const next = page.detail!;
+    finish(true);
+    await closing;
+    content(0).close();
+    content(0).enlarge(view.item.screenshot.path);
+    dialog.fire('ionModalWillDismiss');
+    dialog.fire('ionModalDidDismiss');
+    expect(page.picture).toBeUndefined();
+    await page.closeTemplate(view);
+    expect(next.item).toBe(officialTemplates[1]);
+    expect(page.detail).toBe(next);
+    expect(next.opened).toBe(true);
+    expect(nextDismiss).not.toHaveBeenCalled();
+    page.ngOnDestroy();
+    expect(nextDismiss).toHaveBeenCalledTimes(1);
+    expect(events.observed).toBe(false);
+  });
+
+  it('dismisses a late first presentation only when the same view has already retired', async () => {
+    const { page, create, content } = community();
+    const dialog = modal();
+    let presented!: () => void;
+    dialog.present.mockImplementationOnce(() => new Promise<void>(resolve => { presented = resolve; }));
+    dialog.dismiss.mockResolvedValueOnce(false);
+    create.mockResolvedValueOnce(dialog);
+    const pending = page.openTemplate(officialTemplates[0]);
+    await Promise.resolve();
+    expect(dialog.present).toHaveBeenCalledTimes(1);
+    const view = page.detail!;
+    page.ionViewWillLeave();
+    const closing = view.closing!;
+    expect(view.opened).toBe(false);
+    expect(dialog.dismiss).not.toHaveBeenCalled();
+    presented();
+    await pending;
+    expect(await closing).toBe(false);
+    expect(page.detail).toBe(view);
+    expect(dialog.dismiss).toHaveBeenCalledTimes(1);
+    content(0).close();
+    await view.closing;
+    expect(dialog.dismiss).toHaveBeenCalledTimes(2);
+    expect(page.detail).toBeUndefined();
+  });
+
+  it.each(['leave', 'account', 'destroy'] as const)('discards only its own unpresented controller after %s', async reason => {
+    const { page, create, content, data } = community();
+    const old = modal(), next = modal();
+    let release!: (value: typeof old) => void;
+    create.mockImplementationOnce(() => new Promise<typeof old>(resolve => { release = resolve; }));
+    const pending = page.openTemplate(officialTemplates[0]);
+    const stale = page.detail!;
+    if (reason === 'account') data.sessionEpoch++;
+    else if (reason === 'destroy') page.ngOnDestroy();
+    else {
+      page.ionViewWillLeave();
+      expect(stale.opened).toBe(false);
+      page.ionViewWillEnter();
+      create.mockResolvedValueOnce(next);
+      await page.openTemplate(stale.item);
+    }
+    release(old);
+    await pending;
+    expect(old.remove).toHaveBeenCalledTimes(1);
+    expect(old.present).not.toHaveBeenCalled();
+    expect(old.dismiss).not.toHaveBeenCalled();
+    content(0).close();
+    content(0).enlarge(stale.item.screenshot.path);
+    expect(page.picture).toBeUndefined();
+    expect(stale.opened).toBe(false);
+    if (reason === 'leave') {
+      expect(page.detail).not.toBe(stale);
+      expect(page.detail?.opened).toBe(true);
+      expect(next.present).toHaveBeenCalledTimes(1);
+      expect(next.dismiss).not.toHaveBeenCalled();
+      expect(next.remove).not.toHaveBeenCalled();
+    } else expect(page.detail).toBeUndefined();
+    page.ngOnDestroy();
+  });
+
+  it('discards a late picture without presenting it over another detail', async () => {
+    const { page, view, create, dismiss, content } = await opened();
+    const photo = modal(), next = modal();
+    let release!: (el: typeof photo) => void;
+    create.mockImplementationOnce(() => new Promise<typeof photo>(resolve => { release = resolve; }));
+    const pending = page.openPicture(view.item.screenshot.path, view);
+    const image = page.picture!;
+    expect(await page.closeTemplate(view)).toBe(true);
+    expect(dismiss).toHaveBeenCalledTimes(1);
+    expect(image.opened).toBe(false);
+    create.mockResolvedValueOnce(next);
+    await page.openTemplate(officialTemplates[1]);
+    release(photo);
+    await pending;
+    content(1).close();
+    expect(photo.remove).toHaveBeenCalledTimes(1);
+    expect(photo.present).not.toHaveBeenCalled();
+    expect(page.detail?.item).toBe(officialTemplates[1]);
+    expect(next.dismiss).not.toHaveBeenCalled();
+    expect(next.remove).not.toHaveBeenCalled();
+    page.ngOnDestroy();
+  });
+
+  it('discards a picture created after a gesture has started retiring its detail', async () => {
+    const { page, view, create, dialog } = await opened();
+    const photo = modal();
+    create.mockResolvedValueOnce(photo);
+    const pending = page.openPicture(view.item.screenshot.path, view);
+    dialog.fire('ionModalWillDismiss');
+    await pending;
+    expect(page.picture).toBeUndefined();
+    expect(photo.present).not.toHaveBeenCalled();
+    expect(photo.remove).toHaveBeenCalledTimes(1);
+    expect(page.detail).toBe(view);
+    expect(view.opened).toBe(false);
+    dialog.fire('ionModalDidDismiss');
+    expect(page.detail).toBeUndefined();
+  });
+
+  it('waits for the picture enter transition on tab destruction before closing either overlay', async () => {
+    const { page, view, create, dismiss } = await opened();
+    const photo = modal();
+    let presented!: () => void;
+    photo.present.mockImplementationOnce(() => new Promise<void>(resolve => { presented = resolve; }));
+    create.mockResolvedValueOnce(photo);
+    const pending = page.openPicture(view.item.screenshot.path, view);
+    await Promise.resolve();
+    expect(photo.present).toHaveBeenCalledTimes(1);
+    const image = page.picture!;
+    page.ngOnDestroy();
+    const closing = view.closing;
+    expect(view.opened).toBe(false);
+    expect(image.opened).toBe(false);
+    expect(photo.dismiss).not.toHaveBeenCalled();
+    expect(dismiss).not.toHaveBeenCalled();
+    presented();
+    await pending;
+    expect(await closing).toBe(true);
+    expect(photo.dismiss).toHaveBeenCalledTimes(1);
+    expect(dismiss).toHaveBeenCalledTimes(1);
+    expect(photo.dismiss.mock.invocationCallOrder[0]).toBeLessThan(dismiss.mock.invocationCallOrder[0]);
+  });
+
+  it('finishes the detail exit if its pending picture rejects before willPresent on leave', async () => {
+    const { page, view, create, dismiss, events } = await opened();
+    const photo = modal();
+    let reject!: (error: Error) => void;
+    photo.present.mockImplementationOnce(() => new Promise<void>((_, fail) => { reject = fail; }));
+    create.mockResolvedValueOnce(photo);
+    const pending = page.openPicture(view.item.screenshot.path, view);
+    await Promise.resolve();
+    expect(photo.present).toHaveBeenCalledTimes(1);
+    const image = page.picture!;
+    page.ionViewWillLeave();
+    const pictureExit = image.closing, detailExit = view.closing;
+    expect(image.opened).toBe(false);
+    expect(view.opened).toBe(false);
+    expect(dismiss).not.toHaveBeenCalled();
+    reject(new Error('enter failed'));
+    await pending;
+    expect(await pictureExit).toBe(true);
+    expect(await detailExit).toBe(true);
+    expect(photo.remove).toHaveBeenCalledTimes(1);
+    expect(photo.dismiss).not.toHaveBeenCalled();
+    expect(dismiss).toHaveBeenCalledTimes(1);
+    expect(photo.remove.mock.invocationCallOrder[0]).toBeLessThan(dismiss.mock.invocationCallOrder[0]);
+    expect(page.picture).toBeUndefined();
+    expect(page.detail).toBeUndefined();
+    expect(events.observed).toBe(false);
+  });
+
+  it('retains both controller handles across tab destruction until the picture has finished exiting', async () => {
+    const { page, view, create, events, image, photo, dismiss, finishHiding, content } = await withDelayedPictureExit();
+    expect(create.mock.calls.map(([opts]) => opts.component)).toEqual([
+      OfficialTemplateOverlayComponent, OfficialTemplateOverlayComponent,
+    ]);
+    expect(create.mock.calls[1][0].cssClass).toBe('official-template-picture');
+    expect(content(0).detail).toBe(view);
+    expect(content(1).picture).toBe(image);
+    events.next(new NavigationEnd(8, '/home/device', '/home/device'));
+    const closing = view.closing;
+    page.ngOnDestroy();
+    expect(events.observed).toBe(false);
+    expect(view.opened).toBe(false);
+    expect(image.opened).toBe(false);
+    photo.fire('ionModalWillDismiss');
+    photo.fire('ionModalDidDismiss');
+    await Promise.resolve();
+    expect(dismiss).not.toHaveBeenCalled();
+    finishHiding();
+    expect(await closing).toBe(true);
+    expect(photo.dismiss).toHaveBeenCalledTimes(1);
+    expect(dismiss).toHaveBeenCalledTimes(1);
+    expect(page.detail).toBeUndefined();
+  });
+
+  it.each(['create', 'present'] as const)('releases a failed %s and allows a new opening', async reason => {
+    const { page, create, events } = community();
+    const failed = modal();
+    if (reason === 'create') create.mockRejectedValueOnce(new Error('create'));
+    else {
+      failed.present.mockRejectedValueOnce(new Error('present'));
+      create.mockResolvedValueOnce(failed);
+    }
+    await page.openTemplate(officialTemplates[0]);
+    expect(page.detail).toBeUndefined();
+    expect(events.observed).toBe(false);
+    expect(failed.remove).toHaveBeenCalledTimes(reason === 'create' ? 0 : 1);
+    const next = modal();
+    create.mockResolvedValueOnce(next);
+    await page.openTemplate(officialTemplates[0]);
+    expect(next.present).toHaveBeenCalledTimes(1);
+    expect(page.detail?.opened).toBe(true);
+    page.ngOnDestroy();
+  });
+
+  it('does not claim a refused or rejected exit, and allows another explicit close', async () => {
+    const { page, view, dismiss } = await opened();
+    dismiss.mockResolvedValueOnce(false).mockRejectedValueOnce(new Error('overlay'));
+    await page.closeTemplate(view);
+    expect(page.detail).toBe(view);
+    await page.closeTemplate(view);
+    expect(page.detail).toBe(view);
+    await page.closeTemplate(view);
+    expect(dismiss).toHaveBeenCalledTimes(3);
+    expect(page.detail).toBeUndefined();
+  });
+});
+
 describe('discover production template', () => {
   afterEach(() => { TestBed.resetTestingModule(); vi.unstubAllGlobals(); });
 
@@ -90,7 +587,7 @@ describe('discover production template', () => {
     }).compileComponents();
     const translate = TestBed.inject(TranslateService);
     translate.setTranslation('discover-test', {
-      NAVIGATION: { COMMUNITY: 'Discover' }, COMMUNITY: labels,
+      NAVIGATION: { COMMUNITY: 'Discover' }, COMMUNITY: labels, DATA: { NODATA: 'No Data' },
     });
     translate.use('discover-test');
     const fixture = TestBed.createComponent(TabCommunityComponent);
@@ -388,12 +885,104 @@ describe('discover production template', () => {
     expect(read.mock.calls[2][1].signal.aborted).toBe(true);
   });
 
-  it.each(['templates', 'hardware'] as const)('does not fill the %s tab with unrelated examples', async id => {
+  it('ships the same template catalog and local layouts in the default and WebView80 builds', () => {
+    const build = workspace.projects.app.architect.build;
+    for (const assets of [build.options.assets, build.configurations.webview80.assets]) {
+      expect(assets.filter(asset => asset.input === 'src/assets/official-templates')).toEqual([
+        { glob: '**/*', input: 'src/assets/official-templates', output: 'assets/official-templates' },
+      ]);
+    }
+    expect(officialTemplates).toHaveLength(11);
+    expect(new Set(officialTemplates.map(item => item.id)).size).toBe(11);
+    for (const item of officialTemplates) {
+      expect(item.zipson.path).toBe('assets/official-templates/' + item.id + '/interface.zipson');
+      expect(item.zipson.sha256).toMatch(/^[0-9a-f]{64}$/);
+      expect(item.screenshot.path).toBe('assets/official-templates/' + item.id + '/preview.png');
+    }
+  });
+
+  it('opens the official catalog from recommendations with the poster first, then filters local screenshots', async () => {
+    const read = vi.fn();
+    vi.stubGlobal('fetch', read);
+    const { fixture, element } = await render();
+    expect(element.querySelectorAll('.template-card')).toHaveLength(2);
+    element.querySelector<HTMLButtonElement>('.view-all[data-category="templates"]')!.click();
+    await fixture.whenStable();
+    expect(element.querySelector('#community-results')?.firstElementChild?.classList).toContain('template-poster');
+    expect(element.querySelector('.template-poster img')?.getAttribute('src')).toBe('assets/official-templates/poster.jpg');
+    expect(element.querySelector('.template-poster img')?.getAttribute('loading')).toBe('lazy');
+    expect(element.querySelector('.template-poster img')?.getAttribute('width')).toBe('1750');
+    expect(element.querySelector('.template-poster img')?.getAttribute('height')).toBe('1432');
+    const cards = [...element.querySelectorAll('.template-card')];
+    expect(cards.map(card => card.querySelector('img')?.getAttribute('src')))
+      .toEqual(officialTemplates.map(item => item.screenshot.path));
+    expect(element.querySelector('.no-result, .reserved-category')).toBeNull();
+    element.querySelector<HTMLButtonElement>('.header-action')!.click();
+    await fixture.whenStable();
+    const input = element.querySelector<HTMLInputElement>('input[type="search"]')!;
+    input.value = 'rgb';
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+    await fixture.whenStable();
+    expect(element.querySelectorAll('.template-card')).toHaveLength(1);
+    expect(element.querySelector('.template-card')?.textContent).toContain('RGB');
+    expect(element.querySelector('.template-poster')).toBeNull();
+    expect(read).not.toHaveBeenCalled();
+  });
+
+  it.each(['hardware', 'events'] as const)('explains the empty %s tab without search or a release promise', async id => {
+    const read = vi.fn();
+    vi.stubGlobal('fetch', read);
     const { fixture, element, choose } = await render();
     choose(id);
     await fixture.whenStable();
-    expect(element.querySelector('[role="status"]')?.textContent).toContain(labels['COMING_SOON']);
-    expect(element.querySelector('.story-card, .product-card, .project-card, iframe, .local-preview-note')).toBeNull();
+    const status = element.querySelector('.no-result[role="status"]')!;
+    expect(status.querySelector('#category-empty')?.textContent?.trim()).toBe('No Data');
+    expect(status.textContent).not.toContain(labels['COMING_SOON']);
+    expect(status.textContent).not.toContain(labels['NO_RESULTS']);
+    expect(Array.from(status.querySelectorAll('button'), button => button.textContent?.trim()))
+      .toEqual([labels['CATEGORY_PROJECTS'], labels['CATEGORY_INSPIRATION']]);
+    expect(element.querySelector('.story-card, .product-card, .project-card, .collection-project, iframe, .local-preview-note')).toBeNull();
+    const search = element.querySelector<HTMLButtonElement>('.header-action')!;
+    expect(search.getAttribute('aria-disabled')).toBe('true');
+    expect(search.disabled).toBe(true);
+    expect(search.getAttribute('aria-describedby')).toBe('category-empty');
+    search.click();
+    await fixture.whenStable();
+    expect(element.querySelector('input[type="search"], .search-visible')).toBeNull();
+    expect(read).not.toHaveBeenCalled();
+  });
+
+  it.each(['inspiration', 'projects'] as const)('preserves search across tabs but opens unfiltered %s from the empty state', async target => {
+    const read = vi.fn().mockResolvedValue(response([preview(1)]));
+    vi.stubGlobal('fetch', read);
+    const { fixture, element, choose } = await render();
+    const owner = element.querySelector('ion-content');
+    element.querySelector<HTMLButtonElement>('.header-action')!.click();
+    await fixture.whenStable();
+    const input = element.querySelector<HTMLInputElement>('input[type="search"]')!;
+    input.value = 'unmatched';
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+    await fixture.whenStable();
+    choose('events');
+    await fixture.whenStable();
+    expect(element.querySelector('input[type="search"], .search-visible')).toBeNull();
+    expect(element.querySelector('.no-result')?.textContent).not.toContain(labels['NO_RESULTS']);
+    choose('recommended');
+    await fixture.whenStable();
+    expect(element.querySelector<HTMLInputElement>('input[type="search"]')?.value).toBe('unmatched');
+    expect(element.querySelector('.no-result')?.textContent).toContain(labels['NO_RESULTS']);
+    choose('hardware');
+    await fixture.whenStable();
+    expect(read).not.toHaveBeenCalled();
+    element.querySelector<HTMLButtonElement>(`.no-result button[data-category="${target}"]`)!.click();
+    await settle();
+    await fixture.whenStable();
+    expect(fixture.componentInstance.searchKeyword).toBe('');
+    expect(element.querySelector('input[type="search"], .no-result')).toBeNull();
+    expect(element.querySelector('.category-tabs [aria-pressed="true"]')?.getAttribute('data-category')).toBe(target);
+    expect(element.querySelector('ion-content')).toBe(owner);
+    expect(element.querySelectorAll(target === 'projects' ? '.project-card' : '.collection-project')).toHaveLength(1);
+    expect(read).toHaveBeenCalledTimes(target === 'projects' ? 1 : 0);
   });
 
   it('keeps both original stories in truthful recommendation groups and the original product without a fictional pager', async () => {
@@ -402,14 +991,14 @@ describe('discover production template', () => {
     for (const name of ['main-tab-header', 'home-tab-header', 'discover-header']) {
       expect(header.classList).toContain(name);
     }
-    expect(h.element.querySelectorAll('.content-section')).toHaveLength(3);
+    expect(h.element.querySelectorAll('.content-section')).toHaveLength(4);
     expect(h.element.querySelectorAll('.inspiration-grid .story-card')).toHaveLength(2);
     expect(h.element.querySelectorAll('.product-list .product-card')).toHaveLength(1);
     expect(h.element.querySelector('.local-preview-note')?.textContent?.trim()).toBe(labels['LOCAL_PREVIEW_NOTE']);
     expect(h.element.querySelector('.product-copy small')?.textContent?.trim()).toBe(labels['PRODUCT_PREVIEW_STATUS']);
     expect(h.element.querySelector('.no-result')).toBeNull();
     expect(h.element.querySelector('.story-copy small')).toBeNull();
-    expect(h.element.querySelectorAll('.view-all')).toHaveLength(3);
+    expect(h.element.querySelectorAll('.view-all')).toHaveLength(4);
     expect(h.element.querySelector('a.view-all, .product-card button, .content-pagination')).toBeNull();
     expect([...h.element.querySelectorAll('.story-image .category-label')].map(label => label.textContent?.trim()))
       .toEqual([labels['CATEGORY_INSPIRATION'], labels['CATEGORY_TIPS']]);
@@ -434,7 +1023,7 @@ describe('discover production template', () => {
     expect(buttons.every(button => button.getAttribute('aria-controls') === 'community-results')).toBe(true);
     expect(h.element.querySelectorAll('.story-card, .collection-project')).toHaveLength(stories);
     expect(h.element.querySelectorAll('.product-card')).toHaveLength(products);
-    expect(h.element.querySelectorAll('.content-section')).toHaveLength(id === 'recommended' ? 3 : Number(stories > 0) + Number(products > 0));
+    expect(h.element.querySelectorAll('.content-section')).toHaveLength(id === 'recommended' ? 4 : Number(stories > 0) + Number(products > 0));
     if (id !== 'recommended') {
       expect(h.element.querySelector('.story-image .category-label, .collection-type, .view-all')).toBeNull();
       expect(h.element.querySelectorAll('.collection-project')).toHaveLength(stories);

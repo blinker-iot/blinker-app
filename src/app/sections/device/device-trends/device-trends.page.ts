@@ -1,7 +1,7 @@
 import { CommonModule } from '@angular/common';
-import { Component, OnDestroy, signal } from '@angular/core';
+import { Component, NgZone, OnDestroy, signal, ViewChild } from '@angular/core';
 import { FormsModule } from '@angular/forms';
-import { ActivatedRoute, RouterLink } from '@angular/router';
+import { ActivatedRoute, Router, RouterLink } from '@angular/router';
 import { IonBackButton, IonButtons, IonContent, IonHeader, IonSpinner, IonTitle, IonToolbar } from '@ionic/angular/standalone';
 import { Subscription } from 'rxjs';
 import { API } from '../../../configs/api.config';
@@ -16,8 +16,12 @@ import { AppVisibilityService } from '../../../core/services/app-visibility.serv
 import { DataService } from '../../../core/services/data.service';
 import { DeviceV2PeriodicHistoryService } from '../../../core/services/device-v2-periodic-history.service';
 import { waitForDevicePageBootstrap } from '../../../core/device-v2/device-page-bootstrap';
+import { historyFieldLabeler, selectedHistoryField } from '../device-storage/history-field-labels';
+import { historyLinkInfo, StorageFilter, takeHistoryVisit } from '../device-storage/history-navigation';
+import { trackHistoryTail } from '../device-storage/history-tail-anchor';
 
 const DAY = 86400000;
+const SAMPLE_TYPES = ['', '有符号整数', '无符号整数', '单精度', '双精度'];
 const DEFAULT_QUERY = { rangeMs: DAY, key: '', from: 0, to: 0, endInput: '' };
 function accessDenied(error: unknown): boolean {
   return error instanceof GatewayHttpError && [403, 404].includes(error.httpStatus);
@@ -39,11 +43,13 @@ const PHASE_LABELS: Record<PeriodicHistoryDetail['runtime']['phase'], string> = 
   imports: [CommonModule, FormsModule, RouterLink, IonBackButton, IonButtons, IonContent, IonHeader, IonSpinner, IonTitle, IonToolbar],
 })
 export class DeviceTrendsPage implements OnDestroy {
+  @ViewChild(IonContent, { static: true }) private content?: IonContent;
   id = '';
   readonly ranges = [{ value: 3600000, label: '1 小时' }, { value: DAY, label: '24 小时' }, { value: 7 * DAY, label: '7 天' }];
   readonly viewLimit = PERIODIC_HISTORY_VIEW_LIMIT;
   readonly state = signal({ busy: false, ready: false, detail: null as PeriodicHistoryDetail | null,
-    rows: [] as PeriodicHistoryItem[], ...DEFAULT_QUERY, nextCursor: null as string | null, truncatedPage: false,
+    rows: [] as PeriodicHistoryItem[], ...DEFAULT_QUERY, nextCursor: null as string | null,
+    overflowFields: [] as Pick<PeriodicHistoryItem, 'key' | 'type'>[],
     draftEnabled: false, draftKeys: [] as string[], writeBlocked: false, error: '', notice: '' });
   private readonly subscriptions = new Subscription();
   private account?: DeviceV2AccountContext;
@@ -60,9 +66,11 @@ export class DeviceTrendsPage implements OnDestroy {
   private readFailed = false;
   private metadataDenied = false;
   private appliedEndInput = '';
+  private storageFilter?: StorageFilter;
 
   constructor(private readonly route: ActivatedRoute, private readonly data: DataService,
-    private readonly history: DeviceV2PeriodicHistoryService, visibility: AppVisibilityService) {
+    private readonly history: DeviceV2PeriodicHistoryService, visibility: AppVisibilityService, private readonly router?: Router,
+    private readonly zone?: NgZone) {
     this.subscriptions.add(data.authDataChanged.subscribe(() => {
       this.discardUnrelatedSave();
       if (this.account && !this.accountCurrent()) this.close();
@@ -79,7 +87,8 @@ export class DeviceTrendsPage implements OnDestroy {
     this.subscriptions.add(data.deviceDataLoader.subscribe(() => {
       if (this.visible && this.account && !this.available) {
         this.metadataDenied = true;
-        this.clear(); this.state.update(s => ({ ...s, error: '设备或访问权限已变化，请返回设备列表。' }));
+        this.clear(); this.readFailed = true;
+        this.state.update(s => ({ ...s, error: '设备或访问权限已变化，请返回设备列表。' }));
       }
     }));
   }
@@ -91,10 +100,20 @@ export class DeviceTrendsPage implements OnDestroy {
     return !!device && device.config.mode === 'bbp2' && !device.config.isPreview && !device.config.disabled;
   }
   get canQuery(): boolean { return this.visible && !this.destroyed && this.foreground() && this.available && this.accountCurrent(); }
+  // An access denial clears the window. Only the explicit read-only refresh
+  // may establish a new one before filter controls are usable again.
+  get canFilter(): boolean { return this.canQuery && !this.metadataDenied && !this.state().busy && !!this.state().to; }
+  get canViewHistory(): boolean { return this.canQuery && !this.metadataDenied && !(this.pendingSave && this.state().busy); }
+  get historyInfo(): object | undefined {
+    if (!this.account || !this.canViewHistory) return;
+    const { key, rangeMs, to } = this.state();
+    return historyLinkInfo({ target: 'storage', deviceId: this.id, account: this.account,
+      storage: this.storageFilter, trends: { key, rangeMs, to } });
+  }
   get canConfigure(): boolean { return this.canQuery && !!this.state().detail?.canConfigure && !this.data.device?.dict?.[this.id]?.config.isShared; }
   get canSave(): boolean { return this.canConfigure && !this.state().busy && !this.state().writeBlocked && !!this.input(); }
   get canLoadMore(): boolean { const s = this.state(); return this.canQuery && s.ready && !s.busy && !!s.nextCursor && s.rows.length < this.viewLimit; }
-  get bounded(): boolean { const s = this.state(); return s.ready && s.rows.length >= this.viewLimit && (!!s.nextCursor || s.truncatedPage); }
+  get bounded(): boolean { const s = this.state(); return s.ready && s.rows.length >= this.viewLimit && (!!s.nextCursor || s.overflowFields.length > 0); }
   get windowPending(): boolean { const s = this.state(); return !!s.to && parseHistoryEnd(s.endInput, s.to) !== s.to; }
   get windowError(): string {
     const s = this.state(); if (!s.to) return '';
@@ -103,9 +122,9 @@ export class DeviceTrendsPage implements OnDestroy {
     if (to > Date.now()) return '结束时间不能晚于当前时间。';
     return historyWindow(to, s.rangeMs) ? '' : '时间窗口超出可查询范围。';
   }
-  get canApplyWindow(): boolean { return this.canQuery && !this.state().busy && this.windowPending && !this.windowError; }
+  get canApplyWindow(): boolean { return this.canFilter && this.windowPending && !this.windowError; }
   canShiftWindow(direction: -1 | 1): boolean {
-    return this.canQuery && !this.state().busy && !!this.state().to && !!shiftHistoryWindow(this.state(), direction);
+    return this.canFilter && !!shiftHistoryWindow(this.state(), direction);
   }
   get phaseLabel(): string { const detail = this.state().detail; return detail ? PHASE_LABELS[detail.runtime.phase] : '尚未读取记录状态'; }
   get unavailableFields(): string {
@@ -118,14 +137,49 @@ export class DeviceTrendsPage implements OnDestroy {
     return keys.filter(key => detail.fields.some(field => field.key === key));
   }
   get curves() { return periodicHistoryCurves(this.state().rows); }
+  get hasExactIntegers(): boolean {
+    return this.state().rows.some(row => row.state.encoding === 'uint64' || row.state.encoding === 'int64');
+  }
   get keyOptions(): { key: string; type: number }[] {
     const fields = new Map((this.state().detail?.fields ?? []).map(field => [field.key, field]));
-    for (const row of this.state().rows) if (!fields.has(row.key)) fields.set(row.key, { key: row.key, type: row.type });
+    const { rows, overflowFields } = this.state();
+    for (const row of [...rows, ...overflowFields]) if (!fields.has(row.key)) fields.set(row.key, { key: row.key, type: row.type });
     if (this.state().key && !fields.has(this.state().key)) fields.set(this.state().key, { key: this.state().key, type: -1 });
     return [...fields.values()];
   }
   fieldLabel(field: { key: string; type: number }): string {
     return capabilityDisplayName(this.data.device?.dict?.[this.id], { ...field, kind: 0 });
+  }
+  readonly selectedField = selectedHistoryField;
+  labelsFor(options: { key: string; type: number }[]) {
+    const label = historyFieldLabeler(options.map(field => ({ key: field.key, label: this.fieldLabel(field) })));
+    return (field: { key: string; type: number }) => label(field.key, this.fieldLabel(field));
+  }
+  sampleLabelsFor(display: (field: { key: string; type: number }) => string) {
+    // Filters identify a key. Series also identify a type and Manifest, even
+    // for exact integers that appear only in the table.
+    const types = new Map<string, number | 'mixed'>();
+    const versions = new Map<string, Map<string, string>>();
+    const prefixes = new Map<string, number>();
+    for (const { key, type, manifestFingerprint } of this.state().rows) {
+      if (!types.has(key)) types.set(key, type);
+      else if (types.get(key) !== type) types.set(key, 'mixed');
+      const identity = `${type}:${key}`;
+      if (!versions.has(identity)) versions.set(identity, new Map<string, string>());
+      const labels = versions.get(identity)!;
+      if (labels.has(manifestFingerprint)) continue;
+      // Assign collision suffixes in page order so loading older pages never
+      // renumbers a version that is already visible.
+      const prefix = manifestFingerprint.slice(0, 8), token = `${prefix}:${identity}`;
+      const count = (prefixes.get(token) ?? 0) + 1;
+      prefixes.set(token, count);
+      labels.set(manifestFingerprint, count === 1 ? prefix : `${prefix}-${count}`);
+    }
+    return (field: Pick<PeriodicHistoryItem, 'key' | 'type' | 'manifestFingerprint'>) => {
+      const title = types.get(field.key) === 'mixed' ? `${display(field)} · ${SAMPLE_TYPES[field.type]}` : display(field);
+      const labels = versions.get(`${field.type}:${field.key}`)!;
+      return labels.size > 1 ? `${title} · 版本 ${labels.get(field.manifestFingerprint)}` : title;
+    };
   }
   utcDate(at: number): string { return new Date(at).toISOString(); }
   readonly reading = historyReading;
@@ -133,6 +187,12 @@ export class DeviceTrendsPage implements OnDestroy {
   ionViewWillEnter(): void {
     this.close(); this.id = this.route.snapshot.paramMap.get('id') || ''; this.visible = true;
     const controller = this.bootstrap = new AbortController();
+    const id = this.id;
+    void trackHistoryTail(this.content, controller.signal, () => {
+      const s = this.state();
+      return this.id === id && this.account?.authority === API.BASE_URL && this.canQuery
+        && s.ready && !s.busy && s.rows.length ? this.generation : undefined;
+    }, this.zone);
     void this.openWhenReady(controller);
   }
   private async openWhenReady(controller: AbortController): Promise<void> {
@@ -145,7 +205,16 @@ export class DeviceTrendsPage implements OnDestroy {
       if (!this.data.auth?.uuid) throw Error('PERIODIC_HISTORY_ACCOUNT_CHANGED');
       this.account = captureDeviceV2AccountContext(this.data, API.BASE_URL);
       this.discardUnrelatedSave();
+      const visit = takeHistoryVisit(this.router, 'trends', this.id, this.account);
       if (!this.available) { this.metadataDenied = true; throw Error('PERIODIC_HISTORY_DEVICE_UNAVAILABLE'); }
+      this.storageFilter = visit?.storage;
+      const filter = visit?.trends;
+      if (filter) {
+        // Trends keep the applied UTC window, not a draft or the other page's relative range.
+        const window = historyWindow(filter.to, filter.rangeMs);
+        const endInput = this.appliedEndInput = window ? historyEndInput(window.to) : '';
+        this.state.update(s => ({ ...s, key: filter.key, rangeMs: filter.rangeMs, ...window, endInput }));
+      }
       if (this.canQuery) void this.refresh();
     } catch {
       if (controller === this.bootstrap && !controller.signal.aborted && this.visible && !this.destroyed)
@@ -161,9 +230,9 @@ export class DeviceTrendsPage implements OnDestroy {
   private clear(preserveFilter = false): void {
     ++this.generation; this.controller?.abort(); this.controller = undefined;
     // Only a pause within the same access context may retain a field or a local time draft.
-    if (!preserveFilter) { this.readFailed = false; this.appliedEndInput = ''; }
+    if (!preserveFilter) { this.readFailed = false; this.appliedEndInput = ''; this.storageFilter = undefined; }
     this.state.update(s => ({ ...s, ...(preserveFilter ? {} : DEFAULT_QUERY),
-      busy: false, ready: false, detail: null, rows: [], nextCursor: null, truncatedPage: false,
+      busy: false, ready: false, detail: null, rows: [], nextCursor: null, overflowFields: [],
       draftKeys: [], draftEnabled: false, writeBlocked: !!this.account && !!this.pendingSave,
       error: preserveFilter && this.readFailed ? s.error : '', notice: '' }));
   }
@@ -187,7 +256,7 @@ export class DeviceTrendsPage implements OnDestroy {
     if (!baseline.to) this.appliedEndInput = endInput;
     const { key } = baseline;
     const request = this.begin();
-    this.state.update(s => ({ ...s, error: '', ready: false, rows: [], nextCursor: null, truncatedPage: false, writeBlocked: true, ...window,
+    this.state.update(s => ({ ...s, error: '', ready: false, rows: [], nextCursor: null, overflowFields: [], writeBlocked: true, ...window,
       endInput }));
     try {
       const [detail, page] = await Promise.all([
@@ -230,18 +299,20 @@ export class DeviceTrendsPage implements OnDestroy {
       }
       // The response byte cap can shorten any page. Cursors bind the request
       // limit, so validate the whole batch before clipping only the display.
-      this.state.update(s => ({ ...s, rows: rows.slice(0, this.viewLimit),
-        truncatedPage: rows.length > this.viewLimit, nextCursor: page.nextCursor }));
+      // Keep filter identities from the clipped tail, never its samples.
+      const overflowFields = rows.slice(this.viewLimit).map(({ key, type }) => ({ key, type }));
+      this.state.update(s => ({ ...s, rows: rows.slice(0, this.viewLimit), overflowFields, nextCursor: page.nextCursor }));
     } catch (error) { this.fail(request, error); }
     finally { this.finish(request); }
   }
   changeRange(rangeMs: number): void {
-    if (!this.canQuery || this.state().busy || !this.ranges.some(range => range.value === rangeMs)) return;
+    if (!this.canFilter || !this.ranges.some(range => range.value === rangeMs)) return;
     const window = historyWindow(this.state().to, rangeMs);
-    if (window) { this.state.update(s => ({ ...s, rangeMs })); this.queryWindow(window); }
+    // Width applies to the queried interval. Only an explicit time action replaces the draft.
+    if (window) { this.state.update(s => ({ ...s, rangeMs, ...window })); void this.refresh(); }
   }
   editEnd(value: string): void {
-    if (this.canQuery && !this.state().busy) this.state.update(s => ({ ...s, endInput: value }));
+    if (this.canFilter) this.state.update(s => ({ ...s, endInput: value }));
   }
   applyWindow(): void {
     if (!this.canApplyWindow) return;
@@ -254,7 +325,7 @@ export class DeviceTrendsPage implements OnDestroy {
     if (window) this.queryWindow(window);
   }
   latestWindow(): void {
-    if (!this.canQuery || this.state().busy) return;
+    if (!this.canFilter) return;
     const window = historyWindow(Math.floor(Date.now() / 1000) * 1000, this.state().rangeMs);
     if (window) this.queryWindow(window);
   }
@@ -265,12 +336,15 @@ export class DeviceTrendsPage implements OnDestroy {
   }
   private syncEndInput(): void {
     const s = this.state();
-    if (!s.to || s.endInput !== this.appliedEndInput) return;
+    // datetime-local may omit zero seconds. Compare with the previous zone's
+    // applied text before formatting that same instant in the current zone.
+    const canonical = s.endInput.length === 16 ? s.endInput + ':00' : s.endInput;
+    if (!s.to || canonical !== this.appliedEndInput) return;
     const endInput = this.appliedEndInput = historyEndInput(s.to);
     if (endInput !== s.endInput) this.state.update(current => ({ ...current, endInput }));
   }
   changeKey(key: string): void {
-    if (!this.canQuery || this.state().busy || key && !this.keyOptions.some(field => field.key === key)) return;
+    if (!this.canFilter || key && !this.keyOptions.some(field => field.key === key)) return;
     this.state.update(s => ({ ...s, key })); void this.refresh();
   }
   async save(): Promise<void> {
@@ -287,7 +361,8 @@ export class DeviceTrendsPage implements OnDestroy {
     } catch (error) {
       if (!this.current(request)) return;
       const denied = accessDenied(error);
-      if (denied) { this.metadataDenied = true; this.clear(); }
+      // Explicit denials wait for a manual read. Interrupted saves still reconcile on resume.
+      if (denied) { this.metadataDenied = true; this.clear(); this.readFailed = true; }
       this.state.update(s => ({ ...s, writeBlocked: true,
         error: error instanceof GatewayHttpError && error.httpStatus === 409
           ? '设置版本或设备能力已变化，请只读刷新后核对；旧版本禁止再次保存。'
@@ -332,7 +407,7 @@ export class DeviceTrendsPage implements OnDestroy {
     const denied = accessDenied(error);
     if (denied) { this.metadataDenied = true; this.clear(); }
     this.readFailed = true;
-    this.state.update(s => ({ ...s, ready: false, rows: [], nextCursor: null, truncatedPage: false, writeBlocked: true,
+    this.state.update(s => ({ ...s, ready: false, rows: [], nextCursor: null, overflowFields: [], writeBlocked: true,
       error: denied ? '设备不存在或访问权限已变化，请返回设备列表。'
         : this.pendingSave ? '尚未取得有效在线趋势，记录设置仍需核对。请手动只读刷新，不会自动重发保存。'
         : '尚未取得有效在线趋势，请手动刷新；不会使用缓存或演示点代替。' }));

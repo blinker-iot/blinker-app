@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 import { createRequire } from 'node:module';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -66,10 +67,14 @@ export function buildPlan(args = [], parent = process.env) {
   const stage = resolve(projectRoot, 'dist/webview80-stage');
   let checkOnly = false;
   let cloudPhoneSync = false;
+  let cloudBleTimer = false;
   for (let i = 0; i < args.length; i++) {
     const option = args[i];
     if (option === '--check-targets') checkOnly = true;
-    else if (option === '--cloud-phone-sync') {
+    else if (option === '--cloud-ble-timer') {
+      if (cloudBleTimer) throw new Error('Duplicate --cloud-ble-timer');
+      cloudBleTimer = true;
+    } else if (option === '--cloud-phone-sync') {
       if (cloudPhoneSync) throw new Error('Duplicate --cloud-phone-sync');
       cloudPhoneSync = true;
     } else if (option === '--configuration') {
@@ -77,7 +82,7 @@ export function buildPlan(args = [], parent = process.env) {
       if (!value || value.startsWith('--')) throw new Error(`Missing value for ${option}`);
       if (!/^[\w-]+(?:,[\w-]+)*$/.test(value)) throw new Error('Invalid Angular configuration');
       configuration = value;
-    } else throw new Error(`Unknown option: ${option}`);
+    } else throw new Error(args.includes('--cloud-ble-timer') ? 'Unknown option' : `Unknown option: ${option}`);
   }
   // Append our opt-in entry selection after user configuration; normal ng build
   // retains its original polyfills and custom-panel entry.
@@ -85,6 +90,9 @@ export function buildPlan(args = [], parent = process.env) {
   // with another environment or append a hardware pilot to a regular build.
   // Keep the company endpoint and its screen guard separate from the LAN profiles.
   const cloudPhone = configuration === 'production,cloud-phone-qa';
+  if (cloudBleTimer && (!cloudPhone || cloudPhoneSync)) {
+    throw new Error('--cloud-ble-timer requires isolated production,cloud-phone-qa');
+  }
   if (!cloudPhone && (cloudPhoneSync || configuration.split(',').includes('cloud-phone-qa'))) {
     throw new Error('Use production,cloud-phone-qa without additional profiles');
   }
@@ -92,7 +100,17 @@ export function buildPlan(args = [], parent = process.env) {
   if (!phone && configuration.split(',').some(name => name.startsWith('phone-qa-'))) {
     throw new Error('Choose exactly one production,phone-qa- profile (redmi, honor, honor-timer, oppo, redmi-8266 or redmi-8266-lab195)');
   }
-  const candidate = phone ? resolve(projectRoot, 'dist/phone-qa', phone) : resolve(projectRoot, 'dist/webview80-candidate');
+  const env = candidateEnvironment(parent);
+  // Keep the ordinary phone build independent of operator profiles. Only the
+  // isolated timer candidate loads the shared validator and its TS contracts.
+  const defines = cloudBleTimer ? require('./cloud-timer-snapshot.mjs').cloudBleTimerDefines(parent) : [];
+  if (cloudBleTimer) {
+    for (const key of Object.keys(env)) {
+      if (/^BLINKER_CLOUD_(BLE_)?TIMER_(PROFILE|SHA256)$/i.test(key)) delete env[key];
+    }
+  }
+  const candidate = cloudBleTimer ? resolve(projectRoot, 'dist/task-snapshot-qa', 'webview80-' + randomUUID())
+    : phone ? resolve(projectRoot, 'dist/phone-qa', phone) : resolve(projectRoot, 'dist/webview80-candidate');
   // A string --output-path replaces angular.json's { base: 'www', browser: '' }
   // and nests index.html under browser/. Keep the flat webDir for Capacitor.
   const outputArgs = cloudPhoneSync ? [] : ['--output-path', candidate];
@@ -107,7 +125,7 @@ export function buildPlan(args = [], parent = process.env) {
   const tsc = resolve(dirname(require.resolve('typescript/package.json')), 'bin/tsc');
   const vite = resolve(dirname(templateRequire.resolve('vite/package.json')), 'bin/vite.js');
   return {
-    checkOnly, honorTimer: phone === 'honor-timer', env: candidateEnvironment(parent), command: process.execPath,
+    checkOnly, honorTimer: phone === 'honor-timer', env, command: process.execPath,
     steps: [
       { name: 'pinned dnd compatibility', cwd: projectRoot,
         args: [resolve(projectRoot, 'tools/prepare-webview80-dnd.mjs')] },
@@ -125,7 +143,8 @@ export function buildPlan(args = [], parent = process.env) {
         // webview80 supplies legacy assets and polyfills. The app entry is
         // main.phone-qa.ts, so use the tsconfig that compiles both together.
         args: [cli, 'build', 'app', '--configuration', configuration, ...outputArgs,
-          ...(cloudPhone ? ['--ts-config', 'tsconfig.phone-qa.json'] : [])] },
+          ...(cloudPhone ? ['--ts-config', 'tsconfig.phone-qa.json'] : []),
+          ...(cloudBleTimer ? ['--delete-output-path=false', ...defines] : [])] },
       ...(cloudPhone ? [{ name: 'phone startup module hints', cwd: projectRoot,
         args: [resolve(projectRoot, 'tools/preload-phone-startup.mjs'), auditArgs[0]] }] : []),
       { name: 'final syntax audit', cwd: projectRoot,
@@ -149,8 +168,17 @@ export function executePlan(plan, spawn = spawnSync) {
 function executeSteps(plan, spawn) {
   for (const step of plan.steps) {
     console.log(`[webview80] ${step.name}`);
-    const result = spawn(plan.command, step.args, { cwd: step.cwd, env: plan.env, stdio: 'inherit' });
-    if (result.error) throw result.error;
+    // Angular diagnostics and spawn errors may contain the entire selector.
+    const privateApp = step.args.some(a => a.startsWith('--define=BLINKER_CLOUD_BLE_TIMER='));
+    let result;
+    try {
+      result = spawn(plan.command, step.args, { cwd: step.cwd, env: plan.env,
+        stdio: privateApp ? 'ignore' : 'inherit' });
+      if (result.error) throw result.error;
+    } catch (error) {
+      if (privateApp) throw new Error('WebView80 BLE timer app build failed');
+      throw error;
+    }
     if (result.status !== 0) return result.status ?? 1;
   }
   return 0;
@@ -165,7 +193,11 @@ export function main(args = process.argv.slice(2)) {
   console.log(JSON.stringify(evidence, null, 2));
   if (plan.checkOnly) return 0;
   // Ordered prebuild + app only; never install, native sync, package or deploy.
-  return executePlan(plan);
+  const status = executePlan(plan);
+  if (status === 0 && args.includes('--cloud-ble-timer')) {
+    console.log(plan.steps.find(s => s.name === 'final syntax audit').args[1]);
+  }
+  return status;
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {

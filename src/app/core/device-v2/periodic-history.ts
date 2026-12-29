@@ -1,3 +1,4 @@
+import { isDeviceV2FieldKey } from '../protocol/device-v2/codec';
 import { parseHistoryStateValue, StateHistoryQuery, StateHistoryValue, stateHistoryDeviceId, stateHistoryQuery } from './state-history';
 
 export const PERIODIC_HISTORY_INTERVAL_MS = 60000;
@@ -42,9 +43,12 @@ function uint(value: unknown, minimum = 1, maximum = 0xffffffff): asserts value 
   assert(Number.isInteger(value) && Number(value) >= minimum && Number(value) <= maximum);
 }
 function time(value: unknown): asserts value is number { assert(Number.isSafeInteger(value) && Number(value) >= 0 && Number(value) <= 8640000000000000); }
+// Record IDs are positive decimal strings without leading zeros, up to signed int64.
+function compareRecordIds(a: string, b: string): number {
+  return a.length - b.length || (a < b ? -1 : a > b ? 1 : 0);
+}
 function key(value: unknown): asserts value is string {
-  assert(typeof value === 'string' && value.length > 0 && new TextEncoder().encode(value).length <= 64
-    && !value.includes('\0') && new TextDecoder().decode(new TextEncoder().encode(value)) === value);
+  assert(isDeviceV2FieldKey(value));
 }
 function fingerprint(value: unknown): asserts value is string { assert(typeof value === 'string' && /^[a-f0-9]{64}$/.test(value)); }
 function keys(value: unknown): asserts value is string[] {
@@ -105,7 +109,7 @@ export function parsePeriodicHistoryPage(value: unknown, id: string, input: Peri
   const items = record['items'].map(value => {
     const row = object(value, ['id', 'segmentId', 'key', 'type', 'state', 'policyRevision', 'manifestFingerprint',
       'streamId', 'epoch', 'sampleSequence', 'monotonicMs', 'effectiveIntervalMs', 'receivedAt']);
-    assert(typeof row['id'] === 'string' && /^[1-9][0-9]{0,18}$/.test(row['id']) && BigInt(row['id']) <= 9223372036854775807n
+    assert(typeof row['id'] === 'string' && /^[1-9][0-9]{0,18}$/.test(row['id']) && compareRecordIds(row['id'], '9223372036854775807') <= 0
       && typeof row['segmentId'] === 'string' && /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/.test(row['segmentId']));
     key(row['key']); uint(row['type'], 1, 4); fingerprint(row['manifestFingerprint']);
     for (const name of ['policyRevision', 'streamId', 'epoch', 'sampleSequence']) uint(row[name]);
@@ -114,7 +118,7 @@ export function parsePeriodicHistoryPage(value: unknown, id: string, input: Peri
     return { ...row, state: parseHistoryStateValue(row['state'], row['key'], row['type']) } as unknown as PeriodicHistoryItem;
   });
   assert(new Set(items.map(row => row.id)).size === items.length && (record['nextCursor'] === null || items.length > 0)
-    && items.every((row, index) => index === 0 || BigInt(row.id) < BigInt(items[index - 1].id)));
+    && items.every((row, index) => index === 0 || compareRecordIds(row.id, items[index - 1].id) < 0));
   return { logicalDeviceId: id, from: query.from, to: query.to, items, nextCursor: record['nextCursor'] as string | null,
     retention: { maxAgeMs: PERIODIC_HISTORY_MAX_AGE_MS, maxRecords: PERIODIC_HISTORY_MAX_RECORDS },
     source: 'broker-telemetry', timeBasis: 'serverReceivedAt', timeQuality: 'receipt-only', recordedTypes: [1, 2, 3, 4] };
@@ -124,17 +128,27 @@ export function parsePeriodicHistoryPage(value: unknown, id: string, input: Peri
 // than silently rounding it into a misleading curve; never bridge a gap/segment.
 export function periodicHistoryCurves(rows: PeriodicHistoryItem[]) {
   const groups = new Map<string, PeriodicHistoryItem[]>();
-  for (const row of rows.slice(0, PERIODIC_HISTORY_VIEW_LIMIT)) {
-    const identity = JSON.stringify([row.key, row.type]);
+  const samples = rows.slice(0, PERIODIC_HISTORY_VIEW_LIMIT).map(row => {
+    // Units are not archived. Never share an axis across Manifest versions.
+    const identity = JSON.stringify([row.key, row.type, row.manifestFingerprint]);
     if (!groups.has(identity)) groups.set(identity, []);
-    groups.get(identity)!.push(row);
+    return { row, values: groups.get(identity)! };
+  });
+  // Preserve first-seen chart order but split runs in insertion order. A→B→A
+  // must not reconnect the two A runs when B moves to its own chart.
+  const lastVersion = new Map<string, string>();
+  const starts = new Set<PeriodicHistoryItem>();
+  for (const { row, values } of samples.sort((a, b) => compareRecordIds(a.row.id, b.row.id))) {
+    if (lastVersion.get(row.key) !== row.manifestFingerprint) starts.add(row);
+    lastVersion.set(row.key, row.manifestFingerprint);
+    values.push(row);
   }
   return [...groups.values()].flatMap(values => {
-    values.sort((a, b) => a.receivedAt - b.receivedAt || (BigInt(a.id) < BigInt(b.id) ? -1 : 1));
     const numbers = values.map(row => row.state.value)
       .filter((value): value is number => typeof value === 'number' && Number.isFinite(value));
     if (!numbers.length) return [];
-    const from = values[0].receivedAt, span = Math.max(1, values.at(-1)!.receivedAt - from);
+    const times = values.map(row => row.receivedAt);
+    const from = Math.min(...times), to = Math.max(...times), span = Math.max(1, to - from);
     const min = Math.min(...numbers), max = Math.max(...numbers);
     const scale = Math.max(1, Math.abs(min), Math.abs(max));
     const low = min / scale, height = max / scale - low;
@@ -150,13 +164,14 @@ export function periodicHistoryCurves(rows: PeriodicHistoryItem[]) {
       }
       const x = 4 + (row.receivedAt - from) / span * 292;
       const y = height === 0 ? 50 : 96 - (value / scale - low) / height * 92;
-      const continuous = previous && previous.segmentId === row.segmentId && previous.policyRevision === row.policyRevision
-        && previous.manifestFingerprint === row.manifestFingerprint && previous.receivedAt < row.receivedAt
+      const continuous = previous && !starts.has(row) && previous.segmentId === row.segmentId
+        && previous.policyRevision === row.policyRevision && previous.receivedAt < row.receivedAt
         && row.receivedAt - previous.receivedAt <= Math.max(180000, row.effectiveIntervalMs * 3);
       if (continuous) paths[paths.length - 1] += ` L${x},${y}`;
       else paths.push(`M${x},${y}`);
       dots.push({ x, y }); previous = row;
     }
-    return { key: values[0].key, type: values[0].type, paths, dots, from, to: values.at(-1)!.receivedAt, min, max };
+    const { key, type, manifestFingerprint } = values[0];
+    return { key, type, manifestFingerprint, paths, dots, from, to, min, max };
   });
 }

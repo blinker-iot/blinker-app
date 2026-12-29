@@ -17,6 +17,7 @@ import { DevicePanelService } from '../../../core/services/device-panel.service'
 import { DeviceService } from '../../../core/services/device.service';
 import { DeviceV2PageLayoutService } from '../../../core/services/device-v2-page-layout.service';
 import { LegacyImportService } from '../../../core/services/legacy-import.service';
+import { ThemeLinkService } from '../../../core/services/theme-link';
 import { NativeService } from '../../../core/services/native.service';
 import { NoticeService } from '../../../core/services/notice.service';
 import { saveTheme, type AppTheme } from '../../../core/theme/theme';
@@ -33,7 +34,9 @@ import { InterfaceGenerationService } from './interface-generation.service';
 describe('AI layouts on a retained DevicePage', () => {
   afterEach(() => { TestBed.resetTestingModule(); localStorage.clear(); vi.unstubAllGlobals(); });
 
-  it.each(['native', 'linked', 'linked-empty'] as const)('shows both saved layouts across AI and device navigation (%s)', { timeout: 30000 }, async kind => {
+  const cases = (['native', 'linked', 'linked-empty'] as const).flatMap(kind =>
+    [false, true].map(linkedPalette => ({ kind, linkedPalette })));
+  it.each(cases)('shows both saved layouts across AI and device navigation ($kind, linked palette $linkedPalette)', { timeout: 30000 }, async ({ kind, linkedPalette }) => {
     vi.stubGlobal('matchMedia', vi.fn(() => ({ matches: true })));
     const id = 'device_00000000-0000-4000-8000-000000000001';
     const device: BlinkerDevice = { id, deviceName: id, cloudEnabled: true,
@@ -108,6 +111,8 @@ describe('AI layouts on a retained DevicePage', () => {
     host.detectChanges();
     const original = 'app-imported-layout app-original-tile', modern = 'app-page-layout-panel';
     if (kind === 'linked') await see(original, '迁入时的灯');
+    const link = TestBed.inject(ThemeLinkService);
+    if (linkedPalette) expect(link.selectDevice('natural')).toBe(true);
     const openGenerator = async () => {
       await router.navigateByUrl(path + '/ai');
       host.detectChanges();
@@ -133,12 +138,14 @@ describe('AI layouts on a retained DevicePage', () => {
     expect(router.url).toBe(path);
     oldEditor.destroy();
     await see(original, '旧版台灯');
+    if (linkedPalette) expect(link.deviceDefault()).toBe('natural');
     expect(save).not.toHaveBeenCalled();
     const key = originalDraftKey(kind === 'native'
       ? { kind: 'native-device' as const, logicalDeviceId: id, snapshot: { displayName: '书桌' } }
       : linked, auth)! + (kind === 'linked-empty' ? ':blank:' + id : '');
     const previous = localStorage.getItem(key);
     expect(previous).toBeTruthy();
+    if (linkedPalette) expect(link.selectDevice('legacy')).toBe(true);
     const newEditor = await openGenerator();
     title = '新版台灯';
     await newEditor.componentInstance.generate();
@@ -148,6 +155,7 @@ describe('AI layouts on a retained DevicePage', () => {
     expect(router.url).toBe(path);
     newEditor.destroy();
     await see(modern, '新版台灯');
+    if (linkedPalette) expect(link.deviceDefault()).toBe('legacy');
     expect(shown(original)).toBeUndefined();
     await router.navigateByUrl(path + '/ai'); host.detectChanges();
     await router.navigateByUrl(path);

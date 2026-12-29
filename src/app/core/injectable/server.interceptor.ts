@@ -65,6 +65,62 @@ const GATEWAY_REQUEST_TIMEOUT_MS = 30_000;
 const GATEWAY_UPLOAD_TIMEOUT_MS = 120_000;
 let requestSequence = 0;
 
+// The other inventory requests can finish much later than /me. Keep that
+// response's wait in memory, without exposing its headers on GatewayHttpError.
+type ProfileRetryWindow = { epoch: number; remainingMs?: () => number };
+const profileWaits = new WeakMap<object, ProfileRetryWindow>();
+
+function steadyTime(): number | undefined {
+  try {
+    const now = globalThis.performance?.now?.();
+    if (Number.isFinite(now)) return now;
+  } catch { /* Older WebViews may only have a wall clock. */ }
+  return undefined;
+}
+
+export function profileRetryWindow(error: unknown, epoch: number, response?: HttpErrorResponse): ProfileRetryWindow | undefined {
+  if (error instanceof HttpErrorResponse) {
+    if (error.status !== 503) return;
+    response = error;
+  } else if (!(error instanceof GatewayHttpError) || error.httpStatus !== 503) return;
+
+  const previous = profileWaits.get(error);
+  if (previous) return previous;
+  const values = response?.headers.getAll('Retry-After');
+  const seconds = error instanceof GatewayHttpError ? error.retryAfterSeconds : undefined;
+  if (!values && seconds == null) return;
+
+  // A present but invalid hint must not turn into an immediate retry.
+  const retry: ProfileRetryWindow = { epoch };
+  profileWaits.set(error, retry);
+  const wall = Date.now(), start = steadyTime();
+  let delay: number;
+  if (values) {
+    if (values.length !== 1) return retry;
+    const value = values[0].trim();
+    if (/^\d+$/.test(value)) delay = Number(value) * 1000;
+    else {
+      const date = Date.parse(value);
+      if (!Number.isFinite(date) || new Date(date).toUTCString() !== value) return retry;
+      delay = Math.max(0, date - wall);
+    }
+  } else {
+    if (seconds == null || !Number.isSafeInteger(seconds)) return retry;
+    delay = seconds * 1000;
+  }
+  if (!Number.isSafeInteger(delay) || delay < 0) return retry;
+  let elapsed = 0;
+  retry.remainingMs = () => {
+    const now = steadyTime();
+    // As in the login cooldown, sleep may pause the steady clock and a
+    // correction may move the wall clock back. Never restore elapsed time.
+    const steady = start !== undefined && now !== undefined ? now - start : 0;
+    elapsed = Math.max(elapsed, Date.now() - wall, steady);
+    return Math.max(0, delay - elapsed);
+  };
+  return retry;
+}
+
 @Injectable()
 export class ServerInterceptor implements HttpInterceptor {
   private readonly rawHttp: HttpClient;
@@ -297,7 +353,7 @@ export class ServerInterceptor implements HttpInterceptor {
                     return this.expireSessionAndThrow(replayError, replay.context.get(REQUEST_AUTH_BINDING),
                       replay.context.get(REQUEST_AUTH_EPOCH));
                   }
-                  return throwError(() => this.normalizeError(replayError));
+                  return throwError(() => this.normalizeError(replayError, replay.url === API.AUTH.ME ? replay : undefined));
                 }),
               );
             }),
@@ -707,7 +763,11 @@ export class ServerInterceptor implements HttpInterceptor {
         ? this.parseCodeDelay(error.headers?.getAll('Retry-After'), smsInstallationLimit ? 86400 : 3600)
         : this.parseRetryAfter(error.headers?.get('Retry-After')),
     };
-    return new GatewayHttpError(normalized);
+    const result = new GatewayHttpError(normalized);
+    if (request?.method === 'GET' && request.url === API.AUTH.ME && error.status === 503) {
+      profileRetryWindow(result, request.context.get(REQUEST_AUTH_EPOCH), error);
+    }
+    return result;
   }
 
   private isPublic({ url, body }: HttpRequest<unknown>): boolean {

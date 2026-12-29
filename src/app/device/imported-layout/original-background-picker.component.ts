@@ -41,7 +41,9 @@ export class OriginalBackgroundPickerComponent implements OnDestroy {
   @Output() cancelled = new EventEmitter<void>();
   readonly options = originalImages;
   customUrl = '';
-  customError = '';
+  private addressError = '';
+  private originalError = '';
+  get customError(): string { return this.addressError || this.originalError; }
   private get selectedAddress(): string {
     const img = this.draft.background.img;
     // A saved or imported signed URL must not reappear in the address field.
@@ -51,12 +53,12 @@ export class OriginalBackgroundPickerComponent implements OnDestroy {
     this.stopCheck?.();
     this.confirmingOriginal = false;
     this.customUrl = this.selectedAddress;
-    this.customError = '';
+    this.addressError = this.originalError = '';
   }
   custom(value: string): void {
     this.stopCheck?.();
     this.customUrl = value;
-    this.customError = '';
+    this.addressError = this.originalError = '';
   }
 
   // A well-formed URL may still serve an expired link, an HTML page or corrupt
@@ -65,13 +67,14 @@ export class OriginalBackgroundPickerComponent implements OnDestroy {
     if (this.checking()) return;
     const image = new Image();
     image.referrerPolicy = 'no-referrer';
-    this.customError = '';
+    this.addressError = this.originalError = '';
     this.checking.set(true);
     const finish = (error?: string) => {
       if (this.stopCheck !== stop) return;
       stop();
       if (error) {
-        this.customError = error;
+        if (candidate === this.source) this.originalError = error + '已保留当前背景。';
+        else this.addressError = error;
         return;
       }
       this.draft = this.copy(candidate);
@@ -98,7 +101,7 @@ export class OriginalBackgroundPickerComponent implements OnDestroy {
     if (this.checking()) return;
     const img = this.customUrl.trim();
     if (!isOriginalBackgroundImage(img)) {
-      this.customError = '请输入有效的 http 或 https 图片地址';
+      this.addressError = '请输入有效的 http 或 https 图片地址';
       return;
     }
     // layouter2 starts a new custom picture full-screen with white title text.
@@ -127,7 +130,7 @@ export class OriginalBackgroundPickerComponent implements OnDestroy {
   confirm(): void {
     if (this.confirmingOriginal || this.checking()) return;
     // Preview is optional. Never close with the old picture when the address changed.
-    if (this.customUrl !== this.selectedAddress || this.customError) return this.useAddress(true);
+    if (this.customUrl !== this.selectedAddress || this.addressError) return this.useAddress(true);
     this.confirmed.emit(this.copy(this.draft));
   }
   cancel(): void { this.resetAddress(); this.cancelled.emit(); }

@@ -53,7 +53,7 @@ interface LeaseState {
   epoch: number;
   intervalMs: number;
   effectiveIntervalMs: number;
-  leaseMs: number;
+  requestedLeaseMs: number;
   sampleSequence?: number;
   sampleMonotonicMs?: number;
   receivedAtMs?: number;
@@ -67,7 +67,12 @@ interface LeaseState {
   transition: Promise<void>;
   values: Record<string, DeviceV2Value>;
   listeners: Set<Listener>;
-  renewTimer?: ReturnType<typeof setTimeout>;
+  renewal?: { timer: ReturnType<typeof setTimeout>; dueMs: number };
+}
+
+function validLeaseMs(ms: number): boolean {
+  return Number.isInteger(ms) && ms >= BBP2_TELEMETRY_MINIMUM_LEASE_MS
+    && ms <= BBP2_TELEMETRY_MAXIMUM_LEASE_MS;
 }
 
 function cloneValue(value: DeviceV2Value): DeviceV2Value {
@@ -142,8 +147,7 @@ export class DeviceV2TelemetryManager {
       throw new Error('Device V2 telemetry interval is invalid');
     }
     const leaseMs = options.leaseMs ?? DEFAULT_LEASE_MS;
-    if (!Number.isInteger(leaseMs) || leaseMs < BBP2_TELEMETRY_MINIMUM_LEASE_MS
-      || leaseMs > BBP2_TELEMETRY_MAXIMUM_LEASE_MS) {
+    if (!validLeaseMs(leaseMs)) {
       throw new Error('Device V2 telemetry lease is invalid');
     }
     const generation = this.generation;
@@ -157,7 +161,7 @@ export class DeviceV2TelemetryManager {
       epoch: 0,
       intervalMs,
       effectiveIntervalMs: intervalMs,
-      leaseMs,
+      requestedLeaseMs: leaseMs,
       missedSamples: 0,
       active: false,
       visible: options.visible !== false,
@@ -246,19 +250,28 @@ export class DeviceV2TelemetryManager {
       && candidate.epoch === status.epoch
     ));
     if (!lease || lease.closed || lease.closing || !lease.active || !lease.visible) return;
+    const terminal = status.status === DeviceV2TelemetryStatusCode.Closed
+      || status.status === DeviceV2TelemetryStatusCode.Expired;
+    if (!terminal && !validLeaseMs(status.leaseMs)) return;
     lease.effectiveIntervalMs = status.effectiveIntervalMs;
-    if (status.status === DeviceV2TelemetryStatusCode.Closed
-      || status.status === DeviceV2TelemetryStatusCode.Expired) {
-      clearTimeout(lease.renewTimer);
+    if (terminal) {
+      this.cancelRenew(lease);
       lease.active = false;
       this.clearSamples(lease);
       this.notify(lease);
       if (lease.visible && !lease.closing
         && status.status === DeviceV2TelemetryStatusCode.Expired) {
         void this.enqueue(lease, () => this.reconcileVisibility(lease))
-          .catch(error => this.error(error as Error));
+          .catch(error => {
+            if (lease.visible && !lease.closing && !lease.closed) this.error(error as Error);
+          });
       }
-    } else this.notify(lease);
+    } else {
+      // An unsolicited update may shorten the deadline. During a pending Renew
+      // only its matching response can arm the next timer.
+      if (lease.renewal) this.scheduleRenew(lease, status.leaseMs);
+      this.notify(lease);
+    }
   }
 
   /** Pinned descriptors only for a currently active lease, never a new Manifest's IDs. */
@@ -278,7 +291,7 @@ export class DeviceV2TelemetryManager {
     for (const lease of this.leases) {
       if (closeActive && lease.active) remote.push(lease);
       lease.closeOnReset = closeActive;
-      clearTimeout(lease.renewTimer);
+      this.cancelRenew(lease);
       lease.active = false;
       lease.visible = false;
       lease.closing = true;
@@ -313,11 +326,11 @@ export class DeviceV2TelemetryManager {
   }
 
   private async openLease(lease: LeaseState): Promise<void> {
-    clearTimeout(lease.renewTimer);
+    this.cancelRenew(lease);
     const status = await this.send(lease.logicalDeviceId, {
       operation: DeviceV2TelemetryOperation.Open,
       streamId: lease.streamId,
-      leaseMs: lease.leaseMs,
+      leaseMs: lease.requestedLeaseMs,
       intervalMs: lease.intervalMs,
       fieldIds: lease.fields.map(field => field.id),
     });
@@ -329,7 +342,7 @@ export class DeviceV2TelemetryManager {
       throw new Error('Device V2 telemetry lease is closed');
     }
     if (status.status !== DeviceV2TelemetryStatusCode.Opened
-      || status.streamId !== lease.streamId) {
+      || status.streamId !== lease.streamId || !validLeaseMs(status.leaseMs)) {
       throw new Error('Device V2 telemetry open status is invalid');
     }
     lease.epoch = status.epoch;
@@ -337,13 +350,13 @@ export class DeviceV2TelemetryManager {
     this.clearSamples(lease);
     lease.active = true;
     if (lease.visible && !lease.closing) {
-      this.scheduleRenew(lease);
+      this.scheduleRenew(lease, status.leaseMs);
       this.notify(lease);
     }
   }
 
   private async stopLease(lease: LeaseState): Promise<void> {
-    clearTimeout(lease.renewTimer);
+    this.cancelRenew(lease);
     if (!lease.active) return;
     lease.active = false;
     this.clearSamples(lease);
@@ -369,33 +382,48 @@ export class DeviceV2TelemetryManager {
     }
   }
 
-  private scheduleRenew(lease: LeaseState): void {
-    clearTimeout(lease.renewTimer);
-    lease.renewTimer = setTimeout(() => {
+  private cancelRenew(lease: LeaseState): void {
+    clearTimeout(lease.renewal?.timer);
+    lease.renewal = undefined;
+  }
+
+  private scheduleRenew(lease: LeaseState, grantedMs: number): void {
+    // The broker may clip each grant to session lifetime. Even a minimum
+    // grant needs an early Renew, still requesting the original duration.
+    const delayMs = Math.floor(Math.min(grantedMs, lease.requestedLeaseMs) / 3);
+    const dueMs = this.clock.monotonicNow() + delayMs;
+    if (lease.renewal && lease.renewal.dueMs <= dueMs) return;
+    this.cancelRenew(lease);
+    const { logicalDeviceId, streamId, epoch } = lease;
+    const current = () => this.activeLease(logicalDeviceId, streamId, epoch) === lease;
+    const timer = setTimeout(() => {
+      if (lease.renewal?.timer !== timer) return;
+      lease.renewal = undefined;
       void this.enqueue(lease, async () => {
-        if (!lease.active || !lease.visible || lease.closing || lease.closed) return;
-        const status = await this.send(lease.logicalDeviceId, {
+        if (!current()) return;
+        const status = await this.send(logicalDeviceId, {
           operation: DeviceV2TelemetryOperation.Renew,
-          streamId: lease.streamId,
-          epoch: lease.epoch,
-          leaseMs: lease.leaseMs,
+          streamId, epoch,
+          leaseMs: lease.requestedLeaseMs,
         });
-        if (!lease.active || !lease.visible || lease.closing || lease.closed) return;
+        if (!current()) return;
         if (status.status !== DeviceV2TelemetryStatusCode.Renewed
-          || status.streamId !== lease.streamId || status.epoch !== lease.epoch) {
+          || status.streamId !== streamId || status.epoch !== epoch || !validLeaseMs(status.leaseMs)) {
           throw new Error('Device V2 telemetry renew status is invalid');
         }
         lease.effectiveIntervalMs = status.effectiveIntervalMs;
+        this.scheduleRenew(lease, status.leaseMs);
         this.notify(lease);
-        this.scheduleRenew(lease);
       }).catch(error => {
-        if (lease.closed) return;
+        if (!current()) return;
+        this.cancelRenew(lease);
         lease.active = false;
         this.clearSamples(lease);
         this.notify(lease);
         this.error(error as Error);
       });
-    }, Math.max(BBP2_TELEMETRY_MINIMUM_LEASE_MS, Math.floor(lease.leaseMs / 3)));
+    }, delayMs);
+    lease.renewal = { timer, dueMs };
   }
 
   private enqueue(lease: LeaseState, action: () => Promise<void>): Promise<void> {

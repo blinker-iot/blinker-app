@@ -3,6 +3,8 @@ import { describe, expect, it, vi } from 'vitest';
 import { homeCardStyle, saveHomeCardStyle } from '../../../core/services/home-card-style';
 import { Deviceblock } from './deviceblock';
 import type { DeviceUiConnectivitySnapshot } from '../../../core/device-v2/device-ui.port';
+import { validateDeviceUiControlValue } from '../../../core/device-v2/endpoint-control';
+import { decodeStatePageBody, encodeCommandBody, type DeviceV2ManifestField } from '../../../core/protocol/device-v2';
 
 describe('device card presence evidence', () => {
   const harness = (cloud = true) => {
@@ -18,6 +20,94 @@ describe('device card presence evidence', () => {
     const set = (value: Partial<DeviceUiConnectivitySnapshot>) => connectivity.next({ ...connectivity.value, ...value });
     return { card, set, state };
   };
+
+  function decodedRange(sample: number, minimum = 0, step = 0.1, unit = '°C', type: 3 | 4 = 3) {
+    const field: DeviceV2ManifestField = { id: 1, key: 'level', kind: 0, type, access: 3,
+      constraints: { minimum, maximum: 100, step, unit } };
+    // A single writable Property echoed in a one-field, ID-mode StatePage.
+    const values = encodeCommandBody(field, sample);
+    const page = decodeStatePageBody(Uint8Array.of(0xa5, 0, 1, 1, 0, 2, 1, 3, 1, 4, ...values), [field]);
+    const { card, state } = harness();
+    Object.assign(card, { measuredWidth: 360 });
+    card.controlsEnabled = true;
+    card.bindings = [{ key: field.key, kind: field.kind, type, mode: 'range' }];
+    const endpoint = { ...field.constraints, id: field.id, key: field.key, manifestKind: field.kind,
+      manifestType: type, role: 'property', valueType: 'number', readable: true, writable: true,
+      value: page.values[field.key].value };
+    state.next({ manifestAccepted: true, manifestRevision: 1, manifestFingerprint: 'ab',
+      stateFresh: true, stateRevision: page.revision, endpoints: [endpoint] });
+    const control = vi.fn();
+    card.control.subscribe(control);
+    return { card, state, control, metric: card.visibleMetrics[0] };
+  }
+
+  it.each([
+    [23.7, 0, 0.1, '°C'], [23.9, 0, 0.1, '°C'], [0.45, 0.05, 0.2, '%'], [-0.01, -10, 0.01, ''],
+  ] as const)('keeps decoded Float32 range %s usable on its unique step without changing State',
+    (sample, minimum, step, unit) => {
+      const { card, metric, control } = decodedRange(sample, minimum, step, unit);
+      const raw = Math.fround(sample);
+      expect(metric.field?.value).toBe(raw);
+      expect(card.canInteract(metric)).toBe(true);
+      expect(card.rangeReady(metric)).toBe(true);
+      expect(card.rangeValue(metric)).toBe(sample);
+      expect(card.rangeDisplay(metric)).toBe(String(sample));
+      expect(Math.fround(card.rangeValue(metric))).toBe(raw);
+      expect(metric.field?.value).toBe(raw);
+      expect(control).not.toHaveBeenCalled();
+    });
+
+  it('keeps range input validation strict and emits only for an actual step change', () => {
+    const { card, metric, control } = decodedRange(23.7);
+    const raw = metric.field!.value;
+    expect(() => validateDeviceUiControlValue(metric.field!, raw)).toThrow('DEVICE_UI_STEP_MISMATCH');
+    const change = (value: string) => card.rangeChange(metric, {
+      currentTarget: { value }, stopPropagation: vi.fn(),
+    } as unknown as Event);
+    change('23.7');
+    change(String(raw));
+    change('23.75');
+    expect(control).not.toHaveBeenCalled();
+    change('23.8');
+    expect(control).toHaveBeenCalledTimes(1);
+    expect(control.mock.calls[0][0].value).toBe(23.8);
+  });
+
+  it('does not guess Float64, off-grid, ambiguous or out-of-range readings from their unit', () => {
+    for (const { card, metric } of [decodedRange(Math.fround(23.7), 0, 0.1, '°C', 4),
+      decodedRange(23.75), decodedRange(23.7, 0, 1e-7), decodedRange(23.7, 0, 0.2)]) {
+      expect(card.rangeReady(metric)).toBe(false);
+    }
+    const { card, metric } = decodedRange(23.7);
+    expect(card.rangeReady({ ...metric, field: { ...metric.field!, maximum: 23.7 } })).toBe(false);
+    expect(card.rangeReady({ ...metric, field: { ...metric.field!, value: 23.7000001 } })).toBe(false);
+  });
+
+  it.each([23.5, -23.5])('rejects an ambiguous on-grid Float32 %s even if validation succeeds', sample => {
+    const step = 1e-7;
+    const { card, metric, control } = decodedRange(sample, sample < 0 ? -100 : 0, step);
+    const adjacent = sample + step;
+    expect(metric.field?.value).toBe(sample);
+    expect(Math.fround(adjacent)).toBe(sample);
+    expect(() => validateDeviceUiControlValue(metric.field!, sample)).not.toThrow();
+    expect(() => validateDeviceUiControlValue(metric.field!, adjacent)).not.toThrow();
+    const interactions = vi.fn();
+    card.interactionChange.subscribe(interactions);
+    card.rangeChange(metric, { currentTarget: { value: String(adjacent) }, stopPropagation: vi.fn() } as unknown as Event);
+    expect(control).not.toHaveBeenCalled();
+    expect(interactions).not.toHaveBeenCalled();
+    expect(card.rangeReady(metric)).toBe(false);
+  });
+
+  it('does not turn a cached or read-only range into an actionable control', () => {
+    const { card, state, metric, control } = decodedRange(23.7);
+    state.next({ ...state.value, fromCache: true });
+    expect(card.rangeReady(metric)).toBe(false);
+    state.next({ ...state.value, fromCache: false, endpoints: [{ ...metric.field, writable: false }] });
+    expect(card.canInteract(card.visibleMetrics[0])).toBe(false);
+    expect(card.rangeReady(card.visibleMetrics[0])).toBe(false);
+    expect(control).not.toHaveBeenCalled();
+  });
 
   it('switches ordinary cards locally without inventing an assignment or changing an imported illustration', () => {
     const before = homeCardStyle(), h = harness();
@@ -86,6 +176,52 @@ describe('device card presence evidence', () => {
     expect(h.card.status).toBe('ready'); expect(h.card.statusText).toBe('局域网已同步');
     h.state.next({ stateFresh: false, endpoints: [] });
     expect(h.card.status).toBe('reachable'); expect(h.card.statusText).toBe('局域网已连接');
+  });
+
+  it('keeps a replacement card isolated from all three old device streams', () => {
+    const route = (activeTransport: 'cloud' | 'ble'): DeviceUiConnectivitySnapshot => ({
+      activeTransport, directConnectAllowed: true, bleAccess: true, bleAdapterEnabled: true,
+      bleNearby: false, bleState: 'ready', cloudSessionState: 'ready',
+    });
+    const state = (value: number) => ({ stateFresh: true, manifestAccepted: true, manifestRevision: 1,
+      manifestFingerprint: 'fixture-manifest', stateRevision: 1, endpoints: [{ id: 1, key: 'temperature',
+        role: 'property', valueType: 'number', manifestKind: 0, manifestType: 3,
+        readable: true, writable: false, value }] });
+    const first = { state: new BehaviorSubject(state(11)), connectivity: new BehaviorSubject(route('cloud')),
+      events: new Subject<any>() };
+    const second = { state: new BehaviorSubject(state(22)), connectivity: new BehaviorSubject(route('ble')),
+      events: new Subject<any>() };
+    let cleanup = () => {};
+    const markForCheck = vi.fn();
+    const card = new Deviceblock({
+      watchState: (id: string) => (id === 'first' ? first : second).state,
+      watchConnectivity: (id: string) => (id === 'first' ? first : second).connectivity,
+    } as any, { markForCheck } as any, { onDestroy: (callback: () => void) => { cleanup = callback; } } as any);
+    const control = vi.fn(); card.control.subscribe(control);
+    const device = (id: string, streams: typeof first) => ({ deviceName: id, name: id, cloudEnabled: id === 'first',
+      config: {}, data: { cloudReachable: true }, subject: streams.events }) as any;
+    try {
+      card.device = device('first', first);
+      expect(card.automaticMetrics[0]?.display).toBe('11');
+      card.device = device('second', second);
+      expect(card.automaticMetrics[0]?.display).toBe('22');
+      markForCheck.mockClear();
+      first.state.next(state(99));
+      first.connectivity.next({ ...route('cloud'), bleNearby: true });
+      first.events.next({ key: 'customName', value: 'obsolete-name' });
+      expect(markForCheck).not.toHaveBeenCalled();
+      expect(card.device.deviceName).toBe('second');
+      expect(card.device.config.customName).toBeUndefined();
+      expect(card.automaticMetrics[0]?.display).toBe('22');
+      expect(card.transportIcon).toBe('fa-brands fa-bluetooth-b');
+      expect(card.status).toBe('ready');
+      expect(control).not.toHaveBeenCalled();
+      second.state.next(state(23));
+      second.connectivity.next({ ...route('ble'), bleAdapterEnabled: false });
+      expect(card.automaticMetrics[0]?.display).toBe('23');
+      expect(card.status).toBe('offline');
+      expect(card.canControl).toBe(false);
+    } finally { cleanup(); }
   });
 
   it('only consumes the tile event in editing mode and emits the selected binding key', () => {

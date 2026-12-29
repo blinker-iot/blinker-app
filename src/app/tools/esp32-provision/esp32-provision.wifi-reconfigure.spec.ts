@@ -384,6 +384,112 @@ describe('explicit same-root system-connected WiFi-only Page', () => {
     f.page.cancelHandoff(); await work; noIdentityWrites(f);
   });
 
+  it('keeps the manual reconfiguration on the AP when restart is tapped during the old close', async () => {
+    const f = await setup(), closing = deferred<void>();
+    vi.mocked(WiFiProv.clearState).mockReturnValueOnce(closing.promise);
+    f.visibility.active.next(false); await turn(); f.visibility.active.next(true); await turn();
+    expect(f.page.phase).toBe('error');
+    expect(f.page.canBeginWifiReconfigure).toBe(true);
+    f.management.readDeviceContextV2.mockRejectedValueOnce(Error('No Internet on the device AP'));
+    const local = f.connect();
+    const restart = f.page.startOver();
+    await turn();
+    const earlyCreates = vi.mocked(WiFiProv.createDevice).mock.calls.length;
+    closing.resolve(); await Promise.all([local, restart]);
+    expect(earlyCreates).toBe(0);
+    expect(f.management.readDeviceContextV2).toHaveBeenCalledOnce();
+    expect(WiFiProv.requestPermissions).toHaveBeenCalledOnce();
+    expect(WiFiProv.createDevice).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      softApPurpose: 'blinker-wifi-reconfigure', pop: 'explicit fixture PoP',
+    }));
+    expect(f.page.sessionReady).toBe(true);
+    expect(WiFiProv.provisionBlinkerWifiOnly).not.toHaveBeenCalled();
+    noIdentityWrites(f);
+  });
+
+  it('does not start a manual reconfiguration in the middle of an explicit restart', async () => {
+    const f = await setup(), closing = deferred<void>();
+    vi.mocked(WiFiProv.clearState).mockReturnValueOnce(closing.promise);
+    f.visibility.active.next(false); await turn(); f.visibility.active.next(true); await turn();
+    expect(f.page.canBeginWifiReconfigure).toBe(true);
+    const restart = f.page.startOver();
+    const offered = f.page.canBeginWifiReconfigure;
+    const local = f.connect();
+    closing.resolve(); await Promise.all([restart, local]);
+    expect(offered).toBe(false);
+    expect(f.management.readDeviceContextV2).toHaveBeenCalledTimes(2);
+    expect(WiFiProv.createDevice).not.toHaveBeenCalled();
+    expect(f.page.canBeginWifiReconfigure).toBe(true);
+    await f.connect();
+    expect(WiFiProv.createDevice).toHaveBeenCalledOnce();
+    expect(f.page.sessionReady).toBe(true);
+    expect(WiFiProv.provisionBlinkerWifiOnly).not.toHaveBeenCalled();
+    noIdentityWrites(f);
+  });
+
+  it.each(['changed', 'inactive', 403, 404] as const)(
+    'does not offer the old AP context after an explicit card check returned %s', async reason => {
+      const f = await setup();
+      if (reason === 'changed') f.management.readDeviceContextV2.mockResolvedValueOnce({ ...context, credentialVersion: 3 });
+      else f.management.readDeviceContextV2.mockRejectedValueOnce(
+        reason === 'inactive' ? Error('DEVICE_V2_CONTEXT_RESPONSE_INVALID') : { status: reason });
+      await f.page.startOver();
+      expect(f.page.phase).toBe('error');
+      expect(f.page.canBeginWifiReconfigure).toBe(false);
+      await f.connect();
+      f.management.readDeviceContextV2.mockRejectedValueOnce({ status: 0 });
+      await f.page.startOver();
+      expect(f.page.canBeginWifiReconfigure).toBe(false);
+      expect(WiFiProv.requestPermissions).not.toHaveBeenCalled();
+      expect(WiFiProv.createDevice).not.toHaveBeenCalled();
+      await f.page.startOver();
+      expect(f.page.canBeginWifiReconfigure).toBe(true);
+      expect(WiFiProv.createDevice).not.toHaveBeenCalled();
+      noIdentityWrites(f);
+    },
+  );
+
+  it('still permits a manual local read when the card check only lost Internet', async () => {
+    const f = await setup();
+    f.management.readDeviceContextV2.mockRejectedValueOnce({ status: 0 });
+    await f.page.startOver();
+    expect(f.page.phase).toBe('error');
+    expect(f.page.canBeginWifiReconfigure).toBe(true);
+    await f.connect();
+    expect(f.page.sessionReady).toBe(true);
+    expect(f.management.readDeviceContextV2).toHaveBeenCalledTimes(2);
+    expect(WiFiProv.provisionBlinkerWifiOnly).not.toHaveBeenCalled();
+    noIdentityWrites(f);
+  });
+
+  it('keeps a same-session refresh and requires a new click and code after a location denial', async () => {
+    const f = await setup(), contextRead = deferred<typeof context>();
+    f.management.readDeviceContextV2.mockReturnValueOnce(contextRead.promise);
+    const restart = f.page.startOver(); await turn();
+    expect(f.management.readDeviceContextV2).toHaveBeenCalledTimes(2);
+    f.data.auth = { ...f.data.auth }; f.data.authDataChanged.next();
+    contextRead.resolve({ ...context }); await restart;
+    expect(f.page.canBeginWifiReconfigure).toBe(true);
+    vi.mocked(WiFiProv.requestPermissions).mockResolvedValueOnce({
+      bluetooth: 'granted', location: 'denied', nearbyWifi: 'granted',
+    });
+    await f.connect(); await turn();
+    expect(f.page.statusMessage).toContain('精确位置');
+    expect(f.page.statusMessage).toContain('原设备热点');
+    expect(f.page.provisioningPoP).toBe('');
+    f.visibility.active.next(false); await turn(); f.visibility.active.next(true); await turn();
+    expect(f.page.canBeginWifiReconfigure).toBe(true);
+    expect(f.page.deviceName).toBe('BLINKER_FIXTURE');
+    expect(WiFiProv.createDevice).not.toHaveBeenCalled();
+    f.page.provisioningPoP = 'fresh fixture code';
+    await f.page.connectWifiReconfigureSoftAp();
+    expect(WiFiProv.createDevice).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ pop: 'fresh fixture code' }));
+    expect(f.page.sessionReady).toBe(true);
+    expect(f.management.readDeviceContextV2).toHaveBeenCalledTimes(2);
+    expect(WiFiProv.provisionBlinkerWifiOnly).not.toHaveBeenCalled();
+    noIdentityWrites(f);
+  });
+
   it('does not reuse the prior Local-read context after an account change', async () => {
     const f = await setup(); f.data.sessionEpoch++; f.data.authDataChanged.next(); await turn();
     expect(f.page.canBeginWifiReconfigure).toBe(false); await f.connect();

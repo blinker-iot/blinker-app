@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { originalSkin, readOriginalDocument, type OriginalSkin } from './imported-document';
-import { entriesOf, originalDraftKey, OriginalDraftUnavailableError, restoreOriginalDraft, restoreOriginalSkin, storeOriginalDraft, type NativeOriginalContext } from './original-draft';
+import { entriesOf, originalDraftKey, OriginalDraftUnavailableError, pastedDraftEntry, restoreOriginalDraft, restoreOriginalSkin, storeOriginalDraft, type NativeOriginalContext } from './original-draft';
 
 import { exportOriginalConfig } from './original-config-export';
 import { parseOriginalLayoutPaste } from './original-layout-paste';
@@ -40,6 +40,24 @@ const source = () => readOriginalDocument({ format: 'layouter', data: {
 
 describe('local layouter2 appearance and per-widget settings', () => {
   afterEach(() => localStorage.removeItem(key));
+
+  it('round-trips the laboratory video still as an inert local image and rejects unbundled replacements', () => {
+    const doc = { dashboard: [], config: {} };
+    const original = source().dashboard[4];
+    const widget = { ...original, url: 'assets/img/bg/3.jpg' };
+    const raw = storeOriginalDraft(key, doc, [pastedDraftEntry(widget)], originalSkin(doc))!;
+    expect(original['url']).toBe('https://private.invalid/camera');
+    expect(raw).not.toContain('private.invalid');
+    expect(restoreOriginalDraft(raw, doc)![0].widget).toMatchObject({
+      type: 'vid', key: 'video', str: 'mjpg', url: 'assets/img/bg/3.jpg',
+    });
+    for (const url of ['https://private.invalid/camera', 'assets/img/bg/../bg/3.jpg', 'assets/img/bg/3.jpg?x']) {
+      expect(pastedDraftEntry({ ...widget, url }).widget['url']).toBeUndefined();
+      const tampered = JSON.parse(raw);
+      tampered.items[0].props.url = url;
+      expect(restoreOriginalDraft(JSON.stringify(tampered), doc)![0].widget['url']).toBeUndefined();
+    }
+  });
 
   it('uses the original button tex first and lets later local titles, including blanks, win', () => {
     const btn = { type: 'btn', key: 'b1', mode: 1, lstyle: 1, tex: '台灯', t0: '文本1', t1: '已开启' };

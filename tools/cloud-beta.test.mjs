@@ -148,11 +148,12 @@ test('native gate rejects missing registration, wrong package, remote server and
 });
 
 test('both sync and Gradle reject a missing or stale embedded beta name', () => {
-  for (const appName of [undefined, '点灯', androidBetaName(JSON.parse(read('package.json')).blinkerBetaPatch === 1 ? 2 : 1)]) {
+  const patch = JSON.parse(read('package.json')).blinkerBetaPatch;
+  for (const appName of [undefined, '点灯', '点灯 测试3.0.' + patch, androidBetaName(patch === 1 ? 2 : 1)]) {
     assert.throws(() => verifyNativeInputs({ ...beta, appName }, plugins), /beta name/);
   }
   const gate = read('android/app/build.gradle').split("tasks.register('verifyCloudBetaConfig')")[1];
-  assert.ok(gate.includes('config.appName != "点灯 测试${betaVersion}".toString()'));
+  assert.ok(gate.includes('config.appName != "点灯${betaVersion}".toString()'));
 });
 
 test('Android beta stays separate from debug local trust and has a guarded native registry', () => {
@@ -240,9 +241,10 @@ test('system one-shot uses the existing owner without Google acquisition or anot
 });
 
 test('the beta naming scheme increments only the patch and rejects ambiguous patch numbers', () => {
-  assert.equal(androidBetaName(), '点灯 测试3.0.' + JSON.parse(read('package.json')).blinkerBetaPatch);
-  assert.equal(androidBetaName(1), '点灯 测试3.0.1');
-  assert.equal(androidBetaName(10), '点灯 测试3.0.10');
+  assert.equal(androidBetaName(), '点灯3.0.' + JSON.parse(read('package.json')).blinkerBetaPatch);
+  assert.equal(androidBetaName(1), '点灯3.0.1');
+  assert.equal(androidBetaName(10), '点灯3.0.10');
+  assert.equal(androidBetaName(100), '点灯3.0.100');
   for (const patch of [0, -1, 1.5, '01', null, 1000000]) assert.throws(() => androidBetaName(patch));
 });
 
@@ -258,7 +260,7 @@ test('Android beta identifies itself in the GitHub chooser shared with older ins
   assert.match(gradle, /onVariants\(selector\(\)\.withBuildType\("beta"\)\)/);
   assert.match(gradle, /output\.versionCode\.set\(3000000 \+ betaPatch\)/);
   assert.ok(gradle.includes('output.versionName.set("${betaVersion}-beta"'));
-  assert.ok(gradle.includes('resValue "string", "blinker_beta_label", "点灯 测试${betaVersion}"'));
+  assert.ok(gradle.includes('resValue "string", "blinker_beta_label", "点灯${betaVersion}"'));
   assert.equal(label(application), label(activity));
   // Android dispatches a registered public redirect. The client cannot
   // invent a per-build callback without a corresponding provider change.

@@ -57,6 +57,9 @@ export enum Bbp2MessageKind {
   InitialCloudNetworkAccepted = 0x3c,
   AdminBleTaskDeviceProof = 0x3d,
   NetworkMaintenance = 0x3e,
+  PropertyCommand = 0x3f,
+  CommandResult = 0x40,
+  CommandFields = 0x41,
 }
 
 export enum Bbp2FrameFlag {
@@ -259,7 +262,52 @@ export interface DeviceV2Presence {
 export interface DeviceV2Ack {
   acknowledgedSequence: number;
   stateRevision?: number;
+  // Present only in an explicitly negotiated Command Lifecycle acknowledgement.
+  // stateRevision, when present, still belongs to the reported state plane.
+  acceptedToken?: Uint8Array;
 }
+
+/** Display only. Never merge a target or a result into reported State. */
+export type DeviceV2CommandFeedback = Readonly<{
+  target: boolean;
+  phase: 'accepted' | 'succeeded' | 'failed';
+  actual?: boolean;
+  reason?: number;
+}>;
+
+/** Atomic read of a negotiated physical device declaration. */
+export interface DeviceV2CommandFields {
+  generation: string; // positive PG bigint, big-endian hex, never rounded via JS Number
+  epoch: number;
+  bitmap: Uint8Array;
+  enabledIds: ReadonlySet<number>;
+}
+
+/** Local grant and device identities are rechecked across each async boundary. */
+export type DeviceV2CommandScope = (id: string, fingerprint: string, key: string) =>
+  { device: object; grant: object } | undefined;
+
+export interface DeviceV2PropertyCommand {
+  token: Uint8Array;
+  values: Record<string, DeviceV2Value>;
+}
+
+export enum DeviceV2CommandResultStatus {
+  Succeeded = 0,
+  Failed = 1,
+}
+
+export type DeviceV2CommandResult = {
+  token: Uint8Array;
+  commandSequence: number;
+  actual?: Record<string, DeviceV2Value>;
+} & ({
+  status: DeviceV2CommandResultStatus.Succeeded;
+  reason?: never;
+} | {
+  status: DeviceV2CommandResultStatus.Failed;
+  reason: number;
+});
 
 export interface DeviceV2ErrorBody {
   errorCode: number;

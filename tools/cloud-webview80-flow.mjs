@@ -974,7 +974,7 @@ try {
   } else if (testAI) {
     result.step = 'keep AI outcomes local for the older gateway';
     await tap('ion-tab-button[tab=profile]');
-    await tap('.feedback-shortcut');
+    await tap('.profile-menu-group button[data-menu-id="feedback"]');
     const summary = '.generation-summary';
     await waitVisible(summary);
     assert.match(await page.$eval(summary, el => el.innerText), /仅在本机显示/);
@@ -1002,7 +1002,7 @@ try {
   if (testRefresh) {
     result.step = 'refresh diagnostics without moving the viewport';
     await tap('ion-tab-button[tab=profile]');
-    await tap('.feedback-shortcut');
+    await tap('.profile-menu-group button[data-menu-id="feedback"]');
     await waitVisible('.diagnostics-preview');
     const selector = '.diagnostics-section .diagnostics-refresh';
     await waitVisible(selector);
@@ -1595,6 +1595,20 @@ try {
     const picker = detail + ' app-original-background-picker';
     const image = origin + '/img/legacy-import/account.webp';
     await waitVisible(picker + ' input');
+    // The preset photos occupy only the top of the portrait thumbnails.
+    // A centered crop can hide the entire photo while the rest of the dialog still works.
+    const thumbnails = await page.$$eval(picker + ' .item img', async images => {
+      await Promise.all(images.map(img => img.decode()));
+      return images.map(img => {
+        const { width, height } = img.getBoundingClientRect();
+        const photoHeight = width * img.naturalHeight / img.naturalWidth;
+        return { width, height, photoHeight };
+      });
+    });
+    assert.equal(thumbnails.length, 12);
+    assert.ok(thumbnails.every(t => t.width > 0 && t.height > 0 &&
+      Math.abs(t.photoHeight - t.height) < 1), 'Show the full portrait preview, including its header');
+    result.backgroundPresets = thumbnails.length;
     await page.waitForFunction(s => {
       const form = document.querySelector(s + ' .custom-picture');
       if (!form) return false;

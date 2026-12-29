@@ -24,28 +24,26 @@ vm.runInNewContext(ts.transpileModule(read('src/app/tools/tool-menu.config.ts'),
 const groups = module.exports.TOOL_MENU_GROUPS;
 const items = groups.flatMap(group => group.tools);
 
-test('tool presentation preserves the four groups and five real route destinations', () => {
+test('tool presentation preserves all five public routes and omits empty groups', () => {
   assert.deepEqual(Array.from(groups, group => group.title), [
     'TOOLS.GROUP_DEVICE_CONNECTION', 'TOOLS.GROUP_FIRMWARE_UPGRADE',
-    'TOOLS.GROUP_COMMUNICATION_DEBUG', 'TOOLS.GROUP_DIAGNOSTICS',
   ]);
-  assert.equal(items.length, 12);
-  assert.deepEqual(Object.fromEntries(items.filter(item => item.route).map(item => [item.id, item.route])), {
+  assert.ok(groups.every(group => group.tools.length > 0));
+  assert.equal(items.length, 5);
+  assert.deepEqual(Object.fromEntries(items.map(item => [item.id, item.route])), {
     'esp32-provision': '/tools/esp32-provision', 'ble-debug': '/tools/ble-debug',
     'lan-discovery': '/tools/lan-discovery', 'ble-ota': '/tools/ble-ota', 'wifi-ota': '/tools/wifi-ota',
   });
 });
 
-test('planned entries keep the original toast state and gain no fake navigation arrow', () => {
-  const planned = items.filter(item => !item.route);
-  assert.deepEqual(Array.from(planned, item => item.id), [
-    'mqtt-client', 'tcp-udp', 'http-websocket', 'modbus', 'network-diagnostics', 'crc-hex', 'scan-device-info',
-  ]);
-  for (const item of planned) {
-    assert.equal(item.muted, true);
-    assert.equal(item.badge, 'TOOLS.COMING_SOON');
-    assert.equal(item.showChevron, false);
-    assert.notEqual(item.disabled, true, 'existing explanatory toast stays operable');
+test('tool presentation only offers working navigation to registered tool pages', () => {
+  const source = read('src/app/app.routes.ts');
+  for (const item of items) {
+    assert.ok(source.includes(`path: '${item.route.slice(1)}'`), item.id);
+    assert.notEqual(item.muted, true);
+    assert.notEqual(item.badge, 'TOOLS.COMING_SOON');
+    assert.notEqual(item.showChevron, false);
+    assert.notEqual(item.disabled, true);
   }
 });
 

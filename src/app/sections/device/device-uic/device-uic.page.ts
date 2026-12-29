@@ -48,6 +48,7 @@ import { legacyPreviewCards } from './legacy-preview-cards';
 type Method = 'automatic' | 'ai' | 'classic' | 'custom';
 type OriginalApproval = { entries: OriginalAiStudioComponent['entries']; scope: string; application?: OriginalLayoutApplication };
 const originalDraftWarning = '本机旧版布局已损坏或与同步的布局不匹配。原稿和预览均已保留，请先在设备页核对旧版布局。';
+const originalSavedMessage = '已在本机保存旧版 2.0 布局。';
 const PREVIEW_HISTORY_LIMIT = 240;
 
 @Component({
@@ -304,6 +305,10 @@ export class DeviceUicPage implements OnInit, OnDestroy {
     this.originalApplyMessage = '';
   }
 
+  onOriginalPreviewChanged(): void {
+    if (this.originalApplyMessage === originalSavedMessage) this.originalApplyMessage = '';
+  }
+
   private currentOriginalApproval(check: OriginalApproval, fields = this.originalEndpoints): boolean {
     const studio = this.originalStudio;
     return this.canApplyOriginal && this.originalScope === check.scope && studio?.entries === check.entries
@@ -351,7 +356,7 @@ export class DeviceUicPage implements OnInit, OnDestroy {
       this.originalApplyMessage = '未能应用，预览已保留。请检查设备资料、编辑状态和本机可用空间后重试。';
       return;
     }
-    this.originalApplyMessage = '已在本机保存旧版 2.0 布局。';
+    this.originalApplyMessage = originalSavedMessage;
     try {
       await this.nav.navigateRoot('/device/' + encodeURIComponent(this.id));
     } catch { /* The layout is saved even if the device page cannot open. */ }
@@ -445,7 +450,10 @@ export class DeviceUicPage implements OnInit, OnDestroy {
     this.subscriptions.add(this.deviceUi.appActive.subscribe(active => {
       const resumed = !this.appActive && active;
       this.appActive = active;
-      if (!active) this.cancelOriginalApply();
+      if (!active) {
+        this.cancelOriginalApply();
+        this.originalStudio?.interruptGeneration();
+      }
       if (!active || resumed) void this.readOriginalAppearance();
       if (!active) {
         if (this.saving && this.selected === 'ai') this.epoch++;
@@ -476,6 +484,7 @@ export class DeviceUicPage implements OnInit, OnDestroy {
     this.appearanceRead++;
     this.originalAppearance = undefined;
     this.cancelOriginalApply();
+    this.originalStudio?.interruptGeneration();
 
     this.releasePreviewTelemetry();
     this.cancelGeneration(true);
@@ -495,6 +504,7 @@ export class DeviceUicPage implements OnInit, OnDestroy {
   ngOnDestroy(): void {
     this.pageVisible = false;
     this.cancelOriginalApply();
+    this.originalStudio?.interruptGeneration();
     this.cancelGeneration();
 
     this.destroyed = true;

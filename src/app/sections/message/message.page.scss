@@ -127,7 +127,16 @@ main::before { display: none !important; }
   line-height: 1.6;
   time { overflow-wrap: anywhere; }
 }
-.unread-dot { flex: 0 0 6px; margin-left: 8px; width: 6px; height: 6px; border-radius: 50%; background: var(--ion-color-primary); }
+.unread-dot {
+  flex: 0 0 8px;
+  margin-left: 8px;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: #2680ef;
+
+  &.is-seen { background: #939aa5; }
+}
 .delete-action {
   @include settings.icon-button;
   align-self: start;

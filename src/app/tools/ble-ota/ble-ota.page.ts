@@ -2,6 +2,7 @@ import {
   ChangeDetectionStrategy,
   ChangeDetectorRef,
   Component,
+  HostListener,
   NgZone,
   OnDestroy,
 } from '@angular/core';
@@ -54,6 +55,7 @@ type BleOtaState =
   | 'starting'
   | 'uploading'
   | 'verifying'
+  | 'unconfirmed'
   | 'success'
   | 'error'
   | 'cancelled';
@@ -77,16 +79,13 @@ interface SectorAck {
   expectedIndex: number;
 }
 
-interface PendingAck<T> {
-  resolve: (ack: T) => void;
-  reject: (error: Error) => void;
-  timer: ReturnType<typeof setTimeout>;
-}
-
 const MAX_FIRMWARE_SIZE = 32 * 1024 * 1024;
 const COMMAND_ACK_TIMEOUT = 15000;
 const STOP_ACK_TIMEOUT = 45000;
+class StopUnconfirmedError extends Error {}
 const SECTOR_ACK_TIMEOUT = 15000;
+const PACKET_WRITE_TIMEOUT = 15000;
+const MAX_SECTOR_ATTEMPTS = 4;
 
 @Component({
   selector: 'app-ble-ota',
@@ -130,6 +129,8 @@ export class BleOtaPage implements OnDestroy {
 
   private initialized = false;
   private connectedId = '';
+  private connectionEpoch = 0;
+  private closing?: Promise<void>;
   private notificationsActive = false;
   private cancelRequested = false;
   private scanAbort?: AbortController;
@@ -137,8 +138,9 @@ export class BleOtaPage implements OnDestroy {
   private scanView = 0;
   private scanViewActive = true;
   private destroyed = false;
-  private pendingCommand?: PendingAck<CommandAck> & { commandId: number };
-  private pendingSector?: PendingAck<SectorAck> & { sectorIndex: number };
+  private pendingCommand?: { commandId: number; resolve: (ack: CommandAck) => void };
+  private pendingSector?: { sectorIndex: number; finalPacket: boolean; resolve: (ack: SectorAck) => void };
+  private pendingWait?: { deadline: number; expire: () => void; reject: (error: Error) => void };
 
   constructor(
     private zone: NgZone,
@@ -201,6 +203,7 @@ export class BleOtaPage implements OnDestroy {
   }
 
   async chooseFirmware(event: Event): Promise<void> {
+    if (this.isBusy) return;
     const input = event.target as HTMLInputElement;
     const file = input.files?.[0];
     input.value = '';
@@ -340,7 +343,9 @@ export class BleOtaPage implements OnDestroy {
       this.throwIfCancelled();
 
       const firmware = new Uint8Array(await this.firmwareFile.arrayBuffer());
+      this.throwIfCancelled();
       const packetSize = await this.getPacketSize();
+      this.throwIfCancelled();
       this.sectorCount = Math.ceil(firmware.byteLength / OTA_SECTOR_SIZE);
       this.setState(
         'starting',
@@ -359,7 +364,7 @@ export class BleOtaPage implements OnDestroy {
 
       this.throwIfCancelled();
       this.setState('verifying', 99, '设备正在校验固件', '请保持设备供电稳定');
-      await this.sendStopCommand();
+      await this.sendCommand(OTA_COMMAND_STOP, undefined, STOP_ACK_TIMEOUT);
 
       const elapsedMs = Math.max(Date.now() - startedAt, 1);
       this.bytesSent = firmware.byteLength;
@@ -371,12 +376,21 @@ export class BleOtaPage implements OnDestroy {
         `已发送 ${formatBytes(firmware.byteLength)}，设备将自动重启`
       );
     } catch (error) {
-      if (this.cancelRequested) {
+      if (error instanceof StopUnconfirmedError) {
+        this.setState(
+          'unconfirmed',
+          this.progress,
+          '升级结果未确认',
+          this.cancelRequested
+            ? '已停止等待。请先核对设备当前版本，避免重复升级。'
+            : '未收到最终确认。请先核对设备当前版本，避免重复升级。'
+        );
+      } else if (this.cancelRequested && this.state !== 'verifying') {
         this.setState(
           'cancelled',
           this.progress,
-          '升级已取消',
-          '未完成的固件不会被启用'
+          '已取消传输',
+          '本次升级未发送结束指令'
         );
       } else {
         this.setState(
@@ -394,7 +408,7 @@ export class BleOtaPage implements OnDestroy {
   async cancelUpload(): Promise<void> {
     if (!this.isBusy) return;
     this.cancelRequested = true;
-    this.rejectPendingAcks(new Error('升级已取消'));
+    this.pendingWait?.reject(new Error('升级已取消'));
     await this.disconnect();
   }
 
@@ -415,16 +429,24 @@ export class BleOtaPage implements OnDestroy {
     this.scanViewActive = false;
     this.scanView++;
     this.cancelRequested = true;
-    this.rejectPendingAcks(new Error('页面已关闭'));
+    this.pendingWait?.reject(new Error('页面已关闭'));
     void this.stopScan();
     void this.disconnect();
   }
 
   ionViewDidEnter(): void { this.scanViewActive = true; }
 
+  @HostListener('document:visibilitychange')
+  checkTransferDeadline(): void {
+    // Android may suspend WebView timers. A resume never starts another write.
+    const wait = this.pendingWait;
+    if (!document.hidden && wait && Date.now() >= wait.deadline) wait.expire();
+  }
+
   ionViewWillLeave(): void {
     this.scanViewActive = false;
     this.scanView++;
+    if (this.isBusy) void this.cancelUpload();
     void this.stopScan();
   }
 
@@ -462,19 +484,25 @@ export class BleOtaPage implements OnDestroy {
 
   private async connect(device: OtaDevice): Promise<void> {
     await this.ensureInitialized();
+    this.throwIfCancelled();
     if (this.connectedId === device.deviceId && this.notificationsActive)
       return;
     await this.disconnect();
+    this.throwIfCancelled();
 
+    const epoch = ++this.connectionEpoch;
     this.connectingId = device.deviceId;
     try {
       await BleClient.connect(
         device.deviceId,
         (disconnectedId) =>
-          this.zone.run(() => this.handleDisconnect(disconnectedId)),
+          this.zone.run(() => {
+            if (epoch === this.connectionEpoch) this.handleDisconnect(disconnectedId);
+          }),
         { timeout: 15000 }
       );
       this.connectedId = device.deviceId;
+      this.throwIfCancelled();
 
       if (this.isAndroid) {
         await BleClient.requestConnectionPriority(
@@ -483,18 +511,26 @@ export class BleOtaPage implements OnDestroy {
         ).catch(() => undefined);
       }
 
+      this.throwIfCancelled();
       await BleClient.startNotifications(
         device.deviceId,
         BLE_OTA_SERVICE_UUID,
         BLE_OTA_COMMAND_CHARACTERISTIC_UUID,
-        (value) => this.zone.run(() => this.handleCommandNotification(value))
+        (value) => this.zone.run(() => {
+          if (epoch === this.connectionEpoch) this.handleCommandNotification(value);
+        })
       );
+      this.throwIfCancelled();
       await BleClient.startNotifications(
         device.deviceId,
         BLE_OTA_SERVICE_UUID,
         BLE_OTA_FIRMWARE_CHARACTERISTIC_UUID,
-        (value) => this.zone.run(() => this.handleFirmwareNotification(value))
+        (value) => this.zone.run(() => {
+          if (epoch === this.connectionEpoch) this.handleFirmwareNotification(value);
+        })
       );
+      this.throwIfCancelled();
+      if (epoch !== this.connectionEpoch) throw new Error('OTA 设备连接已断开');
       this.notificationsActive = true;
     } finally {
       this.connectingId = '';
@@ -502,10 +538,16 @@ export class BleOtaPage implements OnDestroy {
   }
 
   private async disconnect(): Promise<void> {
+    if (this.closing) return this.closing;
     const deviceId = this.connectedId;
-    this.connectedId = '';
-
     if (!deviceId) return;
+    this.connectedId = '';
+    this.connectionEpoch++;
+    this.closing = this.closeDevice(deviceId).finally(() => { this.closing = undefined; });
+    return this.closing;
+  }
+
+  private async closeDevice(deviceId: string): Promise<void> {
     if (this.notificationsActive) {
       await BleClient.stopNotifications(
         deviceId,
@@ -524,9 +566,10 @@ export class BleOtaPage implements OnDestroy {
 
   private handleDisconnect(deviceId: string): void {
     if (deviceId !== this.connectedId) return;
+    this.connectionEpoch++;
     this.connectedId = '';
     this.notificationsActive = false;
-    this.rejectPendingAcks(new Error('OTA 设备连接已断开'));
+    this.pendingWait?.reject(new Error('OTA 设备连接已断开'));
     this.cdr.detectChanges();
   }
 
@@ -548,7 +591,6 @@ export class BleOtaPage implements OnDestroy {
 
     const pending = this.pendingCommand;
     this.pendingCommand = undefined;
-    clearTimeout(pending.timer);
     pending.resolve(ack);
   }
 
@@ -563,13 +605,13 @@ export class BleOtaPage implements OnDestroy {
     };
     if (
       !this.pendingSector ||
-      this.pendingSector.sectorIndex !== ack.sectorIndex
+      this.pendingSector.sectorIndex !== ack.sectorIndex ||
+      (ack.status === OTA_ACK_OK && !this.pendingSector.finalPacket)
     )
       return;
 
     const pending = this.pendingSector;
     this.pendingSector = undefined;
-    clearTimeout(pending.timer);
     pending.resolve(ack);
   }
 
@@ -584,48 +626,27 @@ export class BleOtaPage implements OnDestroy {
     packetSize: number,
     startedAt: number
   ): Promise<void> {
+    // Count actual sends per sector, including visits after an index correction.
+    // A device asking for the same index or alternating indices cannot reset the limit.
+    const attempts = new Uint8Array(this.sectorCount);
     let sectorIndex = 0;
-
     while (sectorIndex < this.sectorCount) {
-      let accepted = false;
-      let lastError: unknown;
-
-      for (let attempt = 0; attempt <= 3 && !accepted; attempt += 1) {
-        this.throwIfCancelled();
-        const start = sectorIndex * OTA_SECTOR_SIZE;
-        const sector = firmware.subarray(
-          start,
-          Math.min(start + OTA_SECTOR_SIZE, firmware.byteLength)
-        );
-
-        try {
-          const ack = await this.sendSector(
-            sectorIndex,
-            sector,
-            packetSize,
-            firmware.byteLength,
-            startedAt
-          );
-          if (ack.status === OTA_ACK_OK) {
-            sectorIndex += 1;
-            accepted = true;
-          } else if (
-            ack.status === OTA_ACK_INDEX_ERROR &&
-            ack.expectedIndex < this.sectorCount
-          ) {
-            sectorIndex = ack.expectedIndex;
-            accepted = true;
-          } else {
-            lastError = new Error(this.ackError(ack.status));
-          }
-        } catch (error) {
-          lastError = error;
-          if (this.cancelRequested) throw error;
-        }
+      this.throwIfCancelled();
+      if (++attempts[sectorIndex] > MAX_SECTOR_ATTEMPTS) {
+        throw new Error(`分片 ${sectorIndex + 1} 多次发送失败，请核对设备状态。`);
       }
-
-      if (!accepted)
-        throw lastError || new Error(`分片 ${sectorIndex + 1} 多次发送失败`);
+      const start = sectorIndex * OTA_SECTOR_SIZE;
+      const sector = firmware.subarray(start, start + OTA_SECTOR_SIZE);
+      // Only an explicit CRC/index reply authorizes another send. A rejected
+      // write, lost connection or missing ACK leaves the outcome uncertain.
+      const ack = await this.sendSector(sectorIndex, sector, packetSize, firmware.byteLength, startedAt);
+      if (ack.status === OTA_ACK_OK) {
+        sectorIndex++;
+      } else if (ack.status === OTA_ACK_INDEX_ERROR && ack.expectedIndex < this.sectorCount) {
+        sectorIndex = ack.expectedIndex;
+      } else if (ack.status !== OTA_ACK_CRC_ERROR || attempts[sectorIndex] === MAX_SECTOR_ATTEMPTS) {
+        throw new Error(this.ackError(ack.status));
+      }
     }
   }
 
@@ -636,42 +657,50 @@ export class BleOtaPage implements OnDestroy {
     totalBytes: number,
     startedAt: number
   ): Promise<SectorAck> {
-    const ackPromise = this.waitForSectorAck(sectorIndex);
     const packets = buildSectorPackets(sectorIndex, sector, packetSize);
+    // Subscribe before writing so an immediate device response is not lost.
+    // Only the final packet may produce a successful sector acknowledgement.
+    const ack = new Promise<SectorAck>(resolve => {
+      this.pendingSector = { sectorIndex, finalPacket: false, resolve };
+    });
     let offset = 0;
-
+    let lastRender = 0;
     try {
-      for (let index = 0; index < packets.length; index += 1) {
+      for (let index = 0; index < packets.length; index++) {
         this.throwIfCancelled();
+        if (!this.connectedId) throw new Error('OTA 设备连接已断开');
+        if (!this.pendingSector) return ack; // Early CRC or index rejection.
         const packet = packets[index];
-        await this.writeFirmwarePacket(packet);
-        offset += packet.byteLength - 3 - (packet[2] === 0xff ? 2 : 0);
-
-        this.bytesSent = Math.min(
-          sectorIndex * OTA_SECTOR_SIZE + offset,
-          totalBytes
-        );
-        this.currentSector = sectorIndex + 1;
-        this.progress = Math.max(
-          2,
-          Math.floor((this.bytesSent / totalBytes) * 98)
-        );
-        this.speed = Math.round(
-          this.bytesSent / (Math.max(Date.now() - startedAt, 1) / 1000)
-        );
-        this.state = 'uploading';
-        this.statusMessage = `正在发送固件 ${Math.floor(
-          (this.bytesSent / totalBytes) * 100
-        )}%`;
-        this.statusDetail = `分片 ${this.currentSector} / ${this.sectorCount}`;
-
-        if ((index + 1) % 8 === 0) await this.delay(0);
+        const last = index === packets.length - 1;
+        this.pendingSector.finalPacket = last;
+        await this.waitForBle(() => BleClient.writeWithoutResponse(
+          this.connectedId, BLE_OTA_SERVICE_UUID, BLE_OTA_FIRMWARE_CHARACTERISTIC_UUID,
+          bytesToDataView(packet)
+        ), PACKET_WRITE_TIMEOUT, '蓝牙写入超时，请先核对设备状态。');
+        this.throwIfCancelled();
+        if (!this.connectedId) throw new Error('OTA 设备连接已断开');
+        offset += packet.byteLength - 3 - (last ? 2 : 0);
+        const sent = Math.min(sectorIndex * OTA_SECTOR_SIZE + offset, totalBytes);
+        const progress = Math.max(2, Math.floor((sent / totalBytes) * 98));
+        const now = Date.now();
+        // Publish all template values together before yielding or waiting for
+        // an ACK. Coalesce byte/speed-only changes on fast, small packets.
+        if (index === 0 || last || progress !== this.progress || now - lastRender >= 100) {
+          lastRender = now;
+          this.bytesSent = sent;
+          this.currentSector = sectorIndex + 1;
+          this.speed = Math.round(sent / (Math.max(now - startedAt, 1) / 1000));
+          this.setState('uploading', progress, `正在发送固件 ${progress}%`,
+            `分片 ${this.currentSector} / ${this.sectorCount}`);
+        }
+        if (!last && (index + 1) % 8 === 0) await this.delay(0);
       }
-    } catch (error) {
-      this.rejectPendingSector(this.errorAsError(error));
+      // A slow but healthy sequence of writes must not consume the ACK window.
+      return await this.waitForBle(() => ack, SECTOR_ACK_TIMEOUT,
+        `等待分片 ${sectorIndex + 1} 响应超时，请先核对设备状态。`);
+    } finally {
+      this.pendingSector = undefined;
     }
-
-    return ackPromise;
   }
 
   private async sendCommand(
@@ -679,93 +708,47 @@ export class BleOtaPage implements OnDestroy {
     totalSize?: number,
     timeout = COMMAND_ACK_TIMEOUT
   ): Promise<void> {
+    this.throwIfCancelled();
     if (!this.connectedId) throw new Error('OTA 设备未连接');
-    const ackPromise = this.waitForCommandAck(commandId, timeout);
-
+    let ack: CommandAck;
     try {
-      await BleClient.writeWithoutResponse(
-        this.connectedId,
-        BLE_OTA_SERVICE_UUID,
-        BLE_OTA_COMMAND_CHARACTERISTIC_UUID,
-        bytesToDataView(buildCommandFrame(commandId, totalSize))
-      );
+      ack = await this.waitForBle(() => new Promise<CommandAck>((resolve, reject) => {
+        this.pendingCommand = { commandId, resolve };
+        // The device reply settles this command even if Android has not
+        // returned the local write callback. A late rejection belongs only here.
+        void BleClient.writeWithoutResponse(
+          this.connectedId, BLE_OTA_SERVICE_UUID, BLE_OTA_COMMAND_CHARACTERISTIC_UUID,
+          bytesToDataView(buildCommandFrame(commandId, totalSize))
+        ).catch(reject);
+      }), timeout, `等待 OTA 命令 0x${commandId.toString(16)} 响应超时`);
     } catch (error) {
-      this.rejectPendingCommand(this.errorAsError(error));
+      if (commandId === OTA_COMMAND_STOP) throw new StopUnconfirmedError();
+      throw error;
+    } finally {
+      this.pendingCommand = undefined;
     }
-
-    const ack = await ackPromise;
     if (ack.status !== OTA_ACK_OK) throw new Error(this.ackError(ack.status));
   }
 
-  private async sendStopCommand(): Promise<void> {
+  // Only one bridge operation or ACK is observed at a time. Retiring the
+  // wait cannot cancel a native write, so no continuation lives on that write.
+  private async waitForBle<T>(run: () => Promise<T>, timeout: number, message: string): Promise<T> {
+    const deadline = Date.now() + timeout;
+    let timer: ReturnType<typeof setTimeout>;
+    const interrupted = new Promise<never>((_, reject) => {
+      const expire = () => reject(new Error(message));
+      this.pendingWait = { deadline, expire, reject };
+      timer = setTimeout(expire, timeout);
+    });
     try {
-      await this.sendCommand(OTA_COMMAND_STOP, undefined, STOP_ACK_TIMEOUT);
-    } catch (error) {
-      if (
-        !this.connectedId ||
-        /disconnect|not connected|connection closed|gatt.*133/i.test(
-          this.errorMessage(error)
-        )
-      )
-        return;
-      throw error;
+      const result = await Promise.race([run(), interrupted]);
+      // A suspended WebView may deliver a stale bridge callback before its timer.
+      if (Date.now() >= deadline) throw new Error(message);
+      return result;
+    } finally {
+      clearTimeout(timer!);
+      this.pendingWait = undefined;
     }
-  }
-
-  private async writeFirmwarePacket(packet: Uint8Array): Promise<void> {
-    if (!this.connectedId) throw new Error('OTA 设备连接已断开');
-    await BleClient.writeWithoutResponse(
-      this.connectedId,
-      BLE_OTA_SERVICE_UUID,
-      BLE_OTA_FIRMWARE_CHARACTERISTIC_UUID,
-      bytesToDataView(packet)
-    );
-  }
-
-  private waitForCommandAck(
-    commandId: number,
-    timeout: number
-  ): Promise<CommandAck> {
-    this.rejectPendingCommand(new Error('上一条 OTA 命令已被替换'));
-    return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => {
-        this.pendingCommand = undefined;
-        reject(new Error(`等待 OTA 命令 0x${commandId.toString(16)} 响应超时`));
-      }, timeout);
-      this.pendingCommand = { commandId, resolve, reject, timer };
-    });
-  }
-
-  private waitForSectorAck(sectorIndex: number): Promise<SectorAck> {
-    this.rejectPendingSector(new Error('上一分片响应已被替换'));
-    return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => {
-        this.pendingSector = undefined;
-        reject(new Error(`等待分片 ${sectorIndex + 1} 响应超时`));
-      }, SECTOR_ACK_TIMEOUT);
-      this.pendingSector = { sectorIndex, resolve, reject, timer };
-    });
-  }
-
-  private rejectPendingAcks(error: Error): void {
-    this.rejectPendingCommand(error);
-    this.rejectPendingSector(error);
-  }
-
-  private rejectPendingCommand(error: Error): void {
-    const pending = this.pendingCommand;
-    if (!pending) return;
-    this.pendingCommand = undefined;
-    clearTimeout(pending.timer);
-    pending.reject(error);
-  }
-
-  private rejectPendingSector(error: Error): void {
-    const pending = this.pendingSector;
-    if (!pending) return;
-    this.pendingSector = undefined;
-    clearTimeout(pending.timer);
-    pending.reject(error);
   }
 
   private ackError(status: number): string {
@@ -789,6 +772,7 @@ export class BleOtaPage implements OnDestroy {
     message: string,
     detail = ''
   ): void {
+    if (this.destroyed) return;
     this.state = state;
     this.progress = progress;
     this.statusMessage = message;
@@ -807,10 +791,6 @@ export class BleOtaPage implements OnDestroy {
     if (this.cancelRequested) throw new Error('升级已取消');
   }
 
-
-  private errorAsError(error: unknown): Error {
-    return error instanceof Error ? error : new Error(this.errorMessage(error));
-  }
 
   private errorMessage(error: unknown): string {
     const message =

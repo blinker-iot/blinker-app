@@ -100,7 +100,8 @@ export interface Stage2FixtureOptions {
  pairedCard?: boolean;
  beginRemainingMs?: number;
  additionalTarget?:boolean;
- count?:number;sealed?:boolean;selected?:boolean;listEnabled?:boolean;loseComplete?:boolean;mutateAfterFirstList?:boolean;wideRecords?:boolean;
+ count?:number;sealed?:boolean;selected?:boolean;listEnabled?:boolean;loseComplete?:boolean;wideRecords?:boolean;
+ mutateAfterFirstList?:boolean;dropRecordAfterFirstList?:boolean;
  issuerTransport?:(id:string,body:DigestRequest)=>Promise<Stage2IssuerTransportReply>;
  syntheticKeys?:{adminSecret:Uint8Array;deviceKey:Uint8Array;privateKey?:any;publicKey:any};
  syntheticBinding?:{deviceId:string;accountId:string;deviceInstanceId:Uint8Array;controllerId:Uint8Array;
@@ -318,13 +319,18 @@ export async function createNormalTimerBleFixture(options:Stage2FixtureOptions={
      for(let i=offset;i<snapshot.records.length;i++){const candidate=rowBytes(snapshot.records[i]);if(a([...rows,candidate]).length>121-revisionExtra)break;rows.push(candidate);}
      expect(rows.length>0||snapshot.records.length===0).toBe(true);detail=a([b(snapshot.id),u(offset),a(rows)]);listPages++;
      if(changeOnList){await renameLastTarget(changeOnList);changeOnList=undefined;}
-     if(options.mutateAfterFirstList&&listPages===1)queueMicrotask(()=>{revision++;});
     }
     const fields=a([u(1),u(2),u(kind),b(req.requestId),u(revision),u(wireRows.length),detail]);
     const mac=await crypto.hmac(pair.adminSecret,a([t('blinker.task-result.v1'),protocol.encodeTaskManagementChallenge(challenge),fields]));
     const exact=a([u(1),u(2),u(kind),b(req.requestId),u(revision),u(wireRows.length),detail,b(mac)]),digest=await crypto.sha256(exact);
     const proof=createHmac('sha256',pair.deviceKey).update(protocol.encodeAdminBleTaskDeviceProofTranscript(challenge,new HostBytes(digest),locator,new HostBytes(material!.slice(80,96)))).digest();
     const side=protocol.encodeAdminBleTaskDeviceProof({requestId:req.requestId,nonce:challenge.nonce,resultSha256:new HostBytes(digest),deviceKeyLocator:locator,committedBinding:new HostBytes(material!.slice(80,96)),proof:new HostBytes(proof)});
+    // Change the live table only after signing the complete frozen page. Otherwise
+    // a bad page MAC would fail before the closing Catalog could detect the race.
+    if(tag===12&&listPages===1){
+     if(options.mutateAfterFirstList)revision++;
+     if(options.dropRecordAfterFirstList)wireRows.pop();
+    }
     if(options.corruptDeviceKeyProof)side[side.length-1]^=1; // Fake RF only; Admin Result MAC is unchanged.
     await send(Kind.TaskManagement,decoded.sequence,a([u(1),u(5),b(exact)]));await send(Kind.AdminBleTaskDeviceProof,decoded.sequence,side);
     prepared=undefined;
@@ -404,9 +410,9 @@ describe('normal Timer typed BLE stage2 actual composed source',()=>{
    expect(f.timer.records).toHaveLength(4);expect(f.listPages).toBe(2);
    console.info('ATT20 cold read',JSON.stringify({refreshMs:f.timer.timings.refreshMs,signatures:f.trace.signatures,
     issuerRequests:f.trace.http.length,writes:f.nativePortStats?.writes,notifications:f.nativePortStats?.notifications}));
-   expect(f.trace.ble.filter(r=>r.op!==3).map(r=>r.tag)).toEqual([10,12,12,8,10]);
-   expect(f.trace.signatures).toBe(5);
-   expect(f.trace.http).toHaveLength(15);
+   expect(f.trace.ble.filter(r=>r.op!==3).map(r=>r.tag)).toEqual([10,12,12,10]);
+   expect(f.trace.signatures).toBe(4);
+   expect(f.trace.http).toHaveLength(12);
    expect(f.timer.timings.refreshMs).toBeLessThan(3000);
    const removed=f.timer.records[0].taskId;
    expect(await f.timer.write({operation:'remove',expectedRevision:f.timer.revision,taskId:removed})).toBe(true);
@@ -423,6 +429,26 @@ describe('normal Timer typed BLE stage2 actual composed source',()=>{
   }finally{await f.close();}
   expect(f.nativePortStats).toMatchObject({nativeOwnerCount:0,releases:1});
  },20000);
+ it('reuses the eight remaining nonces for a seventh warm four-slot snapshot',async()=>{
+  const f=await createNormalTimerBleFixture({normalNativeAcquisition:true,mtu:247,count:4,wideRecords:true,
+   pairedCard:true,offlineAnchor:'warm',att20Pacing:'esp32-nimble-paired-ack'});
+  try{
+   const prepare=vi.spyOn(f.service,'prepareAdminTaskConnection');
+   for(let i=0;i<7;i++){
+    if(i===0)await f.timer.open(f.deviceId);else await f.timer.refresh();
+    expect(f.timer.ready,f.timer.error).toBe(true);
+    expect(f.timer.records).toHaveLength(4);
+    expect(f.listPages).toBe(2*(i+1));
+    expect(f.trace.signatures).toBe(4*(i+1));
+   }
+   // Six complete snapshots consume 24. Reserve the full cold directory,
+   // four possible pages, both Catalog reads and a possible warm Metadata.
+   expect(prepare.mock.calls.map(call=>call[1])).toEqual(Array(7).fill(8));
+   expect(f.authCount).toBe(1);
+   expect(f.synchronizations).toEqual({manifestRequests:1,manifestAccepts:1,stateRequests:1});
+   expect(f.nativePortStats).toMatchObject({connects:1,releases:0,nativeOwnerCount:1});
+  }finally{await f.close();}
+ },30000);
  it('normal ensureReady uses actual discovery/RecordLink/Method2/Manifest/State and negotiated fragments',async()=>{
   const f=await createNormalTimerBleFixture({normalNativeAcquisition:true,mtu:247,count:4,wideRecords:true});
   try{
@@ -467,9 +493,22 @@ describe('normal Timer typed BLE stage2 actual composed source',()=>{
  });
  it('normal factory uses actual DI profile gate, completes fresh directory/List/all records/final closure on one connection',async()=>{
   const f=await createNormalTimerBleFixture();try{await f.timer.open(f.deviceId);expect(f.timer.ready,JSON.stringify({code:f.timer.error,http:f.trace.http.map(x=>x.action),errors:f.backendErrors.map(e=>(e as Error).stack)})).toBe(true);expect(f.timer.records).toHaveLength(4);expect(f.timer.capacity).toBe(4);
-   expect(f.listPages).toBeGreaterThanOrEqual(1);expect(f.trace.ble.some(r=>r.tag===12)).toBe(true);expect(f.trace.ble.filter(r=>r.op!==3&&r.tag===8)).toHaveLength(1);
+   expect(f.listPages).toBeGreaterThanOrEqual(1);
+   expect(f.trace.ble.filter(r=>r.op!==3).map(r=>r.tag)).toEqual([10,11,...Array(f.listPages).fill(12),10]);
    expect(f.trace.http.length).toBe(f.trace.signatures*3);expect(f.authCount).toBe(1);
    for(const request of f.trace.http){expect(request).not.toHaveProperty('intent');expect(request).not.toHaveProperty('exactPrepare');expect(request).not.toHaveProperty('exactResult');expect(JSON.stringify(request)).not.toContain('power');}
+  }finally{await f.close();}
+ },15000);
+ it.each(['MATCHED_ANCHOR','METADATA_REQUIRED'] as const)('reads Metadata only when requested before the first Catalog (%s)',async proofStatus=>{
+  const f=await createNormalTimerBleFixture({offlineAnchor:'warm',count:0,
+   bootstrapTransport:async(logicalDeviceId,body)=>({status:200,headers:{'Cache-Control':'no-store'},
+    body:{status:200,data:{...(body as object),logicalDeviceId,scopeStatus:'ACTIVE',proofStatus}}})});
+  try{
+   expect((await f.client.snapshot(f.deviceId)).table.records).toHaveLength(0);
+   const tags=proofStatus==='METADATA_REQUIRED'?[8,10,11,12,10]:[10,11,12,10];
+   expect(f.trace.ble.filter(r=>r.op!==3).map(r=>r.tag)).toEqual(tags);
+   expect(f.trace.http.filter(r=>r.action==='complete').map(r=>r.operationClass)).toEqual(tags);
+   expect(f.trace.http).toHaveLength(3*tags.length);
   }finally{await f.close();}
  },15000);
  it.each(['ABSENT','NEEDS_REBIND'])('never bootstraps a paired BLE card with scope %s',async scopeStatus=>{
@@ -535,7 +574,7 @@ describe('normal Timer typed BLE stage2 actual composed source',()=>{
    expect(f.timer.ready,f.timer.error).toBe(true);
    expect(f.timer.records).toHaveLength(0);
    expect(f.listPages).toBe(pages+1);
-   expect(f.trace.ble.slice(frames).filter(r=>r.op!==3).map(r=>r.tag)).toEqual([10,12,8,10]);
+   expect(f.trace.ble.slice(frames).filter(r=>r.op!==3).map(r=>r.tag)).toEqual([10,12,10]);
    expect(f.trace.http.length).toBeGreaterThan(0);
    expect(f.trace.http.every(r=>r.operationClass>2)).toBe(true);
    expect((await f.client.inspect(f.deviceId)).pending).toBeUndefined();
@@ -561,14 +600,16 @@ describe('normal Timer typed BLE stage2 actual composed source',()=>{
    const tags=()=>f.trace.ble.filter(r=>r.op!==3).map(r=>r.tag);
    await f.renameLastTarget('fan');
    expect((await read()).catalog.targets).toEqual([{key:'fan',valueType:'boolean'}]);
-   expect(tags()).toEqual([10,11,12,8,10]);
+   expect(tags()).toEqual([10,11,12,10]);
+   const beforeChange=tags().length;
    await f.reconnect();
    await f.renameLastTarget('power');
    f.changeOnList('light');
    await expect(read()).rejects.toThrow('TASK_CATALOG_CHANGED');
-   expect(tags().slice(5)).toEqual([10,12,8,10]);
+   expect(tags().slice(beforeChange)).toEqual([10,12,10]);
+   const beforeReload=tags().length;
    expect((await read()).catalog.targets).toEqual([{key:'light',valueType:'boolean'}]);
-   expect(tags().slice(9)).toEqual([10,11,12,8,10]);
+   expect(tags().slice(beforeReload)).toEqual([10,11,12,10]);
   }finally{await f.close();}
  },20000);
  it('never skips the Target page for a Manifest that has not been accepted',async()=>{
@@ -579,7 +620,7 @@ describe('normal Timer typed BLE stage2 actual composed source',()=>{
    expect(live.manifest?.fields.some(field=>field.key==='power')).toBe(true);
    vi.spyOn(f.service,'snapshot').mockReturnValue({...live,manifestAccepted:false});
    expect((await f.client.snapshot(f.deviceId)).catalog.targets).toEqual([{key:'power',valueType:'boolean'}]);
-   expect(f.trace.ble.filter(r=>r.op!==3).map(r=>r.tag)).toEqual([10,11,12,8,10]);
+   expect(f.trace.ble.filter(r=>r.op!==3).map(r=>r.tag)).toEqual([10,11,12,10]);
   }finally{await f.close();}
  },15000);
  it('snapshot rejection before/after active acquisition never latches TASK_BUSY',async()=>{
@@ -639,10 +680,12 @@ describe('normal Timer typed BLE stage2 actual composed source',()=>{
    expect((await f.client.inspect(f.deviceId)).pending).toBeUndefined();
   }finally{await f.close();}
  });
- it('revision changes during frozen List never publish a partial snapshot',async()=>{
-  const f=await createNormalTimerBleFixture({count:4,mutateAfterFirstList:true});try{
-   await expect(f.client.snapshot(f.deviceId)).rejects.toThrow();
-   expect(f.listPages).toBe(1);expect(f.trace.http.every(x=>x.contract==='admin-ble-tasks/3')).toBe(true);
+ it.each(['revision','count'] as const)('rejects a table %s change between the frozen List and closing Catalog',async field=>{
+  const f=await createNormalTimerBleFixture({count:1,mutateAfterFirstList:field==='revision',dropRecordAfterFirstList:field==='count'});try{
+   await expect(f.client.snapshot(f.deviceId)).rejects.toThrow('TASK_TABLE_CHANGED');
+   expect(f.listPages).toBe(1);
+   expect(f.trace.http.every(x=>x.contract==='admin-ble-tasks/3')).toBe(true);
+   expect(f.trace.http.filter(r=>r.action==='complete').map(r=>r.operationClass)).toEqual([10,11,12,10]);
   }finally{await f.close();}
  });
  it('revalidates the same connection directory and reads every live List page including new values',async()=>{
@@ -659,12 +702,12 @@ describe('normal Timer typed BLE stage2 actual composed source',()=>{
    const cold=await read();
    const pages=cold.tags.filter(tag=>tag===12);
    expect(pages.length).toBeGreaterThanOrEqual(2);
-   expect(cold.tags).toEqual([10,11,...pages,8,10]);
+   expect(cold.tags).toEqual([10,11,...pages,10]);
    expect(cold.result.table.records[0].definition.value).toBe(false);
    f.wireRows[0].definition.encodedValue=bool(true);
    const warm=await read();
    expect(warm.result.table.records[0].definition.value).toBe(true);
-   expect(warm.tags).toEqual([10,...pages,8,10]);
+   expect(warm.tags).toEqual([10,...pages,10]);
    expect(warm.result.catalog).toEqual(cold.result.catalog);
    expect(Object.isFrozen(warm.result.catalog.targets[0])).toBe(true);
    await f.reconnect();
@@ -708,7 +751,7 @@ describe('normal Timer typed BLE stage2 actual composed source',()=>{
    const start=f.trace.ble.length;
    const read=await f.client.snapshot(f.deviceId);
    expect(read.catalog).toEqual(cold.catalog);
-   expect(f.trace.ble.slice(start).filter(r=>r.op!==3).map(r=>r.tag)).toEqual([10,11,11,12,8,10]);
+   expect(f.trace.ble.slice(start).filter(r=>r.op!==3).map(r=>r.tag)).toEqual([10,11,11,12,10]);
    expect(hits).toBe(2);
    const mark=f.trace.ble.length;
    await expect(f.client.snapshot(f.deviceId,control.signal)).rejects.toBe(cancelled);
@@ -745,15 +788,15 @@ describe('normal Timer typed BLE stage2 actual composed source',()=>{
    if(warm)expect(failure).toBe(cancelled);
    else expect(failure).toMatchObject({message:'TASK_DEADLINE_EXPIRED'});
    const tags=(from:number)=>f.trace.ble.slice(from).filter(r=>r.op!==3).map(r=>r.tag);
-   expect(tags(start)).toEqual(warm?[10]:[10,11,12,8,10]);
+   expect(tags(start)).toEqual(warm?[10]:[10,11,12,10]);
    const next=f.trace.ble.length;
    const result=await f.client.snapshot(f.deviceId);
    expect(result.catalog.targets).toEqual([{key:'power',valueType:'boolean'}]);
-   expect(tags(next)).toEqual([10,11,12,8,10]);
+   expect(tags(next)).toEqual([10,11,12,10]);
    resume();
    await new Promise(resolve=>setTimeout(resolve,0));
    expect(capacity).not.toHaveBeenCalled();
-   expect(tags(next)).toEqual([10,11,12,8,10]);
+   expect(tags(next)).toEqual([10,11,12,10]);
    expect(f.authCount).toBe(1);
   }finally{resume();await f.close();}
  },15000);

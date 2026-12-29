@@ -33,6 +33,90 @@ describe('QA5 confirmation ownership', () => {
     };
   }
 
+  it.each(['Enter', ' '])('requires two distinct tile activations for %j', key => {
+    const t = create();
+    const press = (repeat: boolean) => t.fixture.nativeElement.dispatchEvent(
+      new KeyboardEvent('keydown', { key, repeat, cancelable: true, bubbles: true }));
+    press(false); press(true);
+    expect(t.fixture.componentInstance.armed()).toBe(true);
+    expect(t.action).not.toHaveBeenCalled();
+    t.fixture.nativeElement.dispatchEvent(new KeyboardEvent('keyup', { key }));
+    press(false);
+    expect(t.action).toHaveBeenCalledExactlyOnceWith({ kind: 'toggle', value: true });
+  });
+
+  it('keeps native button activation but prevents Enter auto-repeat from confirming a toggle', () => {
+    const t = create('toggle');
+    const button = t.fixture.nativeElement.querySelector('button.sw') as HTMLButtonElement;
+    const press = (repeat: boolean) => {
+      // The DOM test host does not synthesize the browser default click.
+      if (button.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', repeat, cancelable: true }))) button.click();
+    };
+    press(false); press(true);
+    expect(t.action).not.toHaveBeenCalled();
+    expect(button.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab', cancelable: true }))).toBe(true);
+    press(false);
+    expect(t.action).toHaveBeenCalledExactlyOnceWith({ kind: 'toggle', value: true });
+  });
+
+  it.each(['scope', 'field', 'disabled', 'offline', 'unavailable', 'state', 'confirm'] as const)(
+    'retires the old toggle Space activation across %s', change => {
+      const t = create('toggle');
+      const button = (): HTMLButtonElement => t.fixture.nativeElement.querySelector('button.sw');
+      const input = { ...t.model, controlScope: 'roomA', controlAvailable: true,
+        widget: { ...t.model.widget, options: { confirm: change === 'confirm' } } };
+      t.update(input);
+      const old = button();
+      old.focus();
+      old.dispatchEvent(new KeyboardEvent('keydown', { key: ' ', code: 'Space', bubbles: true }));
+      if (change === 'scope') t.update({ ...input, controlScope: 'roomB' });
+      else if (change === 'field') t.update({ ...input, widget: { ...input.widget, endpointKey: 'light' },
+        field: { ...input.field, id: 2, key: 'light' } });
+      else if (change === 'state') t.update({ ...input, value: true, display: 'true' });
+      else if (change === 'confirm') t.update({ ...input, widget: { ...input.widget, options: { confirm: false } } });
+      else {
+        t.update({ ...input, disabled: change !== 'unavailable', controlAvailable: change === 'disabled' });
+        t.update(input);
+      }
+      old.dispatchEvent(new KeyboardEvent('keyup', { key: ' ', code: 'Space', bubbles: true }));
+      // jsdom does not synthesize the native Space click.
+      old.dispatchEvent(new MouseEvent('click', { detail: 0, bubbles: true }));
+      expect(t.action).not.toHaveBeenCalled();
+      expect(button()).not.toBe(old);
+      expect(t.fixture.componentInstance.armed()).toBe(false);
+      t.click();
+      expect(t.action).toHaveBeenCalledExactlyOnceWith({ kind: 'toggle', value: change !== 'state' });
+    });
+
+  it('keeps toggle focus across a same-state rename during Space and an idle State change after release', () => {
+    const t = create('toggle');
+    t.update({ ...t.model, widget: { ...t.model.widget, options: { confirm: false } } });
+    const button = t.fixture.nativeElement.querySelector('button.sw') as HTMLButtonElement;
+    button.focus();
+    const press = (type: string) => button.dispatchEvent(new KeyboardEvent(type,
+      { key: ' ', code: 'Space', bubbles: true, cancelable: true }));
+    expect(press('keydown')).toBe(true);
+    t.update({ ...t.model, widget: { ...t.model.widget, title: '新标题' } });
+    expect(button.ownerDocument.activeElement).toBe(button);
+    expect(press('keyup')).toBe(true);
+    button.click();
+    expect(t.action).toHaveBeenCalledExactlyOnceWith({ kind: 'toggle', value: true });
+    t.update({ ...t.model, value: true, display: 'true' });
+    expect(t.fixture.nativeElement.querySelector('button.sw')).toBe(button);
+    expect(button.ownerDocument.activeElement).toBe(button);
+    button.click();
+    expect(t.action).toHaveBeenNthCalledWith(2, { kind: 'toggle', value: false });
+  });
+
+  it('executes the slide keyboard shortcut only once per key press', () => {
+    const fixture = TestBed.createComponent(SlideWidgetComponent), action = vi.fn();
+    fixture.componentRef.setInput('card', card('slide')); fixture.detectChanges();
+    fixture.componentInstance.act.subscribe(action);
+    const knob = fixture.nativeElement.querySelector('.slide-knob') as HTMLElement;
+    for (const repeat of [false, true]) knob.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', repeat }));
+    expect(action).toHaveBeenCalledExactlyOnceWith({ kind: 'toggle', value: true });
+  });
+
   it.each(['tile', 'toggle'] as const)('requires fresh %s confirmation when a new State reverses the intended operation', variant => {
     const t = create(variant), original = structuredClone(t.model);
     t.click(); expect(t.fixture.componentInstance.armed()).toBe(true); expect(t.action).not.toHaveBeenCalled();
@@ -51,6 +135,32 @@ describe('QA5 confirmation ownership', () => {
     t.update({ ...t.model, disabled: false });
     t.click(); expect(t.action).not.toHaveBeenCalled();
     t.click(); expect(t.action.mock.calls).toEqual([[{ kind: 'toggle', value: true }]]);
+  });
+
+  it.each(['tile', 'toggle'] as const)('requires two fresh %s taps when only the control scope changes', variant => {
+    const t = create(variant);
+    t.update({ ...t.model, controlScope: 'device-a' });
+    t.click();
+    expect(t.fixture.componentInstance.armed()).toBe(true);
+    t.update({ ...t.model, controlScope: 'device-b' });
+    expect(t.fixture.componentInstance.armed()).toBe(false);
+    t.click();
+    expect(t.action).not.toHaveBeenCalled();
+    t.click();
+    expect(t.action).toHaveBeenCalledExactlyOnceWith({ kind: 'toggle', value: true });
+  });
+
+  it('does not arm or carry confirmation through a loss of control availability', () => {
+    const t = create();
+    t.click();
+    t.update({ ...t.model, controlAvailable: false });
+    t.click();
+    expect(t.fixture.componentInstance.armed()).toBe(false);
+    t.update({ ...t.model, controlAvailable: true });
+    t.click();
+    expect(t.action).not.toHaveBeenCalled();
+    t.click();
+    expect(t.action).toHaveBeenCalledExactlyOnceWith({ kind: 'toggle', value: true });
   });
 
   it.each(['widget', 'endpoint', 'field-id'] as const)('invalidates only the old %s confirmation on rebinding', binding => {
@@ -90,6 +200,35 @@ describe('QA5 confirmation ownership', () => {
     t.click(); expect(t.action).not.toHaveBeenCalled(); t.fixture.destroy();
     vi.advanceTimersByTime(3000); expect(t.action).not.toHaveBeenCalled();
   });
+
+  it.each([['tile', 3000], ['toggle', 3001]] as const)(
+    'requires a fresh %s confirmation at %i ms even when the timer callback is delayed', (variant, elapsed) => {
+      const t = create(variant);
+      let now = 100;
+      const clock = vi.spyOn(performance, 'now').mockImplementation(() => now);
+      const timers = vi.spyOn(globalThis, 'setTimeout');
+      try {
+        t.click();
+        const expireOld = timers.mock.calls.find(([, delay]) => delay === 3000)?.[0];
+        if (typeof expireOld !== 'function') throw new Error('Missing confirmation timer');
+        // Advance the monotonic clock only. Keep the timer queue paused.
+        now += 2000;
+        t.update({ ...t.model, widget: { ...t.model.widget, title: '新昵称' } });
+        now = 100 + elapsed;
+        expect(t.fixture.componentInstance.armed()).toBe(true);
+        t.click();
+        expect(t.action).not.toHaveBeenCalled();
+        expect(t.fixture.componentInstance.armed()).toBe(true);
+        expireOld();
+        expect(t.fixture.componentInstance.armed()).toBe(true);
+        now += 2999;
+        t.click();
+        expect(t.action).toHaveBeenCalledExactlyOnceWith({ kind: 'toggle', value: true });
+      } finally {
+        timers.mockRestore();
+        clock.mockRestore();
+      }
+    });
 
   it('keeps the slide completed-gesture confirmation path explicit rather than requiring two extra clicks', () => {
     const fixture = TestBed.createComponent(SlideWidgetComponent), action = vi.fn(), model = card('slide');

@@ -48,7 +48,7 @@ function pinnedText(path, pin, limit) {
 
 // The two selectors can be built independently. A partial pair or an
 // overlapping card must never produce a different build from the one requested.
-export function timerBuildArgs(preset, env) {
+function timerSelection(preset, env) {
   const { configuration, origin } = timerPreset(preset);
   const cloud = env.BLINKER_CLOUD_TIMER_PROFILE !== undefined || env.BLINKER_CLOUD_TIMER_SHA256 !== undefined;
   const ble = env.BLINKER_CLOUD_BLE_TIMER_PROFILE !== undefined || env.BLINKER_CLOUD_BLE_TIMER_SHA256 !== undefined;
@@ -72,6 +72,23 @@ export function timerBuildArgs(preset, env) {
     cloudPhoneTimerProfile(text, origin, snapshots);
     flags.push('--define=BLINKER_CLOUD_BLE_TIMER=' + JSON.stringify(text));
   }
+  return { configuration, flags };
+}
+
+// The WebView80 opt-in always requires BLE. A separate snapshot is optional
+// and goes through the same origin and overlap checks as the standalone tool.
+export function cloudBleTimerDefines(env) {
+  try {
+    check(env.BLINKER_CLOUD_BLE_TIMER_PROFILE !== undefined);
+    return timerSelection('cloud-phone-qa', env).flags;
+  } catch {
+    // Filesystem errors can contain the operator's absolute profile path.
+    throw Error('Invalid WebView80 BLE timer profile');
+  }
+}
+
+export function timerBuildArgs(preset, env) {
+  const { configuration, flags } = timerSelection(preset, env);
   const output = 'dist/task-snapshot-qa/' + preset + '-' + randomUUID();
   return { output, args: [join(root, 'node_modules/@angular/cli/bin/ng.js'), 'build', 'app',
     '--configuration=' + configuration, '--output-path=' + output, '--delete-output-path=false',

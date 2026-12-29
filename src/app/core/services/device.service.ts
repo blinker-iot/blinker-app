@@ -16,6 +16,9 @@ import {
   deviceName2id
 } from '../functions/func';
 import { DataService } from './data.service';
+import { getAuthSessionBinding, isAuthSessionScopeCurrent } from './auth-session-scope';
+import { recentImageOnlyConfigs, rememberCatalogImage } from '../device-v2/device-catalog-cache';
+import { wiFiProvCloudBoundary } from '../device-v2/provisioning/wifiprov-cloud-boundary';
 import {
   DeviceUiEvent,
   DeviceUiPort,
@@ -27,7 +30,7 @@ import { BlinkerBroker } from '../model/broker.model';
 import { PermissionService } from './permission.service';
 import { Subscription, Subject, timeout } from 'rxjs';
 import { DebugService } from 'src/app/debug/debug.service';
-import { BlinkerDevice } from '../model/device.model';
+import { BlinkerDevice, DEFAULT_INVENTORY_IMAGE } from '../model/device.model';
 import { NativeService } from './native.service';
 import { NoticeService } from './notice.service';
 import { ToastService } from './toast.service';
@@ -50,6 +53,11 @@ export class DeviceService {
 
   private readonly switchWaiting = new DeviceSwitchWaiting();
   private readonly v2Bindings = new Map<string, V2DeviceBinding>();
+  // The directory reuses config objects for unchanged cards, even when it
+  // replaces their wrappers. A removal or account switch breaks that identity.
+  private readonly configLoads = new WeakMap<BlinkerDevice['config'], {
+    epoch: number; imageSaved: boolean; configEdited: boolean; pendingShare?: BlinkerDevice;
+  }>();
 
   get uuid() {
     return this.dataService.auth.uuid
@@ -118,9 +126,16 @@ export class DeviceService {
         // console.log('启动加载');
         this.connectMqttBrokers();
         this.searchLocalDevice();
-        void this.restoreDeviceConfigs();
       }
     })
+    // initCompleted can be the cached (even empty) directory. Wait for the
+    // actual account inventory, including cards first seen on later refreshes.
+    this.dataService.deviceDataLoader.subscribe(loaded => {
+      if (loaded) void this.restoreDeviceConfigs();
+    });
+    this.dataService.authCommitCompleted.subscribe(() => {
+      if (this.dataService.deviceDataLoader.value) void this.restoreDeviceConfigs();
+    });
     this.dataService.authDataExpire.subscribe(state => {
       if (state) {
         this.clearV2Bindings();
@@ -761,9 +776,20 @@ export class DeviceService {
     if (device.config.mode === 'bbp2'
       && Object.keys(deviceConfig).length > 0
       && Object.keys(deviceConfig).every(key => ['component', 'panelMode', 'customPanel', 'layouter', 'customName', 'hiddenEndpointKeys', 'image'].includes(key))) {
-      return this.http.patch<{ status: number }>(API.DEVICE_V2.UI_CONFIG(device.deviceName), deviceConfig)
+      const image = deviceConfig.image;
+      const session = !device.config.isShared ? this.inventorySession() : undefined;
+      return this.http.patch<{ status: number; data?: unknown }>(API.DEVICE_V2.UI_CONFIG(device.deviceName), deviceConfig)
         .pipe(timeout({ first: 8000 }))
-        .toPromise().then(response => response?.status === 200).catch(() => false);
+        .toPromise().then(response => {
+          if (response?.status !== 200) return false;
+          if (session && this.currentCard(device, session)) {
+            const load = this.configLoads.get(device.config);
+            if (load && image !== undefined) load.imageSaved = true;
+            if (load && Object.keys(deviceConfig).some(key => key !== 'image')) load.configEdited = true;
+            rememberCatalogImage(session.scope, device.deviceName, device.deviceType, image, response.data);
+          }
+          return true;
+        }).catch(() => false);
     }
     if (device.config.mode === 'bbp2') return Promise.resolve(false);
     return this.http
@@ -787,20 +813,22 @@ export class DeviceService {
       .catch(this.handleError);
   }
 
-  loadDeviceConfig(device) {
+  loadDeviceConfig(device, current = () => true) {
     if (cloudConsole(device) && device.config.isShared) {
       const epoch = this.dataService.sessionEpoch;
       return this.consoles.get(device.deviceName).then(record => {
         // A later inventory may reuse this config but revoke its edit rights.
         // Only the exact card that started the lookup may apply its receipt.
-        if (epoch !== this.dataService.sessionEpoch || this.deviceDataDict[device.deviceName] !== device) return undefined;
+        if (!current() || epoch !== this.dataService.sessionEpoch || this.deviceDataDict[device.deviceName] !== device) return undefined;
         installConsole(device, record);
         return { ...record.uiConfig, component: 'DeviceV2' };
       }).catch(() => undefined);
     }
     if (device.config.mode === 'bbp2') {
-      return this.http.get<{ data: Record<string, unknown> }>(API.DEVICE_V2.UI_CONFIG(device.deviceName))
-        .toPromise().then(response => response?.data).catch(() => undefined);
+      return this.http.get<{ status?: number; data: Record<string, unknown> }>(API.DEVICE_V2.UI_CONFIG(device.deviceName))
+        .pipe(timeout({ first: 8000 }))
+        .toPromise().then(response => response?.status === undefined || response.status === 200
+          ? response?.data : undefined).catch(() => undefined);
     }
     return this.http.get(API.DEVICE.LOAD_CONFIG, {
       params: {
@@ -908,7 +936,32 @@ export class DeviceService {
     return String(device.id || device.deviceName || '').trim();
   }
 
+  private inventorySession() {
+    const data = this.dataService;
+    const auth = data.auth;
+    if (!auth?.uuid || !data.isAuthCommitted || data.user.id !== auth.uuid ||
+      data.ownedDeviceCount === null || wiFiProvCloudBoundary.blocked) return;
+    const binding = getAuthSessionBinding(auth);
+    try {
+      if (!binding?.isCurrent() || !isAuthSessionScopeCurrent(binding.scope)) return;
+      return { epoch: data.sessionEpoch, region: binding.scope.region,
+        scope: { authority: binding.scope.authority, accountId: auth.uuid } };
+    } catch { return; }
+  }
+
+  private currentCard(device: BlinkerDevice, session: NonNullable<ReturnType<DeviceService['inventorySession']>>): boolean {
+    const now = this.inventorySession();
+    const card = this.deviceDataDict[device.deviceName];
+    return !!card && !!now && now.epoch === session.epoch && now.region === session.region &&
+      now.scope.authority === session.scope.authority && now.scope.accountId === session.scope.accountId &&
+      card.config === device.config && card.deviceType === device.deviceType &&
+      !card.config.disabled && !card.config.isPreview && (!card.config.isShared || card === device);
+  }
+
   private async restoreDeviceConfigs(): Promise<void> {
+    const session = this.inventorySession();
+    if (!session) return;
+    const recent = recentImageOnlyConfigs(session.scope);
     const deviceNames = Array.isArray(this.deviceDataList)
       ? [...this.deviceDataList]
       : [];
@@ -918,9 +971,25 @@ export class DeviceService {
           | BlinkerDevice
           | undefined;
         if (!device || device.config.isPreview) return;
-
-        const config = await this.loadDeviceConfig(device);
-        if (!this.isRecord(config) || (device.config.isShared && this.deviceDataDict[deviceName] !== device)) return;
+        if (device.config.disabled) {
+          this.configLoads.delete(device.config);
+          return;
+        }
+        const prior = this.configLoads.get(device.config);
+        if (prior?.epoch === session.epoch && (!prior.pendingShare || prior.pendingShare === device)) return;
+        const icon = recent.get(deviceName);
+        if (icon && cloudConsole(device) && device.config.isShared === false &&
+          icon.type === device.deviceType && icon.image === device.config.image) return;
+        const load = { epoch: session.epoch, imageSaved: false, configEdited: false,
+          pendingShare: device.config.isShared ? device : undefined };
+        this.configLoads.set(device.config, load);
+        const current = () => this.configLoads.get(device.config) === load && this.currentCard(device, session);
+        const config = await this.loadDeviceConfig(device, current);
+        if (!this.isRecord(config) || !current()) {
+          if (this.configLoads.get(device.config) === load) this.configLoads.delete(device.config);
+          return;
+        }
+        load.pendingShare = undefined;
 
         const previousComponent = device.config.component;
         const transportConfig = {
@@ -930,7 +999,18 @@ export class DeviceService {
           isShared: device.config.isShared,
           isPreview: device.config.isPreview,
         };
+        const previousImage = device.config.image;
         Object.assign(device.config, config, transportConfig);
+        if (!device.config.isShared && device.config.mode === 'bbp2') {
+          // A confirmed icon edit may have overtaken this initial GET.
+          if (load.imageSaved) device.config.image = previousImage;
+          else {
+            device.config.image = typeof config['image'] === 'string' && config['image']
+              ? config['image'] : DEFAULT_INVENTORY_IMAGE;
+            rememberCatalogImage(session.scope, deviceName, device.deviceType, device.config.image,
+              load.configEdited ? undefined : config);
+          }
+        }
         const componentChanged =
           previousComponent !== device.config.component;
         this.notifyDeviceUpdate(

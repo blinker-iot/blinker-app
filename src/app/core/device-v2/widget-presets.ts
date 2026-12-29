@@ -41,15 +41,6 @@ export function presetMatchesField(preset: WidgetPreset, field: DeviceUiEndpoint
   if (preset.type === 'slider') {
     if (!bounded) return false;
 
-    if (preset.variant === 'levels') {
-      const step = field.step ?? 1;
-      const intervals = (field.maximum! - field.minimum!) / step;
-
-      // The levels widget displays at most twelve values, including off.
-      return Number.isInteger(step) && step > 0 && Number.isInteger(field.minimum)
-        && Number.isInteger(intervals) && intervals >= 1 && intervals < 12;
-    }
-
     if (preset.variant === 'timer') {
       return field.minimum === 0 && ['s', 'sec', 'second', 'seconds', '秒'].includes(field.unit?.trim().toLowerCase() ?? '');
     }

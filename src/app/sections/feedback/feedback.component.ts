@@ -2,12 +2,15 @@ import {
   ChangeDetectionStrategy,
   ChangeDetectorRef,
   Component,
+  ElementRef,
   inject,
   NgZone,
   OnDestroy,
   OnInit,
+  ViewChild,
 } from '@angular/core';
 import { FormsModule } from '@angular/forms';
+import { Subscription } from 'rxjs';
 
 import {
   IonBackButton,
@@ -32,6 +35,7 @@ import type { FeedbackDiagnosticSnapshot } from './feedback-diagnostics';
 import { SNAPSHOT_BUDGET_MS, previewWithDisplay, readFeedbackSupport, type DisplayReading } from './feedback-display';
 import { latestGeneration } from './feedback-generation';
 import { DataService } from 'src/app/core/services/data.service';
+import { emailSuggestions } from '../login/email-suggestions';
 type FeedbackTypeId = 'device' | 'account' | 'feature' | 'other';
 
 interface FeedbackTypeOption {
@@ -48,6 +52,7 @@ interface FeedbackDraft {
   title: string;
   content: string;
   email: string;
+  contactCleared?: boolean;
   includeDiagnostics?: boolean;
   diagnosticsSnapshot?: FeedbackDiagnosticSnapshot | null;
   submissionRecorded?: boolean;
@@ -64,6 +69,12 @@ interface FeedbackSubmission {
   pages: Set<FeedbackPage>;
 }
 const pendingSubmissions = new WeakMap<DataService, FeedbackSubmission>();
+
+function contactPhone(value: string): string {
+  const number = value.replace(/[\s()-]/g, '');
+  return /^(?:(?:86)?1[3-9]\d{9}|\+[1-9]\d{6,14})$/.test(number) ? number : '';
+}
+
 const DRAFT_CHANGED = '反馈未发送，本机已有更新的草稿。请先复制当前文字，再重新打开反馈页核对。';
 const DRAFT_UNAVAILABLE = '反馈未发送，无法确认草稿已保存。请先复制当前文字，检查本机存储权限或释放空间后重试。';
 
@@ -128,7 +139,19 @@ export class FeedbackPage implements OnInit, OnDestroy {
   feedbackType: FeedbackTypeId = 'device';
   title = '';
   content = '';
-  email = '';
+  // The existing Gateway and draft field is named email for either contact type.
+  // Undefined follows the profile. An explicit empty string opts out.
+  private enteredContact?: string;
+  private accountContact = '';
+  private readonly profileChanges = new Subscription();
+  get email(): string { return this.enteredContact ?? this.accountContact; }
+  set email(value: string) { this.enteredContact = value; }
+  emailOptions: string[] = [];
+  activeEmailOption = -1;
+  private composingContact = false;
+  private contactFocused = false;
+  @ViewChild('contact') private contactInput?: ElementRef<HTMLInputElement>;
+  @ViewChild('emailMenu') private emailMenu?: ElementRef<HTMLElement>;
   includeDiagnostics = true;
   diagnosticsSnapshot: FeedbackDiagnosticSnapshot | null = null;
   // Keep fallback measurements out of saved drafts and the feedback body.
@@ -188,6 +211,10 @@ export class FeedbackPage implements OnInit, OnDestroy {
     this.recordAction('FEEDBACK_OPENED');
     const pending = this.activeSubmission();
     this.loadDraft(pending);
+    if (this.ownerId) {
+      this.profileChanges.add(this.dataService.userDataLoader?.subscribe(() => this.fillContact()));
+      this.profileChanges.add(this.dataService.authCommitCompleted?.subscribe(() => this.fillContact()));
+    }
     if (pending && pending.draft === this.storedDraft) {
       pending.pages.add(this);
       this.isSubmitting = true;
@@ -199,6 +226,7 @@ export class FeedbackPage implements OnInit, OnDestroy {
 
   ngOnDestroy(): void {
     this.destroyed = true;
+    this.profileChanges.unsubscribe();
     this.capabilityCheck?.abort();
     if (!this.isDone && !this.isSubmitting) {
       this.saveDraft();
@@ -218,8 +246,94 @@ export class FeedbackPage implements OnInit, OnDestroy {
     this.saveDraft();
   }
 
+  private fillContact(): void {
+    if (this.destroyed || this.formLocked || this.isDone || this.composingContact ||
+        this.enteredContact !== undefined || !this.ownerId || !this.isCurrentSession()) return;
+    const user = this.dataService.user;
+    let value = '';
+    if (this.dataService.isAuthCommitted && user?.id === this.ownerId) {
+      const email = typeof user.email === 'string' ? user.email.trim() : '';
+      value = !user.emailIsVirtual && !/[*•…]/.test(email) && this.isValidEmail(email)
+        ? email : contactPhone(typeof user.phone === 'string' ? user.phone : '');
+    }
+    if (value !== this.accountContact) {
+      this.accountContact = value;
+      this.changes.markForCheck();
+    }
+  }
+
+  changeContact(value: string): void {
+    if (this.destroyed || this.formLocked || !this.isCurrentSession()) return;
+    this.email = value.trim();
+    this.onFormChange();
+    this.suggestEmail();
+  }
+
+  focusContact(): void {
+    this.contactFocused = true;
+    this.suggestEmail();
+  }
+
+  blurContact(): void {
+    this.contactFocused = false;
+    this.closeEmailMenu();
+  }
+
+  private suggestEmail(): void {
+    this.activeEmailOption = -1;
+    this.emailOptions = !this.contactFocused || this.composingContact || this.formLocked || !this.isCurrentSession() ||
+      !this.enteredContact || /^[+\d\s().-]+$/.test(this.email) ? []
+      : emailSuggestions(this.email).filter(option => option.length <= 320);
+    if (this.emailMenu) this.emailMenu.nativeElement.scrollTop = 0;
+  }
+
+  private closeEmailMenu(): void {
+    this.activeEmailOption = -1;
+    this.emailOptions = [];
+  }
+
+  startContactComposition(): void {
+    this.closeEmailMenu();
+    this.composingContact = true;
+  }
+
+  endContactComposition(value: string): void {
+    if (!this.composingContact) return;
+    this.composingContact = false;
+    if (value.trim() !== this.email) this.changeContact(value);
+    else this.suggestEmail();
+  }
+
+  selectEmail(option: string): void {
+    if (!this.emailOptions.includes(option)) return;
+    this.changeContact(option);
+    this.closeEmailMenu();
+  }
+
+  onContactKey(event: KeyboardEvent): void {
+    const count = this.emailOptions.length;
+    if (!count || event.isComposing || this.formLocked) return;
+    if (event.key === 'Enter' || event.key === 'Escape') {
+      event.preventDefault();
+      if (event.key === 'Enter' && this.activeEmailOption >= 0) this.selectEmail(this.emailOptions[this.activeEmailOption]);
+      else this.closeEmailMenu();
+    } else if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+      event.preventDefault();
+      const next = this.activeEmailOption + (event.key === 'ArrowDown' ? 1 : -1);
+      this.activeEmailOption = next < 0 ? count - 1 : next % count;
+      this.emailMenu?.nativeElement.children[this.activeEmailOption]?.scrollIntoView?.({ block: 'nearest' });
+    }
+  }
+
   async submit(): Promise<void> {
     if (this.destroyed || !this.isCurrentSession() || this.formLocked) return;
+    // A WebView can blur before Forms commits the IME edit. Never send the
+    // previous contact, or queue a submit for the eventual compositionend.
+    const field = this.contactInput?.nativeElement;
+    if (this.composingContact || (field && field.value.trim() !== this.email.trim())) {
+      this.errorMessage = '请先完成邮箱或手机号输入，再提交反馈';
+      return;
+    }
     // Never queue a form/keyboard submission for a snapshot the user has
     // not seen yet. Opting out still permits immediate text-only feedback.
     if (this.includeDiagnostics && this.diagnosticsLoading) return;
@@ -229,7 +343,8 @@ export class FeedbackPage implements OnInit, OnDestroy {
     }
     const title = this.title.trim();
     const content = this.content.trim();
-    const email = this.email.trim();
+    const contact = this.email.trim();
+    const email = this.isValidEmail(contact) ? contact : contactPhone(contact);
 
     if (!title) {
       this.errorMessage = '请填写反馈标题';
@@ -243,11 +358,12 @@ export class FeedbackPage implements OnInit, OnDestroy {
       this.errorMessage = '问题描述至少需要 10 个字';
       return;
     }
-    if (email && !this.isValidEmail(email)) {
-      this.errorMessage = '请输入有效的邮箱地址';
+    if (contact && !email) {
+      this.errorMessage = '请输入有效的邮箱或手机号';
       return;
     }
 
+    this.closeEmailMenu();
     this.isSubmitting = true;
     this.errorMessage = '';
 
@@ -468,10 +584,11 @@ export class FeedbackPage implements OnInit, OnDestroy {
   writeNewFeedback(): void {
     if (this.isSubmitting || (!this.submissionRecorded && !this.submissionUnknown) || !this.isCurrentSession() || this.destroyed) return;
     this.clearDraft();
-    this.title = ''; this.content = ''; this.email = ''; this.feedbackType = 'device';
+    this.title = ''; this.content = ''; this.enteredContact = undefined; this.feedbackType = 'device';
     this.submissionRecorded = false; this.submissionStatus = undefined; this.diagnosticsReceipt = undefined;
     this.submissionUnknown = false;
     this.errorMessage = ''; this.isDone = false; this.includeDiagnostics = true;
+    this.fillContact();
     this.diagnosticsSnapshot = null; this.diagnosticsPreview = ''; this.submittedDiagnosticsPreview = ''; this.diagnosticsNotice = '';
     this.saveDraft();
     void this.refreshDiagnostics();
@@ -482,7 +599,7 @@ export class FeedbackPage implements OnInit, OnDestroy {
   }
 
   private isValidEmail(email: string): boolean {
-    return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email);
+    return email.length <= 320 && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email);
   }
 
   private loadDraft(pending?: FeedbackSubmission): void {
@@ -511,7 +628,10 @@ export class FeedbackPage implements OnInit, OnDestroy {
       }
       this.title = typeof draft.title === 'string' ? draft.title : '';
       this.content = typeof draft.content === 'string' ? draft.content : '';
-      this.email = typeof draft.email === 'string' ? draft.email : '';
+      const contact = typeof draft.email === 'string' ? draft.email : '';
+      if (contact || draft.contactCleared === true || draft.submissionRecorded === true || draft.submissionUnknown === true) {
+        this.enteredContact = contact;
+      }
       this.includeDiagnostics = draft.includeDiagnostics !== false;
       this.submissionRecorded = draft.submissionRecorded === true;
       if (this.submissionRecorded) {
@@ -539,7 +659,7 @@ export class FeedbackPage implements OnInit, OnDestroy {
   // events into a future report, including empty drafts saved by older builds.
   private keepDraftSnapshot(submissionUnknown: boolean): boolean {
     return this.includeDiagnostics && (this.submissionRecorded || submissionUnknown
-      || !!(this.title.trim() || this.content.trim() || this.email.trim()));
+      || !!(this.title.trim() || this.content.trim() || this.enteredContact?.trim()));
   }
 
   private serializeDraft(submissionUnknown = this.submissionUnknown): string {
@@ -548,7 +668,9 @@ export class FeedbackPage implements OnInit, OnDestroy {
       feedbackType: this.feedbackType,
       title: this.title,
       content: this.content,
-      email: this.email,
+      // Opening a blank form must not persist profile data or retain an old preview.
+      email: submissionUnknown || this.submissionRecorded ? this.email : this.enteredContact ?? '',
+      contactCleared: this.ownerId && this.enteredContact === '' ? true : undefined,
       includeDiagnostics: this.includeDiagnostics,
       diagnosticsSnapshot: this.keepDraftSnapshot(submissionUnknown) ? this.diagnosticsSnapshot : null,
       submissionRecorded: this.submissionRecorded,
@@ -586,7 +708,7 @@ export class FeedbackPage implements OnInit, OnDestroy {
     if (!this.isCurrentSession()) return DRAFT_CHANGED;
     // Merely opening, refreshing diagnostics or closing must not erase an
     // unscoped pre-upgrade draft or a different account's remaining draft.
-    if (this.unrecognizedDraft && (submitting || (!this.title.trim() && !this.content.trim() && !this.email.trim()))) {
+    if (this.unrecognizedDraft && (submitting || (!this.title.trim() && !this.content.trim() && !this.enteredContact?.trim()))) {
       return DRAFT_CHANGED;
     }
     try {

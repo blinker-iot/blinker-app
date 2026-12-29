@@ -1025,6 +1025,34 @@ describe('DataService', () => {
     expect(cold.getDevice('owned')?.data).toMatchObject({ enable: false, cloudReachable: null });
   });
 
+  it('retires only the confirmed owner row across cold restore and leaves shared and other-account cards intact', async () => {
+    vi.spyOn(Capacitor, 'isNativePlatform').mockReturnValue(true);
+    vi.mocked(SecureStorage.get).mockResolvedValue(auth);
+    await service.init();
+    const other = { ...scope(), accountId: 'user-b' };
+    const wifi = { ...item.device, logicalDeviceId: 'wifi', deviceType: 'wifi', state: 'active' };
+    const ble = { ...wifi, logicalDeviceId: 'ble', deviceType: 'ble', cloudEnabled: false };
+    saveDeviceCatalog(other, [{ device: wifi, state: 'active', shared: false, access: null }]);
+    service.loadGatewayData({ id: 'user-a' } as any, [wifi, ble] as any,
+      [{ ...item.device, share: { ...item.access, state: 'active' } } as any]);
+    const shared = service.getDevice('ble_one');
+    service.forgetOwnedDevice('wifi');
+    service.forgetOwnedDevice('wifi');
+    service.forgetOwnedDevice('ble_one');
+    expect(service.ownedDeviceCount).toBe(1);
+    expect(service.getDevice('ble_one')).toBe(shared);
+    expect(loadDeviceCatalog(other)?.[0].device.logicalDeviceId).toBe('wifi');
+
+    const cold = new DataService();
+    await cold.init();
+    expect(cold.device.list).toEqual(['ble', 'ble_one']);
+    expect(cold.getDevice('wifi')).toBeUndefined();
+    expect(cold.getDevice('ble_one')?.config.isShared).toBe(true);
+    cold.forgetOwnedDevice('ble');
+    expect(cold.ownedDeviceCount).toBeNull();
+    expect(loadDeviceCatalog(scope())?.map(row => row.device.logicalDeviceId)).toEqual(['ble_one']);
+  });
+
   it('cannot write a removed grant back to disk when a subscriber removes it during refresh', async () => {
     await service.setAuthData(auth);
     const removed = vi.spyOn(service, 'removeReceivedShareCard');
@@ -1109,6 +1137,65 @@ describe('DataService', () => {
     expect(restarted.getDevice('device_a').config.customName).toBe('客厅灯');
     await service.setAuthData({ ...auth, uuid: 'user-b' });
     expect(service.getDevice('device_a')).toBeUndefined();
+  });
+
+  it('refreshes a shared card name without replacing live State or restoring command rights', async () => {
+    await service.setAuthData(auth);
+    const id = item.device.logicalDeviceId;
+    const shared = (name: string, revision: number, shareId = item.access.shareId, createdAt = 10) => ({
+      ...item.device, name, tenantId: 'tenant', cloudReachable: false, cloudLastSeenAt: 10,
+      displayMetadata: { logicalDeviceId: id, name, revision, capabilities: [] },
+      share: { shareId, role: 'operator' as const, state: 'active' as const, version: 1, createdAt,
+        commandEndpointKeys: ['power'] },
+    });
+    service.loadGatewayData({ id: auth.uuid } as any, [], [shared('Old', 1)] as any);
+    const card = service.getDevice(id)!;
+    card.data.canCommand = false;
+    service.updateDeviceV2Presence(id, true, 50);
+    const changed = vi.fn();
+    const reloaded = vi.spyOn(service.deviceDataLoader, 'next');
+    const sub = card.subject.subscribe(changed);
+    try {
+      const renamed = shared('New', 2);
+      service.updateReceivedShareCards([renamed] as any);
+      expect(service.getDevice(id)).toBe(card);
+      expect(card.config.customName).toBe('New');
+      expect(card.data).toMatchObject({ canCommand: false, cloudReachable: true, cloudLastSeenAt: 50 });
+      expect(changed).toHaveBeenCalledExactlyOnceWith({ displayMetadata: renamed.displayMetadata });
+      service.updateReceivedShareCards([shared('Older', 1)] as any);
+      service.updateReceivedShareCards([shared('Conflict', 2)] as any);
+      service.updateReceivedShareCards([shared('Retired', 8, 'old-share', 5)] as any);
+      service.updateReceivedShareCards([], [shared('Unconfirmed', 9)] as any);
+      expect(changed).toHaveBeenCalledOnce();
+      expect(reloaded).not.toHaveBeenCalled();
+      expect(card.displayMetadata).toEqual(renamed.displayMetadata);
+      expect(loadDeviceCatalog(scope())?.[0].device.name).toBe('New');
+      const cold = new DataService();
+      await cold.setAuthData(auth);
+      expect(cold.getDevice(id)?.config.customName).toBe('New');
+      expect(cold.getDevice(id)?.data.canCommand).toBe(false);
+    } finally { sub.unsubscribe(); reloaded.mockRestore(); }
+  });
+
+  it('keeps the displayed shared name on cold restore when only the older received directory arrives', async () => {
+    await service.setAuthData(auth);
+    const id = item.device.logicalDeviceId;
+    const shared = (name: string, revision: number, shareId = item.access.shareId) => ({
+      ...item.device, name, displayMetadata: { logicalDeviceId: id, name, revision, capabilities: [] },
+      share: { ...item.access, shareId, state: 'active', version: 1, createdAt: 1 },
+    });
+    const owned = { ...item.device, logicalDeviceId: 'owned', state: 'active' };
+    service.loadGatewayData({ id: auth.uuid } as any, [owned] as any, [shared('New', 2)] as any);
+    // The owner GET failed, but a stale share GET finished for the same grant.
+    service.reconcileExistingShares([shared('Old', 1)] as any);
+    expect(service.getDevice(id)?.config.customName).toBe('New');
+    const cold = new DataService();
+    await cold.setAuthData(auth);
+    expect(cold.device.list).toEqual(['owned', id]);
+    expect(cold.getDevice(id)?.displayMetadata).toMatchObject({ name: 'New', revision: 2 });
+    expect(cold.getDevice(id)?.config.customName).toBe('New');
+    service.reconcileExistingShares([shared('Replacement', 1, 'grant-2')] as any);
+    expect(loadDeviceCatalog(scope())?.find(row => row.shared)?.device.name).toBe('Replacement');
   });
 
   it('only announces a committed current login and refresh, never a superseded storage completion', async () => {
@@ -1736,6 +1823,7 @@ describe('DataService', () => {
       list: [deviceId],
       dict: {
         [deviceId]: {
+          deviceType: 'diy',
           config: { customName: 'Previous name' },
           data: { humidity: 45, state: 'offline' },
           storage,
@@ -1839,6 +1927,27 @@ describe('DataService', () => {
       uuid: 'user-1',
       token: 'access',
     });
+  });
+
+  it('retires the old reading, artwork and bindings when an owned logical ID changes device type', async () => {
+    await service.setAuthData(auth);
+    const user = { id: auth.uuid } as any;
+    const owner = { ...item.device, state: 'active', credentialVersion: 1, locator: null,
+      tenantId: 'tenant-1', createdAt: 1, updatedAt: 2 };
+    service.loadGatewayData(user, [owner]);
+    const original = service.getDevice(owner.logicalDeviceId)!;
+    original.data.humidity = 45;
+    original.config.image = 'development-boards/ai-vox.webp';
+    original.storage.cached = true;
+
+    service.loadGatewayData(user, [{ ...owner, deviceType: 'diy' }]);
+    const next = service.getDevice(owner.logicalDeviceId)!;
+    expect(next.deviceType).toBe('diy');
+    expect(next.data.humidity).toBeUndefined();
+    expect(next.config.image).toBe('diyarduino.png');
+    expect(next.config).not.toBe(original.config);
+    expect(next.storage).not.toBe(original.storage);
+    expect(next.subject).not.toBe(original.subject);
   });
 
   it('falls back to the full email when the nickname is blank', () => {

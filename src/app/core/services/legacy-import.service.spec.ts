@@ -84,6 +84,40 @@ describe('legacy source inventory', () => {
     return { ...h, key, raw };
   };
 
+  it.each([13, 100])('keeps a confirmed pending edit beyond the first twelve of %i across reload and cold outage', async count => {
+    const rows = Array.from({ length: count }, (_, i) => ({
+      ...garden, sourceId: (i + 1).toString(16).padStart(24, '0'),
+    }));
+    const last = rows[count - 1];
+    const { get, data, service } = harness(vi.fn().mockReturnValueOnce(page(rows)));
+    await service.load();
+    get.mockReturnValueOnce(of({ status: 200, data: last }));
+    await service.detail(last, true);
+    const key = originalPendingDraftKey(originalDraftKey(last, data.auth)!);
+    const raw = storeOriginalDraft(key, { dashboard: [], config: {} }, [{ index: -1,
+      widget: { type: 'tex', key: 'temp', t0: '尾部花园温度', x: 0, y: 0, cols: 4, rows: 1, lstyle: 0 } }]);
+    expect(service.cachedLayout(last)?.pendingCanvasPreview).toBe(true);
+    get.mockReturnValueOnce(page(rows));
+    expect(await service.load()).toEqual(rows);
+    expect(service.records.value.map(row => row.sourceId)).toEqual(rows.map(row => row.sourceId));
+    const cold = harness(vi.fn().mockImplementation(offline));
+    await expect(cold.service.load()).rejects.toMatchObject({ httpStatus: 503 });
+    expect(cold.service.records.value).toHaveLength(12);
+    expect(cold.service.records.value.filter(row => row.sourceId === last.sourceId)).toHaveLength(1);
+    const preview = await cold.service.detail(last, true);
+    expect(preview).toMatchObject({ previewOnly: true, pendingCanvasPreview: true, snapshot: { disabled: true } });
+    expect(readOriginalDocument(preview.snapshot.layout)?.dashboard[0]['t0']).toBe('尾部花园温度');
+    expect(canUseLegacySource(preview, 'key')).toBe(false);
+    expect(canUseLegacySource(preview, 'ble')).toBe(false);
+    await expect(cold.service.detail(last)).rejects.toMatchObject({ httpStatus: 503 });
+    expect(localStorage.getItem(previewKey(data.auth, API.ACCOUNT.LEGACY_IMPORTS)! + 'cards:1')).not.toContain('尾部花园温度');
+    expect(localStorage.getItem(key)).toBe(raw);
+    cold.get.mockReturnValueOnce(page(rows.slice(0, -1)));
+    await cold.service.load();
+    expect(cold.service.cachedLayout(last)).toBeUndefined();
+    expect(localStorage.getItem(key)).toBe(raw);
+  });
+
   it('reopens a saved pending blank canvas offline only for display and never copies the draft to the directory', async () => {
     const { get, service, data, key, raw } = await saveGarden();
     get.mockReturnValueOnce(page([{ ...garden, snapshot: { ...garden.snapshot, displayName: '新花园' } }]));
@@ -214,6 +248,27 @@ describe('legacy source inventory', () => {
     expect(restored.filter(row => row.snapshot.layout?.format === 'none').map(row => row.sourceId)).toEqual([rows[0].sourceId]);
   });
 
+  it('distinguishes a home list with twelve previews from a complete directory for all 100 themes', async () => {
+    const rows = Array.from({ length: 100 }, (_, i) => ({
+      ...summary, logicalDeviceId: null, sourceId: (i + 1).toString(16).padStart(24, '0'),
+    }));
+    const { service, get } = harness(vi.fn().mockReturnValueOnce(page(rows)));
+    await service.load();
+    expect(service.directoryIncomplete).toBe(false);
+    for (const row of rows.slice(0, 12)) {
+      get.mockReturnValueOnce(of({ status: 200, data: { ...row, snapshot: full.snapshot } }));
+      await service.detail(row, true);
+    }
+    get.mockReturnValueOnce(offline());
+    await expect(service.load()).rejects.toMatchObject({ httpStatus: 503 });
+    expect(service.records.value).toHaveLength(100);
+    expect(service.records.value.filter(row => !row.previewOnly)).toHaveLength(88);
+    expect(service.directoryIncomplete).toBe(true);
+    get.mockReturnValueOnce(page(rows));
+    expect(await service.load()).toEqual(rows);
+    expect(service.directoryIncomplete).toBe(false);
+  });
+
   it('ignores an interrupted page and rebuilds the display allowlist on local reads', async () => {
     const { service, get, data } = harness(vi.fn().mockReturnValueOnce(page([source])).mockImplementation(offline));
     await service.load();
@@ -305,6 +360,58 @@ describe('legacy source inventory', () => {
       subA.unsubscribe();
       subB.unsubscribe();
     }
+  });
+
+  it('uses a current directory page for a title only and drops it when the account changes', async () => {
+    const first = new Subject<unknown>(), tail = new Subject<unknown>();
+    const { service, data, get } = harness(vi.fn().mockReturnValueOnce(first).mockReturnValueOnce(tail));
+    const directory = service.load();
+    const opening = vi.fn(), update = vi.fn(), other = vi.fn();
+    const sub = service.linkedLayout('device_a', opening).subscribe(update);
+    const unknown = service.linkedLayout('device_unknown', other).subscribe();
+    try {
+      expect(opening).not.toHaveBeenCalled();
+      first.next({ status: 200, data: { items: [full], nextCursor: 'more' } });
+      await vi.waitFor(() => expect(get).toHaveBeenCalledTimes(2));
+      expect(opening).toHaveBeenCalledExactlyOnceWith({
+        sourceId: source.sourceId, sourceCollection: 'devices', logicalDeviceId: 'device_a',
+        previewOnly: true, snapshot: { displayName: 'Lamp', disabled: true },
+      });
+      expect(other).not.toHaveBeenCalled();
+      expect(update.mock.calls.every(([value]) => value === undefined)).toBe(true);
+      expect(service.records.value).toEqual([]);
+      update.mockClear();
+      data.auth.uuid = 'different-owner';
+      data.sessionEpoch++;
+      data.authDataChanged.next();
+      expect(update).toHaveBeenLastCalledWith(undefined);
+      tail.next({ status: 200, data: { items: [], nextCursor: null } });
+      await expect(directory).rejects.toThrow();
+      expect(get).toHaveBeenCalledTimes(2);
+      expect(opening).toHaveBeenCalledTimes(1);
+    } finally { sub.unsubscribe(); unknown.unsubscribe(); }
+  });
+
+  it('withdraws the title on denial before the next directory page and never resurrects it', async () => {
+    const tail = new Subject<unknown>();
+    const { service, get } = harness(vi.fn()
+      .mockReturnValueOnce(of({ status: 200, data: { items: [summary], nextCursor: 'more' } }))
+      .mockReturnValueOnce(tail)
+      .mockReturnValueOnce(throwError(() => new HttpErrorResponse({ status: 403 }))));
+    const directory = service.load();
+    await vi.waitFor(() => expect(get).toHaveBeenCalledTimes(2));
+    const opening = vi.fn(), update = vi.fn();
+    const sub = service.linkedLayout('device_a', opening).subscribe(update);
+    try {
+      expect(opening).toHaveBeenCalledTimes(1);
+      expect(update).not.toHaveBeenCalled();
+      await expect(service.detail(source)).rejects.toMatchObject({ status: 403 });
+      expect(update).toHaveBeenLastCalledWith(undefined);
+      tail.next({ status: 200, data: { items: [], nextCursor: null } });
+      expect(await directory).toEqual([]);
+      expect(opening).toHaveBeenCalledTimes(1);
+      expect(get).toHaveBeenCalledTimes(3);
+    } finally { sub.unsubscribe(); }
   });
 
   it('starts only the first linked read with a scoped display projection and never demotes a live editor on refresh', async () => {
@@ -509,6 +616,50 @@ describe('legacy source inventory', () => {
     sub.unsubscribe();
   });
 
+  it('preserves divided 2.0 captions on a cold offline open without treating paths or binding keys as labels', async () => {
+    const dashboard = [
+      { type: 'btn', key: 'pump', tex: '水泵 // Pump 2', t0: '文本1', t1: '打开//关闭', mode: 1, ico: 'foo//bar' },
+      { type: 'tex', key: 'sensors', tex: '温度(°C) // 湿度(%)', tex1: '室内//室外' },
+      { type: 'tab', key: 'a//b', t0: '灯//private.invalid', t1: '图片 //private', t2: 'https://private.invalid',
+        t3: '说明//private%2Etest', t4: '温度//private/path' },
+    ];
+    const record = { ...summary, snapshot: { ...summary.snapshot, layout: { format: 'layouter', data: { dashboard } } } };
+    const online = harness(vi.fn().mockReturnValue(of({ status: 200, data: record })));
+    await online.service.detail(source);
+    const key = previewKey(online.data.auth, API.ACCOUNT.LEGACY_IMPORTS)!;
+    expect(localStorage.getItem(key)).not.toMatch(/private|foo\/\/bar|a\/\/b/);
+    const cold = harness(vi.fn().mockImplementation(offline));
+    const preview = await cold.service.detail(source, true);
+    expect(preview.previewOnly).toBe(true);
+    const restored = readOriginalDocument(preview.snapshot.layout)!.dashboard;
+    expect(restored[0]).toMatchObject({ key: 'pump', t0: '水泵 // Pump 2', t1: '打开//关闭' });
+    expect(restored[1]).toMatchObject({ tex: '温度(°C) // 湿度(%)', tex1: '室内//室外' });
+    expect(restored[2].key).toBe('');
+  });
+
+  it('keeps later 2.0 tab slots on a cold offline open without restoring cleared labels or live selections', async () => {
+    const dashboard = [
+      { type: 'tab', key: 'mode', tex2: '通风', tex3: '浇水 // Pump', tex4: '全部',
+        icon1: 'fal fa-lightbulb', icon3: 'fal fa-bolt', icon4: 'fal fa-power-off', val: '11111' },
+      { type: 'tab', key: 'other', t2: '', tex2: '已清空', ico4: '', icon4: 'fal fa-lock',
+        tex3: 'https://private.invalid', icon2: '//private.invalid', tex4: 0 },
+      { type: 'num', key: 'temp', tex3: '非选项', icon2: 'fal fa-lock' },
+    ];
+    const record = { ...summary, snapshot: { ...summary.snapshot, layout: { format: 'layouter', data: { dashboard } } } };
+    const online = harness(vi.fn().mockReturnValue(of({ status: 200, data: record })));
+    await online.service.detail(source);
+    const key = previewKey(online.data.auth, API.ACCOUNT.LEGACY_IMPORTS)!;
+    expect(localStorage.getItem(key)).not.toMatch(/已清空|非选项|fa-lock|private|11111/);
+    const cold = harness(vi.fn().mockImplementation(offline));
+    const preview = await cold.service.detail(source, true);
+    expect(preview.previewOnly).toBe(true);
+    const restored = readOriginalDocument(preview.snapshot.layout)!.dashboard;
+    expect(restored[0]).toMatchObject({ t2: '通风', t3: '浇水 // Pump', t4: '全部',
+      ico1: 'fal fa-lightbulb', ico3: 'fal fa-bolt', ico4: 'fal fa-power-off' });
+    expect(restored[1]).toMatchObject({ t2: '', ico4: '', t4: 0 });
+    expect(restored[0]['val']).toBeUndefined();
+  });
+
   it('keeps the bundled skin and tile typography on a cold offline open without caching arbitrary settings', async () => {
     const background = { img: 'assets/img/bg/4.jpg', isFull: false };
     const label = { type: 'tex', key: 'mode', bg: 2, size: 14, col: '#222', tex: '工作模式', tex1: '手动' };
@@ -581,6 +732,34 @@ describe('legacy source inventory', () => {
     expect(cached.snapshot.display).toEqual({ image: 'ownlight' });
     expect(readOriginalDocument(cached.snapshot.layout)?.dashboard[0]).toMatchObject({ key: 'lamp', t0: '客厅' });
     expect(localStorage.getItem(previewKey(data.auth, API.ACCOUNT.LEGACY_IMPORTS)!)).not.toContain('private');
+  });
+
+  it.each([425, 429])('keeps a read-only layout through a temporary identity response (%i), never as an enrollment', async httpStatus => {
+    const warm = harness(vi.fn().mockReturnValueOnce(page([summary])).mockReturnValueOnce(of({ status: 200, data: full })));
+    await warm.service.load();
+    await warm.service.detail(source);
+    // The gateway uses the same code for all upstream 4xx, including a later denial.
+    const failure = (status: number) => throwError(() => new GatewayHttpError({
+      httpStatus: status, code: 'AUTH_TOKEN_INVALID', message: 'test',
+    }));
+    const { service, get } = harness(vi.fn().mockImplementation(() => failure(httpStatus)));
+    const invalidated = vi.fn();
+    service.displayInvalidated.subscribe(invalidated);
+    await expect(service.load()).rejects.toMatchObject({ httpStatus });
+    expect(service.directoryIncomplete).toBe(true);
+    expect(service.records.value).toMatchObject([{ previewOnly: true, logicalDeviceId: summary.logicalDeviceId }]);
+    const preview = await service.detail(source, true);
+    expect(preview).toMatchObject({ previewOnly: true, snapshot: { disabled: true } });
+    expect(readOriginalDocument(preview.snapshot.layout)?.dashboard[0]).toMatchObject({ key: 'lamp', t0: '客厅' });
+    await expect(service.enrollmentSource({ get: (key: keyof typeof source) => source[key] } as any, 'key'))
+      .rejects.toMatchObject({ httpStatus });
+    expect(invalidated).not.toHaveBeenCalled();
+    expect(service.cachedLayout(source)).toBeDefined();
+    get.mockReturnValueOnce(failure(403));
+    await expect(service.detail(source, true)).rejects.toMatchObject({ httpStatus: 403 });
+    expect(service.cachedLayout(source)).toBeUndefined();
+    expect(service.records.value).toEqual([]);
+    expect(invalidated).toHaveBeenCalledOnce();
   });
 
   it('does not reuse a preview across a target change, account, server or access denial', async () => {

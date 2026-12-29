@@ -16,7 +16,7 @@ import {base64UrlEncode,base64UrlDecode} from '../base64url';
 import {encodeCanonicalArray as a,encodeCanonicalByteString as b,encodeCanonicalUnsigned as u} from '../../protocol/device-v2/codec';
 import {snapshotRequest,snapshotResponse,type TaskSnapshotRequest} from './snapshot-contract';
 import {constantTimeEqual} from '../ble-direct/crypto';
-import {BootstrapStatusPort,BOOTSTRAP_STATUS_CONTRACT} from '../ble-direct/http-admin-task-bootstrap-status';
+import {type BootstrapStatus,BootstrapStatusPort,BOOTSTRAP_STATUS_CONTRACT} from '../ble-direct/http-admin-task-bootstrap-status';
 
 function need(v:unknown,code='TASK_OUTCOME_UNKNOWN'):asserts v {if(!v)throw Error(code);}
 function assertBeginWindow(expiresAt: number): void {
@@ -133,7 +133,15 @@ export class TypedBleTaskApi implements TaskCarrierApi {
   if(expectedPeer)need(JSON.stringify(peer)===JSON.stringify(expectedPeer),'TASK_CONNECTION_CHANGED');
   if(!statusChecked){
    need(this.bootstrap,'TASK_BOOTSTRAP_STATUS_REQUIRED');
-   const status=await this.bootstrap.request(c.deviceId,{contract:BOOTSTRAP_STATUS_CONTRACT,requestId:base64UrlEncode(this.random()),peer},signal,c.deadline);
+   let status:Readonly<BootstrapStatus>;
+   try {
+    status=await this.bootstrap.request(c.deviceId,{contract:BOOTSTRAP_STATUS_CONTRACT,requestId:base64UrlEncode(this.random()),peer},signal,c.deadline);
+   } catch(error) {
+    // This signal applies only to this status call. Never infer non-dispatch
+    // from an error code returned by a later grant, device or receipt step.
+    checkpoint?.bootstrapRejected?.();
+    throw error;
+   }
    this.check(c,signal);connection.assertCurrent();need(status.scopeStatus!=='UNKNOWN','TASK_BOOTSTRAP_STATUS_UNKNOWN');
    // Status may prompt the owner, but cannot select a different authority operation.
    if(status.scopeStatus==='ABSENT'||status.scopeStatus==='NEEDS_REBIND'){
@@ -319,6 +327,7 @@ export class TypedBleTaskApi implements TaskCarrierApi {
    const catalogRequest=this.req({operation:'catalog',fingerprint:null,index:null},snapshot.catalogRequestId);
    const catalog=localTaskResponse(await read(catalogRequest),c.deviceId,catalogRequest);need(catalog.result?.kind==='catalog','TASK_CATALOG_INVALID');const header=catalog.result;
    if(c.snapshotBudget)need(header.total<=c.snapshotBudget.maxTargets&&header.count<=c.snapshotBudget.maxRecords,'TASK_NONCE_BUDGET_EXCEEDED');
+   // Preserve the sealed profile's conservative admission bound. Actual use is checked against the reads below.
    need(header.total+Math.max(1,header.count)+3+(this.budgets.get(c)?.metadata??0)<=32,'TASK_NONCE_BUDGET_EXCEEDED');
    const candidate=previous?.scope===scope?previous.catalog:undefined;
    // A freshly connected device has already sent its Manifest. Its writable
@@ -350,10 +359,12 @@ export class TypedBleTaskApi implements TaskCarrierApi {
     for(const row of page.records){need(records.length<count&&(!records.length||records[records.length-1].taskId<row.taskId),'TASK_LIST_INVALID');records.push(row);}
     offset=records.length;
    }while(offset<count);
-   const finalRequest=this.req({operation:'read',expectedRevision:0,index:null});const final=localTaskResponse(await read(finalRequest),c.deviceId,finalRequest).result;
-   need(final?.kind==='metadata'&&final.tableRevision===revision&&final.count===count,'TASK_TABLE_CHANGED');
+   // The fresh Catalog authenticates both the table and directory after the last List page.
+   // Metadata is still required before the first read when the bootstrap status requests it.
    const finalCatalogRequest=this.req({operation:'catalog',fingerprint:null,index:null});const last=localTaskResponse(await read(finalCatalogRequest),c.deviceId,finalCatalogRequest).result;
-   need(last?.kind==='catalog'&&last.tableRevision===revision&&last.count===count&&last.capacity===header.capacity&&last.total===header.total&&last.fingerprint===header.fingerprint,'TASK_CATALOG_CHANGED');
+   need(last?.kind==='catalog','TASK_CATALOG_CHANGED');
+   need(last.tableRevision===revision&&last.count===count,'TASK_TABLE_CHANGED');
+   need(last.capacity===header.capacity&&last.total===header.total&&last.fingerprint===header.fingerprint,'TASK_CATALOG_CHANGED');
    this.check(c,signal);connection.assertCurrent();
    // Reuse the existing whole snapshot validator, never a reduced List-only DTO.
    const out=await verifyBleTaskWithin(c.deadline,signal,()=>snapshotResponse({

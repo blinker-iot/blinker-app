@@ -1,4 +1,5 @@
 import { Directive, OnChanges, OnDestroy, signal } from '@angular/core';
+import { deviceUiRange } from '../../../core/device-v2/endpoint-control';
 import { WidgetBase } from './widget-base';
 import { AnimatedNumber } from './animated-number';
 import { clamp, decimalsOf, numeric, present, quantize, ratio } from './widget-kit';
@@ -24,7 +25,9 @@ interface LinearDrag {
 export abstract class RangeWidgetBase extends WidgetBase implements OnChanges, OnDestroy {
   readonly local = signal<number | null>(null);
   protected dragging = false;
+  private rangeBinding?: string;
   private reported?: number;
+  private reportedStep?: number;
   private timer?: ReturnType<typeof setTimeout>;
   private linear?: LinearDrag;
   private repeater?: { pointerId: number; start: number; startLocal: number | null; timer?: ReturnType<typeof setTimeout> };
@@ -35,7 +38,28 @@ export abstract class RangeWidgetBase extends WidgetBase implements OnChanges, O
   get step(): number { return this.card.field.step && this.card.field.step > 0 ? this.card.field.step : 1; }
 
   get value(): number {
-    return this.local() ?? clamp(numeric(this.card.value) ?? this.min, this.min, this.max);
+    return this.local() ?? this.reportedStep ?? clamp(numeric(this.card.value) ?? this.min, this.min, this.max);
+  }
+
+  // Use the same decimal step for the gesture start and its preview. Never
+  // reinterpret local edits, telemetry overrides or stateless action drafts.
+  private readbackStep(): number | undefined {
+    const { field, value, controlAvailable } = this.card;
+    if (controlAvailable !== true || field.manifestType !== 3 || field.valueType !== 'number'
+      || typeof value !== 'number' || value !== field.value || !Number.isFinite(value)
+      || Math.fround(value) !== value) return undefined;
+    const range = deviceUiRange(field);
+    if (!range || value < range.minimum || value > range.maximum) return undefined;
+    const { minimum, maximum, step } = range;
+    const candidate = quantize(value, minimum, maximum, step);
+    if (candidate === undefined || Math.fround(candidate) !== value) return undefined;
+    for (const adjacent of [candidate - step, candidate + step]) {
+      if (adjacent === candidate) return undefined;
+      // At an endpoint quantize can return the candidate itself.
+      const neighbour = quantize(adjacent, minimum, maximum, step);
+      if (neighbour === undefined || neighbour !== candidate && Math.fround(neighbour) === value) return undefined;
+    }
+    return candidate;
   }
 
   protected get displayedValue(): number { return this.displayed.value() ?? this.value; }
@@ -47,12 +71,27 @@ export abstract class RangeWidgetBase extends WidgetBase implements OnChanges, O
     return present(this.displayedValue, { decimals, ...this.options }, this.card.field);
   }
 
+  protected get rangeBlocked(): boolean {
+    return this.card.disabled || this.card.controlAvailable === false;
+  }
+
   ngOnChanges(): void {
+    this.reportedStep = this.readbackStep();
+    // A pending command can temporarily disable its own card. Preserve its
+    // feedback, but never carry a live gesture across a disabled interval.
+    const binding = JSON.stringify([this.controlBinding, this.min, this.max, this.step, this.card.controlAvailable !== false]);
+    if ((this.rangeBinding !== undefined && this.rangeBinding !== binding) || (this.dragging && this.rangeBlocked)) {
+      this.resetInput();
+    }
+    this.rangeBinding = binding;
     const reported = numeric(this.card.value);
 
     if (reported !== this.reported) {
       this.reported = reported;
-
+      // A new report supersedes the previous submitted preview, even when
+      // another drag currently owns the thumb.
+      clearTimeout(this.timer);
+      this.timer = undefined;
       if (!this.dragging) this.local.set(null);
     }
 
@@ -60,11 +99,14 @@ export abstract class RangeWidgetBase extends WidgetBase implements OnChanges, O
   }
 
   preview(raw: number): void {
+    // A dial can still receive captured pointer events after reset. Only
+    // stateless action steppers also preview an explicit keyboard draft.
+    if (this.rangeBlocked || (!this.dragging && this.card.field.role !== 'action')) return;
     this.setLocal(quantize(raw, this.min, this.max, this.step) ?? null);
   }
 
   commit(raw: number): void {
-    if (this.card.disabled || !Number.isFinite(raw)) return;
+    if (this.rangeBlocked || !Number.isFinite(raw)) return;
 
     const value = quantize(raw, this.min, this.max, this.step);
     if (value === undefined) return;
@@ -73,21 +115,45 @@ export abstract class RangeWidgetBase extends WidgetBase implements OnChanges, O
 
     clearTimeout(this.timer);
 
-    this.timer = setTimeout(() => this.setLocal(null), SETTLE_MS);
+    this.timer = setTimeout(() => {
+      this.timer = undefined;
+      if (!this.dragging) this.setLocal(null);
+    }, SETTLE_MS);
 
     this.act.emit({ kind: 'range', value });
   }
 
+  protected get dialUpperStep(): number {
+    return quantize(this.max, this.min, this.max, this.step) ?? this.max;
+  }
+
+  private commitKeyStep(raw: number): void {
+    // Match the dial's pointer release. Compare with the visible selection
+    // so a deliberate return from a local preview is still a change.
+    if (this.card.widget.variant === 'dial' && this.card.field.role === 'property') {
+      const selected = this.local() ?? this.reportedStep ?? this.reported;
+      if (selected !== undefined && quantize(raw, this.min, this.max, this.step) === selected) return;
+    }
+    this.commit(raw);
+  }
+
   nudge(direction: number): void {
-    this.commit(this.value + direction * this.step);
+    this.commitKeyStep(this.value + direction * this.step);
+  }
+
+  // Native button activation by keyboard or accessibility has no pointer.
+  // A physical press has already taken its step through repeatStart/Stop.
+  stepClick(event: MouseEvent, direction: number): void {
+    if (event.detail !== 0 || ('pointerType' in event && event.pointerType)
+      || this.dragging || this.rangeBlocked || (event.currentTarget as HTMLButtonElement).disabled) return;
+    this.nudge(direction);
   }
 
   key(event: KeyboardEvent): void {
     const keys: Record<string, number> = { ArrowRight: 1, ArrowUp: 1, ArrowLeft: -1, ArrowDown: -1, PageUp: 10, PageDown: -10 };
 
-    if (event.key === 'Home') this.commit(this.min);
-
-    else if (event.key === 'End') this.commit(this.max);
+    if (event.key === 'Home') this.commitKeyStep(this.min);
+    else if (event.key === 'End') this.commitKeyStep(this.max);
     else if (keys[event.key]) this.nudge(keys[event.key]);
     else return;
 
@@ -97,11 +163,12 @@ export abstract class RangeWidgetBase extends WidgetBase implements OnChanges, O
   // Linear drag. Absolute: the pointer position is the value. Relative: the
   // drag distance moves the value, so a tap never jumps it.
   dragStart(event: PointerEvent, relative = false, vertical = false): void {
-    if (this.card.disabled || this.dragging) return;
+    if (this.rangeBlocked || this.dragging) return;
 
     const element = event.currentTarget as HTMLElement;
 
-    element.setPointerCapture(event.pointerId);
+    try { element.setPointerCapture(event.pointerId); }
+    catch { return; }
 
     this.dragging = true;
 
@@ -137,11 +204,16 @@ export abstract class RangeWidgetBase extends WidgetBase implements OnChanges, O
   dragEnd(event: PointerEvent): void {
     if (this.linear?.pointerId !== event.pointerId) return;
 
-    const start = this.linear.startValue;
-
+    const { startValue, startLocal } = this.linear;
     this.linear = undefined;
 
-    this.settle(start);
+    // Returning to a submitted preview must not clear or renew its deadline.
+    if (!this.rangeBlocked && this.card.field.role === 'property'
+      && startLocal !== null && this.local() === startLocal) {
+      this.discardInteraction(startLocal);
+      return;
+    }
+    this.settle(startValue);
   }
 
   // Native scrolling or interrupted ownership is not a submitted value.
@@ -155,9 +227,10 @@ export abstract class RangeWidgetBase extends WidgetBase implements OnChanges, O
   // − / + held down: steps on screen while held, one command on release.
   // Without `hold` each press is a single step.
   repeatStart(event: PointerEvent, direction: number, hold = true): void {
-    if (this.card.disabled || this.dragging) return;
+    if (this.rangeBlocked || this.dragging) return;
 
-    (event.currentTarget as HTMLElement).setPointerCapture(event.pointerId);
+    try { (event.currentTarget as HTMLElement).setPointerCapture(event.pointerId); }
+    catch { return; }
 
     this.dragging = true;
     this.repeater = { pointerId: event.pointerId, start: this.value, startLocal: this.local() };
@@ -199,20 +272,22 @@ export abstract class RangeWidgetBase extends WidgetBase implements OnChanges, O
     }, delay);
   }
 
-  // Explicitly retire a binding's local input. Other range consumers keep
-  // their existing update policy unless they opt into this reset.
+  // Drop both in-flight gestures and the previous binding's settle timer.
   protected resetInput(): void {
     clearTimeout(this.timer);
     this.timer = undefined;
     clearTimeout(this.repeater?.timer);
     this.repeater = undefined;
     this.linear = undefined;
+    this.dragging = false;
     this.displayed.set(undefined);
-    this.discardInteraction(null);
+    this.setLocal(null);
   }
 
   // Ends any drag: commit a changed value, otherwise drop the preview.
   protected settle(startValue: number): void {
+    if (!this.dragging) return;
+    if (this.rangeBlocked) { this.resetInput(); return; }
     this.dragging = false;
 
     const value = this.local();
@@ -222,8 +297,11 @@ export abstract class RangeWidgetBase extends WidgetBase implements OnChanges, O
   }
 
   protected discardInteraction(local: number | null): void {
+    if (!this.dragging) return;
     this.dragging = false;
-    this.setLocal(local);
+    // Never restore an expired or superseded optimistic value. Action
+    // steppers instead have an unsent draft with no settlement deadline.
+    this.setLocal(this.card.field.role === 'action' || this.timer !== undefined ? local : null);
   }
 
   private setLocal(value: number | null): void {

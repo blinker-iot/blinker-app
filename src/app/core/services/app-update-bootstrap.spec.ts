@@ -27,6 +27,7 @@ describe('Native startup acknowledgement', () => {
   });
 
   const beta = { id: 'tech.diandeng.iot.beta', name: '点灯 测试3.0.2', version: '3.0.2-beta', build: '3000002' };
+  const beta100 = { ...beta, name: '点灯3.0.100', version: '3.0.100-beta', build: '3000100' };
   function installed(info = beta, platform = 'android') {
     vi.spyOn(Capacitor, 'isNativePlatform').mockReturnValue(platform !== 'web');
     vi.spyOn(Capacitor, 'getPlatform').mockReturnValue(platform);
@@ -45,20 +46,91 @@ describe('Native startup acknowledgement', () => {
       const ready = acknowledgeRenderedApp(native);
       await vi.advanceTimersByTimeAsync(31114);
       expect(native.notifyAppReady).not.toHaveBeenCalled();
-      host.innerHTML = '<ion-app><ion-router-outlet><section class="ion-page"><main><p></p></main></section></ion-router-outlet></ion-app>';
+      host.innerHTML = '<ion-app><ion-router-outlet><section class="ion-page"><main><button>Start</button></main></section></ion-router-outlet></ion-app>';
       visibleBox(host.querySelector('main')!);
+      visibleBox(host.querySelector('button')!);
       await vi.advanceTimersByTimeAsync(16);
       expect(native.notifyAppReady).not.toHaveBeenCalled();
-      await vi.advanceTimersByTimeAsync(48);
+      await vi.advanceTimersByTimeAsync(144);
       expect(await ready).toBe(true);
       expect(native.notifyAppReady).toHaveBeenCalledOnce();
       expect(document.documentElement.dataset['otaVersion']).toBe(confirmed.version);
     } finally { host.remove(); }
   });
 
+  it('leaves a blank home shell unconfirmed until the foreground deadline', async () => {
+    vi.useFakeTimers();
+    const native = fixture();
+    const outlet = document.createElement('ion-app');
+    outlet.innerHTML = `<ion-router-outlet><app-device class="ion-page"><ion-content>
+      <div slot="fixed" class="top-scroll-mask" aria-hidden="true"></div>
+      <div class="device-page"><p></p><span>   </span></div>
+      <div aria-hidden="true"><button>Decoration</button></div>
+      <div style="opacity:0"><input></div>
+    </ion-content></app-device></ion-router-outlet>`;
+    document.body.append(outlet);
+    try {
+      for (const el of Array.from(outlet.querySelectorAll('ion-content,div,p,button,input'))) visibleBox(el);
+      expect(renderedRoute(document)).toBeUndefined();
+      const ready = acknowledgeRenderedApp(native);
+      await vi.advanceTimersByTimeAsync(25001);
+      expect(await ready).toBe(false);
+      expect(native.notifyAppReady).not.toHaveBeenCalled();
+      expect(document.documentElement.dataset['otaStatus']).toBeUndefined();
+      expect(vi.getTimerCount()).toBe(0);
+    } finally { outlet.remove(); }
+  });
+
+  it('waits for login controls to become visible and then acknowledges only once', async () => {
+    vi.useFakeTimers();
+    const native = fixture();
+    const outlet = document.createElement('ion-app');
+    outlet.innerHTML = `<ion-router-outlet><app-login class="ion-page"><ion-content>
+      <div class="login-container" hidden><form><input type="email"></form></div>
+    </ion-content></app-login></ion-router-outlet>`;
+    document.body.append(outlet);
+    try {
+      visibleBox(outlet.querySelector('ion-content')!);
+      visibleBox(outlet.querySelector('form')!);
+      const box = visibleBox(outlet.querySelector('input')!);
+      const ready = acknowledgeRenderedApp(native);
+      await vi.advanceTimersByTimeAsync(250);
+      expect(native.notifyAppReady).not.toHaveBeenCalled();
+      outlet.querySelector<HTMLElement>('.login-container')!.hidden = false;
+      box.mockReturnValue(new DOMRect(window.innerWidth, 0, 100, 42));
+      expect(renderedRoute(document)).toBeUndefined();
+      box.mockReturnValue(new DOMRect(8, 8, 100, 42));
+      await vi.advanceTimersByTimeAsync(16);
+      expect(native.notifyAppReady).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(144);
+      expect(await ready).toBe(true);
+      expect(native.notifyAppReady).toHaveBeenCalledOnce();
+    } finally { outlet.remove(); }
+  });
+
+  it('accepts a painted text-only route without requiring a control or a particular language', () => {
+    const outlet = document.createElement('ion-app');
+    outlet.innerHTML = '<ion-router-outlet><section class="ion-page"><main><p>Bienvenue</p></main></section></ion-router-outlet>';
+    document.body.append(outlet);
+    try {
+      visibleBox(outlet.querySelector('main')!);
+      const range = document.createRange();
+      const textBox = vi.fn(() => new DOMRect(0, 0, 0, 0));
+      Object.defineProperty(range, 'getBoundingClientRect', { value: textBox });
+      vi.spyOn(document, 'createRange').mockReturnValue(range);
+      expect(renderedRoute(document)).toBeUndefined();
+      textBox.mockReturnValue(new DOMRect(12, 18, 80, 18));
+      expect(renderedRoute(document)).toBe(outlet.querySelector('.ion-page'));
+      expect(range.toString()).toBe('Bienvenue');
+    } finally { outlet.remove(); }
+  });
+
   it.each([
     ['old beta', { name: '点灯 测试3.0.1', version: '3.0.1-beta', build: '3000001' }, 'android'],
     ['release', { id: 'tech.diandeng.iot' }, 'android'],
+    ['release with the same short label', { ...beta100, id: 'tech.diandeng.iot' }, 'android'],
+    ['short label with mismatched version', { ...beta100, version: '3.0.99-beta' }, 'android'],
+    ['short label with mismatched build', { ...beta100, build: '3000099' }, 'android'],
     ['wrong version', { version: '3.0.3-beta' }, 'android'],
     ['wrong label', { name: 'Blinker 3.0 内测' }, 'android'],
     ['wrong build', { build: '3000001' }, 'android'],
@@ -104,9 +176,11 @@ describe('Native startup acknowledgement', () => {
     expect(vi.getTimerCount()).toBe(0);
   });
 
-  it('counts parsing and late package metadata against the same 55 s beta navigation deadline', async () => {
+  it.each([
+    { ...beta, name: '点灯 测试3.0.10', version: '3.0.10-beta', build: '3000010' },
+    beta100,
+  ])('counts parsing and late package metadata against the same 55 s deadline for $name', async later => {
     vi.useFakeTimers();
-    const later = { ...beta, name: '点灯 测试3.0.10', version: '3.0.10-beta', build: '3000010' };
     installed(later).mockImplementationOnce(() => new Promise(resolve => setTimeout(() => resolve(later), 12000)));
     await vi.advanceTimersByTimeAsync(8000);
     const native = fixture();
@@ -157,11 +231,12 @@ describe('Native startup acknowledgement', () => {
     const visibility = vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('hidden');
     const native = fixture();
     const outlet = document.createElement('ion-app');
-    outlet.innerHTML = '<ion-router-outlet><section class="ion-page"><main><p></p></main></section></ion-router-outlet>';
+    outlet.innerHTML = '<ion-router-outlet><section class="ion-page"><main><input></main></section></ion-router-outlet>';
     document.body.append(outlet);
     try {
       const main = outlet.querySelector('main')!;
       visibleBox(main);
+      visibleBox(main.querySelector('input')!);
       const ready = acknowledgeRenderedApp(native);
       await vi.advanceTimersByTimeAsync(40000);
       expect(native.notifyAppReady).not.toHaveBeenCalled();
@@ -193,12 +268,13 @@ describe('Native startup acknowledgement', () => {
     try {
       await vi.advanceTimersByTimeAsync(10000);
       expect(native.notifyAppReady).not.toHaveBeenCalled();
-      outlet.innerHTML = '<ion-router-outlet><section class="ion-page"><main><p></p></main></section></ion-router-outlet>';
+      outlet.innerHTML = '<ion-router-outlet><section class="ion-page"><main><input></main></section></ion-router-outlet>';
       document.body.append(outlet);
       visibleBox(outlet.querySelector('main')!);
+      visibleBox(outlet.querySelector('input')!);
       await vi.advanceTimersByTimeAsync(16);
       expect(native.notifyAppReady).not.toHaveBeenCalled();
-      await vi.advanceTimersByTimeAsync(48);
+      await vi.advanceTimersByTimeAsync(144);
       expect(await ready).toBe(true);
       expect(native.notifyAppReady).toHaveBeenCalledOnce();
     } finally { outlet.remove(); }
@@ -277,15 +353,17 @@ describe('Native startup acknowledgement', () => {
     const native = fixture();
     const outlet = document.createElement('ion-app');
     outlet.innerHTML = `<ion-router-outlet><app-home class="ion-page"><ion-tabs><ion-router-outlet>
-      <app-device class="ion-page ion-page-invisible"><ion-content><div></div></ion-content></app-device>
-      <app-profile class="ion-page ion-page-hidden"><main><p></p></main></app-profile>
+      <app-device class="ion-page ion-page-invisible"><ion-content><div aria-hidden="true"></div><div><ion-button>Add</ion-button></div></ion-content></app-device>
+      <app-profile class="ion-page ion-page-hidden"><main><button>Settings</button></main></app-profile>
       </ion-router-outlet></ion-tabs></app-home></ion-router-outlet>`;
     document.body.append(outlet);
     try {
       const first = outlet.querySelector<HTMLElement>('app-device')!;
       const second = outlet.querySelector<HTMLElement>('app-profile')!;
       const box = visibleBox(first.querySelector('ion-content')!);
+      visibleBox(first.querySelector('ion-button')!);
       visibleBox(second.querySelector('main')!);
+      visibleBox(second.querySelector('button')!);
       const ready = acknowledgeRenderedApp(native);
       await vi.advanceTimersByTimeAsync(48);
       expect(native.notifyAppReady).not.toHaveBeenCalled();
@@ -297,7 +375,8 @@ describe('Native startup acknowledgement', () => {
       expect(renderedRoute(document)).toBeUndefined();
       box.mockReturnValue(new DOMRect(0, 0, 320, 580));
       expect(renderedRoute(document)).toBe(first);
-      await vi.advanceTimersByTimeAsync(16);
+      await vi.advanceTimersToNextTimerAsync(); // Blank-page retry.
+      await vi.advanceTimersToNextTimerAsync(); // First painted tab frame.
       second.classList.remove('ion-page-hidden');
       expect(renderedRoute(document)).toBeUndefined();
       first.classList.add('ion-page-hidden');
@@ -362,10 +441,11 @@ describe('Native startup acknowledgement', () => {
 
   it('does not accept an empty outlet, an old hidden view or an unpainted screen', () => {
     const outlet = document.createElement('ion-app');
-    outlet.innerHTML = '<ion-router-outlet><section class="ion-page ion-page-hidden"><main><p></p></main></section></ion-router-outlet>';
+    outlet.innerHTML = '<ion-router-outlet><section class="ion-page ion-page-hidden"><main><input></main></section></ion-router-outlet>';
     document.body.append(outlet);
     try {
       const main = outlet.querySelector('main')!;
+      visibleBox(main.querySelector('input')!);
       expect(renderedRoute(document)).toBeUndefined();
       main.parentElement!.classList.remove('ion-page-hidden');
       expect(renderedRoute(document)).toBeUndefined();

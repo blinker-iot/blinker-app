@@ -9,6 +9,14 @@ export interface ImportedCommand {
   scope: string;
 }
 
+// unmatchedPrint embeds name=value in the debug property. Apply the same
+// visibility rules to the name and labelled secrets on both display paths.
+export function isPublicDebugText(value: string, hiddenKeys?: readonly string[]): boolean {
+  const separator = value.indexOf('=');
+  if (separator > 0 && hiddenKeys?.includes(value.slice(0, separator).trim())) return false;
+  return !/(?:^|[\s,;{&?"'])(?:[_$][\w.-]*|(?:api|app|auth|device|private|public|session|access|secret)?[-_]?key|[\w.-]*(?:credentials?|password|passwd|secret|token|authorization))["']?\s*[:=]/i.test(value);
+}
+
 // Project an existing page-owned stream into the display only. Writable fields
 // must keep their exact State identity for the command guard in DeviceV2Page.
 export function originalReadings(

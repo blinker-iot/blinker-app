@@ -10,6 +10,7 @@ import { HttpRegistrationBindingApi } from '../device-v2/registration-binding-ap
 import { RegistrationDeviceGroups, RegistrationDeviceScope } from '../device-v2/registration-device-groups';
 import { isLogicalDeviceReferenceId } from '../protocol/device-v2/logical-device-reference';
 import type { BlinkerDevice } from '../model/device.model';
+import { GatewayHttpError } from '../model/response.model';
 import { AppVisibilityService } from './app-visibility.service';
 import { getAuthSessionBinding, isAuthSessionScopeCurrent } from './auth-session-scope';
 import { DataService } from './data.service';
@@ -249,7 +250,11 @@ export class DeviceRegistrationDirectoryService implements OnDestroy {
             this.groups.rejectRead(ticket, expected);
             const failure = error as { httpStatus?: number; status?: number } | null;
             const status = failure?.httpStatus ?? failure?.status;
-            if (status !== 409) controller.abort();
+            // Rust returns NOT_FOUND for a single registration that disappeared
+            // or is outside the current region. A bare route 404 still stops discovery.
+            const missingMember = error instanceof GatewayHttpError && error.httpStatus === 404
+              && error.code === 'NOT_FOUND' && error.retryAfterSeconds === undefined;
+            if (status !== 409 && !missingMember) controller.abort();
           }
         }
       };

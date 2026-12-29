@@ -1,6 +1,14 @@
 import type { DeviceUiEndpoint } from './device-ui.port';
 import { COLOR_MAXIMUM, PAGE_WIDGET_VARIANTS, type PageWidgetType, type PageWidgetVariant } from './page-widget';
 
+// Count the whole integer grid, including off. A partial grid would leave
+// valid device readings without a corresponding button.
+export function levelValueCount({ minimum, maximum, step = 1 }: DeviceUiEndpoint): number {
+  if (!Number.isInteger(minimum) || !Number.isInteger(step) || step <= 0 || !Number.isFinite(maximum)) return 0;
+  const intervals = (maximum! - minimum!) / step;
+  return Number.isInteger(intervals) && intervals >= 1 && intervals < 12 ? intervals + 1 : 0;
+}
+
 // Pure endpoint compatibility shared by layout validation and the preset catalogue.
 // Keep it independent of both modules so generation can reuse catalogue defaults.
 export function variantsFor(type: PageWidgetType, endpoint: DeviceUiEndpoint): readonly PageWidgetVariant[] {
@@ -21,7 +29,8 @@ export function variantsFor(type: PageWidgetType, endpoint: DeviceUiEndpoint): r
     if (!endpoint.writable || !numeric || !Number.isFinite(endpoint.minimum) || !Number.isFinite(endpoint.maximum)) return [];
     // Actions have no state; choose a value in the stepper before sending it.
     if (endpoint.role === 'action') return ['stepper'];
-    return endpoint.role === 'property' ? all : [];
+    if (endpoint.role !== 'property') return [];
+    return levelValueCount(endpoint) ? all : all.filter(variant => variant !== 'levels');
   }
   if (type === 'select') return endpoint.role === 'property' && endpoint.writable && endpoint.valueType === 'text'
     && !!endpoint.choices?.length ? all : [];

@@ -52,6 +52,9 @@ ion-header.main-tab-header {
   background: transparent;
   pointer-events: none;
 
+  // The shared header paints its blur on a separate layer over the logo.
+  &::before { content: none; }
+
   &, ion-toolbar, ion-toolbar::part(background) {
     --background: transparent;
     -webkit-backdrop-filter: none;
@@ -63,6 +66,29 @@ ion-header.main-tab-header {
 
 ion-header.main-tab-header ion-toolbar ion-buttons {
   margin-inline-end: 0;
+}
+
+.remember-account {
+  display: inline-flex;
+  align-items: center;
+  min-height: 44px;
+  max-width: calc(100vw - 120px);
+  padding: 0 6px;
+  color: $text-secondary;
+  font-size: 14px;
+  line-height: 1.25;
+  white-space: normal;
+  pointer-events: auto;
+  cursor: pointer;
+
+  input {
+    flex: none;
+    width: 16px;
+    height: 16px;
+    margin: 0;
+    margin-inline-end: 6px;
+    accent-color: $accent;
+  }
 }
 
 .settings-button {
@@ -356,7 +382,6 @@ i {
     + button { border-top: 1px solid $border-color; }
     &[aria-selected='true'], &:active {
       background: rgba(var(--ion-color-primary-rgb), 0.1);
-      color: $accent;
     }
 
     @media (hover: hover) {

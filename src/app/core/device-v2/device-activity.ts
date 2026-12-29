@@ -1,3 +1,5 @@
+import { isDeviceV2FieldKey } from '../protocol/device-v2/codec';
+
 export const ACTIVITY_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
 export const ACTIVITY_PAGE_LIMIT = 20;
 export const ACTIVITY_MAX_PAGE_LIMIT = 50;
@@ -22,7 +24,6 @@ export interface ActivityPage {
   source: 'broker-command';
 }
 
-const encoder = new TextEncoder();
 const assert: (ok: unknown) => asserts ok = ok => {
   if (!ok) throw Error('DEVICE_V2_ACTIVITY_RESPONSE_INVALID');
 };
@@ -61,8 +62,7 @@ function item(value: unknown, query: ActivityQuery): ActivityItem {
   assert(typeof record['id'] === 'string' && /^[1-9][0-9]{0,18}$/.test(record['id'])
     && BigInt(record['id']) <= 9223372036854775807n);
   const key = record['endpointKey'];
-  assert(typeof key === 'string' && key.length > 0 && !key.includes('\0')
-    && encoder.encode(key).length <= 64 && new TextDecoder().decode(encoder.encode(key)) === key);
+  assert(isDeviceV2FieldKey(key));
   assert(['inflight', 'acknowledged', 'rejected', 'outcome_unknown', 'not_sent'].includes(record['status'] as string)
     && Number.isSafeInteger(record['attemptCount']) && Number(record['attemptCount']) >= 0);
   epoch(record['createdAt'], 1); epoch(record['updatedAt'], 1);

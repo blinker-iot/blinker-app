@@ -3,12 +3,13 @@ import { Component, EventEmitter, Input, OnChanges, OnDestroy, Output, SimpleCha
 import { DisplayGrid, Gridster, GridsterItem, GridType, type GridsterConfig, type GridsterItemConfig } from 'angular-gridster2';
 import type { DeviceUiEndpoint } from '../../core/device-v2/device-ui.port';
 import { originalBackground, type OriginalWidget } from './imported-document';
-import { originalField } from './original-binding';
+import { isPublicDebugText, originalField } from './original-binding';
 import type { DraftEntry } from './original-draft';
 import { renderLayers } from './original-board-layers';
 import { OriginalTileComponent } from './original-tile';
 
 export type Cell = DraftEntry & { grid: GridsterItemConfig };
+export type SwitchTargetDisplay = Readonly<{ value: boolean | undefined; label: string }>;
 export const positions = ({ x, y, cols, rows }: GridsterItemConfig) => ({ x, y, cols, rows });
 
 // One snapshot of readable, unplaced properties. This is neither a command
@@ -22,19 +23,30 @@ export function monitorText(cells: readonly Cell[], endpoints: readonly DeviceUi
     if (seen.has(key)) skip.add(key);
     seen.add(key);
   }
-  const lines: string[] = [];
-  let length = 0;
+  // Give the single eligible debug snapshot priority before applying the display limit.
+  const visible: DeviceUiEndpoint[] = [];
   for (const field of endpoints) {
-    const { key, value } = field;
+    const { key } = field;
     if (!key || skip.has(key) || !field.readable || field.writable || field.role !== 'property') continue;
+    if (key === 'debug') {
+      if (field.valueType !== 'text' || typeof field.value !== 'string' || !isPublicDebugText(field.value, hiddenKeys)) continue;
+      visible.unshift(field);
+    } else visible.push(field);
+  }
+  const lines: string[] = [];
+  let remaining = 4096;
+  for (const { key, value } of visible) {
     if (!(typeof value === 'string' || typeof value === 'boolean' || typeof value === 'bigint'
       || (typeof value === 'number' && Number.isFinite(value)))) continue;
     const raw = typeof value === 'string' ? JSON.stringify(value) : String(value);
     const line = key === 'debug' && typeof value === 'string' ? value : '{' + JSON.stringify(key) + ':' + raw + '}';
-    if (length + line.length > 4096) { lines.push('…'); break; }
-    if (key === 'debug') lines.unshift(line);
-    else lines.push(line);
-    length += line.length + 1;
+    if (lines.length) remaining--; // newline inserted by join
+    if (line.length > remaining) {
+      if (remaining > 0) lines.push('…');
+      break;
+    }
+    lines.push(line);
+    remaining -= line.length;
   }
   return lines.join('\n');
 }
@@ -68,6 +80,7 @@ function options(edit: boolean): GridsterConfig {
 export class OriginalBoardComponent implements OnChanges, OnDestroy {
   @Input({ required: true }) cells: readonly Cell[] = [];
   @Input() endpoints: readonly DeviceUiEndpoint[] = [];
+  @Input() switchTargets?: ReadonlyMap<DeviceUiEndpoint, SwitchTargetDisplay>;
   @Input() chartLookup?: ChartLookup;
   @Input() hiddenKeys: readonly string[] = [];
   @Input() pending: ReadonlySet<string> = new Set();
@@ -162,6 +175,16 @@ export class OriginalBoardComponent implements OnChanges, OnDestroy {
 
   field(w: OriginalWidget): DeviceUiEndpoint | undefined {
     return this.hiddenKeys.includes(w.key) ? undefined : originalField(w, this.endpoints);
+  }
+
+  reading(w: OriginalWidget, field?: DeviceUiEndpoint): unknown {
+    if (w.type === 'deb') return this.monitor;
+    if (!field?.readable) return;
+    if (!this.editing && !this.offline && w.type === 'btn' && Number(w['mode']) === 1) {
+      const target = this.switchTargets?.get(field);
+      if (target) return target.value; // Missing actual on failure is unknown, even if State still says off.
+    }
+    return field.value;
   }
 
   isSpacer(w: OriginalWidget): boolean {

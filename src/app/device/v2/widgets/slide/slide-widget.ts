@@ -18,17 +18,28 @@ const SLIDE_THRESHOLD = 0.85;
 })
 export class SlideWidgetComponent extends SwitchWidgetBase {
   readonly position = signal<number | null>(null);
-  private drag?: { pointerId: number; startX: number; travel: number };
+  private drag?: { pointerId: number; startX: number; travel: number; binding: string; on: boolean };
 
   get thumb(): number { return this.position() ?? (this.on ? 1 : 0); }
 
+  get inputBlocked(): boolean { return this.card.disabled || this.card.controlAvailable === false; }
+
+  override ngOnChanges(): void {
+    super.ngOnChanges();
+    if (this.drag && (this.inputBlocked || this.drag.binding !== this.controlBinding || this.drag.on !== this.on)) {
+      this.clearDrag();
+    }
+  }
+
   start(event: PointerEvent): void {
-    if (this.card.disabled || this.drag) return;
+    if (this.inputBlocked || this.drag) return;
     const knob = event.currentTarget as HTMLElement;
     const track = knob.parentElement!;
     const gap = parseFloat(getComputedStyle(track).paddingLeft);
-    knob.setPointerCapture(event.pointerId);
-    this.drag = { pointerId: event.pointerId, startX: event.clientX, travel: track.clientWidth - knob.offsetWidth - 2 * gap };
+    try { knob.setPointerCapture(event.pointerId); }
+    catch { return; }
+    this.drag = { pointerId: event.pointerId, startX: event.clientX, travel: track.clientWidth - knob.offsetWidth - 2 * gap,
+      binding: this.controlBinding, on: this.on };
   }
 
   move(event: PointerEvent): void {
@@ -39,14 +50,17 @@ export class SlideWidgetComponent extends SwitchWidgetBase {
 
   end(event: PointerEvent): void {
     if (this.drag?.pointerId !== event.pointerId) return;
-    this.drag = undefined;
     const position = this.position() ?? (this.on ? 1 : 0);
-    this.position.set(null);
+    this.clearDrag();
     if (this.on ? position <= 1 - SLIDE_THRESHOLD : position >= SLIDE_THRESHOLD) this.toggle(!this.on, true);
   }
 
   cancel(event: PointerEvent): void {
     if (this.drag?.pointerId !== event.pointerId) return;
+    this.clearDrag();
+  }
+
+  private clearDrag(): void {
     this.drag = undefined;
     this.position.set(null);
   }

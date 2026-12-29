@@ -66,6 +66,10 @@ function editableProps(type: string, widget: object): Record<string, string | nu
   if (type === 'vid') {
     const stream = Object.getOwnPropertyDescriptor(widget, 'str')?.value;
     if (stream === 'hls' || stream === 'mjpg') props['str'] = stream;
+    // A packaged still can illustrate a video slot offline. Never persist a
+    // camera address or a runtime reading as a source for the local editor.
+    const still = Object.getOwnPropertyDescriptor(widget, 'url')?.value;
+    if (isOriginalImagePath(still)) props['url'] = still;
   }
   if (type === 'img') {
     const selected = Object.getOwnPropertyDescriptor(widget, 'img')?.value;

@@ -16,7 +16,7 @@
 @if (left <= 0) {
   <div class="tm-presets" role="group" aria-label="倒计时预设" [style.--n]="presets.length || 1">
     @for (minutes of presets; track minutes) {
-      <button type="button" class="tm-p" [disabled]="card.disabled" (click)="start(minutes)">
+      <button type="button" class="tm-p" [disabled]="presetSeconds(minutes) === undefined" (click)="start(minutes)">
         <b>{{ presetLabel(minutes).value }}</b>{{ presetLabel(minutes).unit }}</button>
     }
 

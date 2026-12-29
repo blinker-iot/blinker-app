@@ -1,13 +1,16 @@
 import '@angular/compiler';
 
 import { BehaviorSubject, Subject, of } from 'rxjs';
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
+import { API } from '../../configs/api.config';
+import { catalogOwnerImages, loadDeviceCatalog, saveDeviceCatalog } from '../device-v2/device-catalog-cache';
 import {
   DeviceUiEvent,
   DeviceUiSnapshot,
 } from '../device-v2/device-ui.port';
-import { BlinkerDevice } from '../model/device.model';
+import { BlinkerDevice, DEFAULT_INVENTORY_IMAGE } from '../model/device.model';
+import { DataService } from './data.service';
 import { DeviceService } from './device.service';
 
 const firstId = 'device_11111111-1111-4111-8111-111111111111';
@@ -61,7 +64,7 @@ function makeSnapshot(
   };
 }
 
-function createHarness(devices: BlinkerDevice[] = [makeDevice()]) {
+function createHarness(devices: BlinkerDevice[] = [makeDevice()], inventory?: DataService) {
   const stateStreams = new Map<string, Subject<DeviceUiSnapshot>>();
   const eventStreams = new Map<string, Subject<DeviceUiEvent>>();
   const stateStream = (id: string) => {
@@ -106,11 +109,13 @@ function createHarness(devices: BlinkerDevice[] = [makeDevice()]) {
       dict: deviceDict,
     },
     initCompleted,
+    deviceDataLoader: new BehaviorSubject(false),
+    authCommitCompleted: new Subject<number>(),
   };
   const service = new DeviceService(
     http as never,
     { is: vi.fn(() => false) } as never,
-    dataService as never,
+    inventory ?? (dataService as never),
     {} as never,
     { enable: false, update: vi.fn() } as never,
     {} as never,
@@ -131,6 +136,213 @@ function createHarness(devices: BlinkerDevice[] = [makeDevice()]) {
     stateStreams,
   };
 }
+
+const auth = { uuid: 'owner-a', accessToken: 'test', refreshToken: 'test-refresh', tokenType: 'bearer' };
+const owner = { logicalDeviceId: firstId, name: 'Lamp', deviceType: 'wifi', state: 'active', cloudEnabled: true };
+const me = { id: auth.uuid } as any;
+const scope = { authority: API.BASE_URL, accountId: auth.uuid };
+const image = 'development-boards/ai-vox.webp';
+const otherImage = 'municipal-buildings/access-control-reader-light.webp';
+const lookup = () => catalogOwnerImages(scope, [{ device: owner, shared: false, state: 'active', access: null }]).get(firstId);
+
+describe('DeviceService authorized inventory icon refresh', () => {
+  let data: DataService;
+  beforeEach(async () => {
+    localStorage.clear();
+    sessionStorage.clear();
+    data = new DataService();
+    await data.setAuthData(auth);
+  });
+  afterEach(() => {
+    vi.restoreAllMocks();
+    localStorage.clear();
+    sessionStorage.clear();
+  });
+  const publish = () => data.loadGatewayData(me, [owner as any]);
+  const card = () => data.getDevice(firstId)!;
+  function pending() {
+    const { service, http } = createHarness([], data);
+    const result = new Subject<unknown>();
+    http.get.mockReturnValueOnce(result);
+    service.init();
+    return { service, http, result, reply: async (path: string, extra = {}) => {
+      result.next({ status: 200, data: { image: path, ...extra } });
+      result.complete();
+      await new Promise(resolve => setTimeout(resolve, 0));
+    } };
+  }
+
+  it('loads a newly discovered card after an empty cold directory exactly once across repeats', async () => {
+    saveDeviceCatalog(scope, []);
+    await data.setAuthData(auth);
+    expect(data.initCompleted.value).toBe(true);
+    const { http, reply } = pending();
+    expect(http.get).not.toHaveBeenCalled();
+    publish();
+    const original = card();
+    publish();
+    expect(card()).not.toBe(original);
+    expect(http.get).toHaveBeenCalledTimes(1);
+    await reply(image);
+    expect(card().config.image).toBe(image);
+    expect(lookup()).toBe(image);
+    publish();
+    expect(http.get).toHaveBeenCalledTimes(1);
+    expect(http.patch).not.toHaveBeenCalled();
+  });
+
+  it('shows the icon on an authenticated offline cold start without elevating state or fetching a stale card', async () => {
+    const { reply } = pending();
+    publish();
+    await reply(image);
+    const cold = new DataService();
+    await cold.init();
+    const { service, http } = createHarness([], cold);
+    service.init();
+    expect(cold.ownedDeviceCount).toBeNull();
+    expect(cold.getDevice(firstId)?.config.image).toBe(image);
+    expect(cold.getDevice(firstId)?.data).toMatchObject({ enable: false, cloudReachable: null });
+    expect(http.get).not.toHaveBeenCalled();
+    cold.loadGatewayData(me, []);
+    expect(cold.device.list).toEqual([]);
+    expect(lookup()).toBeUndefined();
+    expect(http.get).not.toHaveBeenCalled();
+  });
+
+  it.each(['logout', 'expired'] as const)('requires a verified same owner row after %s before using the saved icon', async reason => {
+    const { http, reply } = pending();
+    publish();
+    await reply(image, { hiddenEndpointKeys: ['debug'] });
+    await data.removeAuthData(reason);
+    expect(data.device.list).toEqual([]);
+    expect(loadDeviceCatalog(scope)).toBeUndefined();
+    await data.setAuthData({ ...auth, uuid: undefined });
+    data.loadGatewayUser(me);
+    expect(data.device.list).toEqual([]);
+    expect(http.get).toHaveBeenCalledTimes(1);
+    const refresh = new Subject<unknown>();
+    http.get.mockReturnValueOnce(refresh);
+    publish();
+    expect(card().config.image).toBe(image);
+    expect(card().data.enable).toBe(false);
+    expect(http.get).toHaveBeenCalledTimes(2);
+    refresh.error(new Error('offline'));
+    await new Promise(resolve => setTimeout(resolve, 0));
+    expect(card().config.image).toBe(image);
+    http.get.mockReturnValueOnce(of({ data: { image: otherImage } }));
+    publish();
+    await vi.waitFor(() => expect(card().config.image).toBe(otherImage));
+    expect(lookup()).toBe(otherImage);
+    expect(http.get).toHaveBeenCalledTimes(3);
+  });
+
+  it.each([
+    { age: 29_999, extra: {}, reads: 0 },
+    { age: 30_000, extra: {}, reads: 1 },
+    { age: -1, extra: {}, reads: 1 },
+    { age: 1, extra: { component: 'TestDashboard' }, reads: 1 },
+    { age: 1, extra: { hiddenEndpointKeys: ['debug'] }, reads: 1 },
+  ])('rechecks only necessary UI config on re-login: %j', async ({ age, extra, reads }) => {
+    const start = Date.now();
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(start);
+    const { http, reply } = pending();
+    publish();
+    expect(http.get).toHaveBeenCalledTimes(1);
+    await reply(image, extra);
+    await data.removeAuthData();
+    await data.setAuthData(auth);
+    clock.mockReturnValue(start + age);
+    expect(data.device.list).toEqual([]);
+    http.get.mockClear();
+    http.get.mockReturnValueOnce(of({ status: 200, data: { image, ...extra } }));
+    publish();
+    expect(card().config.image).toBe(image);
+    publish();
+    expect(http.get).toHaveBeenCalledTimes(reads);
+    await new Promise(resolve => setTimeout(resolve, 0));
+    expect(card().config).toMatchObject({ image, ...extra });
+  });
+
+  it('retains a confirmed edit even when the first GET fails while the PATCH is pending', async () => {
+    const { service, http, result } = pending();
+    publish();
+    const patch = new Subject<{ status: number }>();
+    http.patch.mockReturnValueOnce(patch);
+    const saving = service.saveDeviceConfig(card(), { image });
+    result.error(new Error('offline'));
+    await new Promise(resolve => setTimeout(resolve, 0));
+    patch.next({ status: 200 });
+    patch.complete();
+    expect(await saving).toBe(true);
+    expect(lookup()).toBe(image);
+  });
+
+  it('never shows a different owner the same logical card artwork', async () => {
+    const { reply, http } = pending();
+    publish();
+    await reply(image);
+    await data.removeAuthData();
+    await data.setAuthData({ ...auth, uuid: 'owner-b' });
+    expect(data.device.list).toEqual([]);
+    data.loadGatewayData({ id: 'owner-b' } as any, [owner as any]);
+    expect(card().config.image).toBe(DEFAULT_INVENTORY_IMAGE);
+    expect(http.get).toHaveBeenCalledTimes(2);
+    expect(lookup()).toBe(image);
+  });
+
+  it.each(['removed', 'another account', 'region', 'disabled', 'same account new session', 'different type'])
+  ('cannot attach a late old receipt after %s', async change => {
+    const { reply } = pending();
+    publish();
+    const old = card();
+    if (change === 'removed') data.forgetOwnedDevice(firstId);
+    if (change === 'another account') {
+      await data.setAuthData({ ...auth, uuid: 'owner-b' });
+      data.loadGatewayData({ id: 'owner-b' } as any, [owner as any]);
+    }
+    if (change === 'region') localStorage.setItem('service-region', 'Global');
+    if (change === 'disabled') data.loadGatewayData(me, [{ ...owner, state: 'disabled' } as any]);
+    if (change === 'same account new session') { await data.setAuthData(auth); publish(); }
+    if (change === 'different type') data.loadGatewayData(me, [{ ...owner, deviceType: 'ble' } as any]);
+    await reply(image);
+    expect(old.config.image).toBe(DEFAULT_INVENTORY_IMAGE);
+    expect(card()?.config.image).not.toBe(image);
+    localStorage.setItem('service-region', 'China');
+    expect(lookup()).toBeUndefined();
+  });
+
+  it('keeps a confirmed image edit ahead of an older startup GET and never caches a failed PATCH', async () => {
+    const { service, http, reply } = pending();
+    publish();
+    http.patch.mockReturnValueOnce(of({ status: 409 }));
+    expect(await service.saveDeviceConfig(card(), { image })).toBe(false);
+    expect(lookup()).toBeUndefined();
+    expect(await service.saveDeviceConfig(card(), { image: otherImage })).toBe(true);
+    card().config.image = otherImage;
+    await reply(image);
+    expect(card().config.image).toBe(otherImage);
+    expect(lookup()).toBe(otherImage);
+  });
+
+  it('replaces a pending shared console read with one for the refreshed card and never persists shared artwork', async () => {
+    const { service, http } = createHarness([], data);
+    let finish!: (value: unknown) => void;
+    const receipt = (path: string) => ({ logicalDeviceId: firstId, name: 'Shared', revision: 1,
+      uiConfig: { image: path }, capabilities: { canCommand: false, canEditConsole: false, commandEndpointKeys: [] } });
+    const get = vi.fn().mockReturnValueOnce(new Promise(resolve => { finish = resolve; }))
+      .mockResolvedValueOnce(receipt(otherImage));
+    Object.assign(service, { consoles: { get } });
+    service.init();
+    const shared = { ...owner, share: { state: 'active', shareId: 'share-a', role: 'viewer', version: 1 } };
+    data.loadGatewayData(me, [], [shared as any]);
+    data.loadGatewayData(me, [], [shared as any]);
+    finish(receipt(image));
+    await vi.waitFor(() => expect(card().config.image).toBe(otherImage));
+    expect(get).toHaveBeenCalledTimes(2);
+    expect(http.get).not.toHaveBeenCalled();
+    expect(lookup()).toBeUndefined();
+  });
+});
 
 describe('DeviceService bbp2 state bridge', () => {
   it('maps snapshots and events into legacy device data using JSON-safe values', () => {
@@ -274,14 +486,16 @@ describe('DeviceService bbp2 state bridge', () => {
   });
 
   it('restores the saved UI component on startup without replacing V2 transport fields', async () => {
-    const device = makeDevice();
+    const data = new DataService();
+    await data.setAuthData(auth);
+    data.loadGatewayData(me, [owner as any]);
+    const device = data.getDevice(firstId)!;
     const notifications: Array<{ key: string; source?: string }> = [];
     device.subject.subscribe(event => notifications.push(event));
     const {
       http,
-      initCompleted,
       service,
-    } = createHarness([device]);
+    } = createHarness([device], data);
     http.get.mockReturnValue(of({
       status: 200,
       data: {
@@ -294,7 +508,7 @@ describe('DeviceService bbp2 state bridge', () => {
     }));
 
     service.init();
-    initCompleted.next(true);
+    data.initCompleted.next(true);
 
     await vi.waitFor(() => {
       expect(device.config.component).toBe('Customizer');

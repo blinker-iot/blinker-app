@@ -3,6 +3,7 @@ import { collectFeedbackDiagnosticSnapshot } from './feedback-diagnostics';
 import { App } from '@capacitor/app';
 import { Capacitor } from '@capacitor/core';
 import { vi } from 'vitest';
+import { BehaviorSubject, Subject } from 'rxjs';
 vi.mock('@capacitor/app', () => ({ App: { getInfo: vi.fn() } }));
 const diagnosticsMock = { collect: vi.fn(), render: vi.fn(), record: vi.fn() };
 import 'zone.js';
@@ -12,6 +13,7 @@ import {
   provideZoneChangeDetection,
 } from '@angular/core';
 import { ComponentFixture, TestBed } from '@angular/core/testing';
+import { COMPOSITION_BUFFER_MODE } from '@angular/forms';
 import { NavController } from '@ionic/angular';
 import { provideIonicAngular } from '@ionic/angular/standalone';
 import { provideTranslateService } from '@ngx-translate/core';
@@ -49,7 +51,14 @@ describe('FeedbackPage', () => {
   let feedbackService: {
     newFeedback: ReturnType<typeof vi.fn>;
   };
-  let session: {sessionEpoch: number; auth?: {uuid: string}};
+  let session: {
+    sessionEpoch: number;
+    auth?: { uuid: string };
+    isAuthCommitted: boolean;
+    user?: { id: string; email?: string; emailIsVirtual?: boolean; phone?: string };
+    userDataLoader: BehaviorSubject<boolean>;
+    authCommitCompleted: Subject<number>;
+  };
 
   beforeEach(async () => {
     localStorage.clear();
@@ -58,13 +67,15 @@ describe('FeedbackPage', () => {
     diagnosticsMock.collect.mockReset().mockResolvedValue(diagnosticFixture());
     diagnosticsMock.render.mockReset().mockImplementation(snapshot => renderContractSnapshot(snapshot));
     feedbackService = { newFeedback: vi.fn() };
-    session = { sessionEpoch: 1 };
+    session = { sessionEpoch: 1, isAuthCommitted: true,
+      userDataLoader: new BehaviorSubject(false), authCommitCompleted: new Subject<number>() };
 
     (FeedbackPage as unknown as {ctorParameters: () => unknown[]}).ctorParameters = () => [{type: FeedbackService}, {type: DataService}, {type: NavController}];
     await TestBed.configureTestingModule({
       imports: [FeedbackPage],
       providers: [
         provideZoneChangeDetection(),
+        { provide: COMPOSITION_BUFFER_MODE, useValue: true },
         provideIonicAngular(),
         provideTranslateService(),
         { provide: FeedbackService, useValue: feedbackService },
@@ -118,6 +129,194 @@ describe('FeedbackPage', () => {
     page = fixture.componentInstance;
     fixture.detectChanges();
   }
+
+  function openWithProfile(user: typeof session.user, owner = 'owner-a') {
+    session.sessionEpoch++;
+    session.auth = { uuid: owner };
+    session.user = user;
+    session.userDataLoader.next(!!user);
+    reopen();
+  }
+
+  function enterContact(value: string) {
+    const input: HTMLInputElement = fixture.nativeElement.querySelector('#feedback-email');
+    input.focus();
+    input.value = value;
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+    fixture.detectChanges();
+    return input;
+  }
+
+  it('prefers the current real email without saving profile data or retaining a blank visit’s diagnostics', async () => {
+    openWithProfile({ id: 'owner-a', email: '  me@example.invalid ', phone: '13800000000' });
+    await page.refreshDiagnostics();
+    await fixture.whenStable();
+    expect(fixture.nativeElement.querySelector('label[for="feedback-email"]').textContent).toContain('邮箱或手机号');
+    expect(fixture.nativeElement.querySelector('#feedback-email').value).toBe('me@example.invalid');
+    const saved = JSON.parse(localStorage.getItem('blinker_feedback_draft')!);
+    expect(saved.email).toBe('');
+    expect(saved.diagnosticsSnapshot).toBeNull();
+    session.user = { id: 'owner-a', email: 'updated@example.invalid' };
+    session.userDataLoader.next(true);
+    expect(page.email).toBe('updated@example.invalid');
+  });
+
+  it('uses an unmasked mobile for a virtual email and keeps it in the existing contact field only', async () => {
+    openWithProfile({ id: 'owner-a', email: 'alias@example.invalid', emailIsVirtual: true, phone: '+86 138-0000-0000' });
+    expect(page.email).toBe('+8613800000000');
+    page.includeDiagnostics = false;
+    page.onDiagnosticsChange();
+    await fixture.whenStable();
+    page.title = '问题';
+    page.content = '设备控制后一直没有任何响应';
+    page.onFormChange();
+    feedbackService.newFeedback.mockResolvedValue({status: 'complete', feedbackId: 7});
+    await page.submit();
+    expect(feedbackService.newFeedback.mock.calls[0][0]).toEqual({
+      title: '问题', content: '设备控制后一直没有任何响应', label: 'bug', email: '+8613800000000',
+    });
+  });
+
+  it('waits for a committed matching profile and never fills an old owner or masked contact', () => {
+    session.isAuthCommitted = false;
+    openWithProfile({ id: 'owner-a', email: 'current@example.invalid' });
+    expect(page.email).toBe('');
+    session.isAuthCommitted = true;
+    session.authCommitCompleted.next(session.sessionEpoch);
+    expect(page.email).toBe('current@example.invalid');
+    openWithProfile(session.user, 'owner-b');
+    expect(page.email).toBe('');
+    session.user = { id: 'owner-b', email: 'm***@example.invalid', phone: '138****0000' };
+    session.userDataLoader.next(true);
+    expect(page.email).toBe('');
+    session.user = { id: 'owner-b', phone: '13900000000' };
+    session.userDataLoader.next(true);
+    expect(page.email).toBe('13900000000');
+    session.sessionEpoch++;
+    session.auth = { uuid: 'owner-c' };
+    session.user = { id: 'owner-c', email: 'other@example.invalid' };
+    session.userDataLoader.next(true);
+    fixture.detectChanges();
+    expect(fixture.nativeElement.querySelector('#feedback-email')).toBeNull();
+    expect(page.email).not.toBe('other@example.invalid');
+    expect(feedbackService.newFeedback).not.toHaveBeenCalled();
+  });
+
+  it('keeps manual edits and an intentional clear across late profile updates and draft reopen', async () => {
+    openWithProfile(undefined);
+    await fixture.whenStable();
+    enterContact('custom@example.invalid');
+    session.user = { id: 'owner-a', email: 'late@example.invalid' };
+    session.userDataLoader.next(true);
+    expect(page.email).toBe('custom@example.invalid');
+    reopen();
+    await fixture.whenStable();
+    expect(page.email).toBe('custom@example.invalid');
+    enterContact('');
+    session.userDataLoader.next(true);
+    expect(page.email).toBe('');
+    reopen();
+    expect(page.email).toBe('');
+  });
+
+  it('does not overwrite another owner’s draft on automatic fill, refresh or exit', async () => {
+    const key = 'blinker_feedback_draft';
+    const previous = JSON.stringify({ ownerId: 'owner-b', email: 'previous@example.invalid', title: '草稿' });
+    localStorage.setItem(key, previous);
+    openWithProfile({ id: 'owner-a', email: 'current@example.invalid' });
+    await page.refreshDiagnostics();
+    expect(page.email).toBe('current@example.invalid');
+    fixture.destroy();
+    expect(localStorage.getItem(key)).toBe(previous);
+    expect(session.userDataLoader.observed).toBe(false);
+  });
+
+  it('offers login suffixes for email and no email candidates for phone input on an anonymous form', async () => {
+    await fixture.whenStable();
+    const field = enterContact('tester@G');
+    const option = fixture.nativeElement.querySelector('#feedback-emails [role=option]');
+    expect(option.textContent.trim()).toBe('tester@gmail.com');
+    option.click();
+    fixture.detectChanges();
+    expect(page.email).toBe('tester@gmail.com');
+    expect(fixture.nativeElement.querySelector('#feedback-emails')).toBeNull();
+    enterContact('12345@q');
+    for (const key of ['ArrowDown', 'Enter']) {
+      const event = new KeyboardEvent('keydown', { key, cancelable: true });
+      field.dispatchEvent(event);
+      expect(event.defaultPrevented).toBe(true);
+    }
+    expect(page.email).toBe('12345@qq.com');
+    for (const text of ['1', '+86', '138 0000 0000']) {
+      enterContact(text);
+      expect(fixture.nativeElement.querySelector('#feedback-emails')).toBeNull();
+    }
+    expect(feedbackService.newFeedback).not.toHaveBeenCalled();
+    feedbackService.newFeedback.mockResolvedValue({status: 'complete', feedbackId: 8});
+    await page.submit();
+    expect(feedbackService.newFeedback.mock.calls[0][0].email).toBe('13800000000');
+  });
+
+  it('rejects invalid contacts without sending feedback', async () => {
+    await fixture.whenStable();
+    for (const value of ['broken@', '138****0000', '123']) {
+      enterContact(value);
+      await page.submit();
+      expect(page.errorMessage).toBe('请输入有效的邮箱或手机号');
+    }
+    expect(feedbackService.newFeedback).not.toHaveBeenCalled();
+  });
+
+  it('blocks a buffered contact edit across submit and blur until a fresh explicit submit', async () => {
+    openWithProfile({ id: 'owner-a', email: 'first@example.invalid' });
+    page.includeDiagnostics = false;
+    page.onDiagnosticsChange();
+    page.title = '问题';
+    page.content = '设备控制后一直没有任何响应';
+    page.onFormChange();
+    fixture.detectChanges();
+    await fixture.whenStable();
+    const field: HTMLInputElement = fixture.nativeElement.querySelector('#feedback-email');
+    const form: HTMLFormElement = fixture.nativeElement.querySelector('form.feedback-form');
+    const submit: HTMLButtonElement = form.querySelector('button[type=submit]')!;
+    const key = 'blinker_feedback_draft';
+    const draft = localStorage.getItem(key);
+    expect(JSON.parse(draft!).title).toBe('问题');
+    expect(field.value).toBe('first@example.invalid');
+    field.focus();
+    field.dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true }));
+    field.value = 'second@outlook.co';
+    field.dispatchEvent(new InputEvent('input', { bubbles: true, isComposing: true }));
+    expect(page.email).toBe('first@example.invalid');
+    form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+    field.blur();
+    submit.click();
+    await fixture.whenStable();
+    expect(feedbackService.newFeedback).not.toHaveBeenCalled();
+    expect(localStorage.getItem(key)).toBe(draft);
+    field.dispatchEvent(new CompositionEvent('compositionend', { bubbles: true, data: field.value }));
+    fixture.detectChanges();
+    await fixture.whenStable();
+    expect(page.email).toBe('second@outlook.co');
+    expect(fixture.nativeElement.querySelector('#feedback-emails')).toBeNull();
+    expect(feedbackService.newFeedback).not.toHaveBeenCalled();
+    feedbackService.newFeedback.mockResolvedValue({ status: 'complete', feedbackId: 9 });
+    submit.click();
+    await fixture.whenStable();
+    expect(feedbackService.newFeedback).toHaveBeenCalledOnce();
+    expect(feedbackService.newFeedback.mock.calls[0][0].email).toBe('second@outlook.co');
+  });
+
+  it('does not post a stale contact when the DOM changed before its input event', async () => {
+    await fixture.whenStable();
+    const field = enterContact('first@example.invalid');
+    const draft = localStorage.getItem('blinker_feedback_draft');
+    field.value = 'second@example.invalid';
+    fixture.nativeElement.querySelector('button[type=submit]').click();
+    await fixture.whenStable();
+    expect(feedbackService.newFeedback).not.toHaveBeenCalled();
+    expect(localStorage.getItem('blinker_feedback_draft')).toBe(draft);
+  });
 
   it('shows the dimensions of the previewed draft and removes them on opt out', async () => {
     const screen = { width: 360, height: 760, pixelWidth: 720, pixelHeight: 1520,
@@ -728,7 +927,8 @@ describe('FeedbackPage', () => {
     reopen();
     page.title = '之前的标题';
     page.content = '这条反馈来自上一个会话';
-    page.email = 'old@example.invalid';
+    await fixture.whenStable();
+    enterContact('old@example.invalid');
     await page.refreshDiagnostics();
     const pending = deferred<FeedbackSubmitResult>();
     feedbackService.newFeedback.mockReturnValue(pending.promise);
@@ -792,7 +992,8 @@ describe('FeedbackPage', () => {
       status: 'complete',
       feedbackId: 3,
     });
-    page.email = 'user@example.com';
+    await fixture.whenStable();
+    enterContact('user@example.com');
     page.selectType('feature');
 
     await page.submit();

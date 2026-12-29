@@ -25,16 +25,27 @@ export class DeviceV2ShareInvitationService {
   private navigation?: object;
   private generation = 0;
   private previewEpoch = -1;
+  private deferredPreview?: { generation: number; epoch: number };
+  private resumeLink?: { visit: object; epoch: number; url?: string };
 
   constructor(private readonly data: DataService, private readonly sharing: DeviceV2SharingService) {
     let account = data.auth?.uuid;
     let epoch = data.sessionEpoch;
 
+    const resume = (committed: number) => {
+      if (this.deferredPreview?.epoch === committed && data.isAuthCommitted) void this.refresh();
+    };
+    data.authCommitCompleted?.subscribe(resume);
     data.authDataChanged.subscribe(() => {
       const next = data.auth?.uuid;
       // Token rotation and its storage rollback both emit without replacing
       // the session. Neither should retire an invitation already being handled.
-      if (next && account === next && epoch === data.sessionEpoch) return;
+      if (next && account === next && epoch === data.sessionEpoch) {
+        // A failed token write can restore the previous committed session.
+        resume(epoch);
+        return;
+      }
+      this.deferredPreview = undefined;
 
       // Preserve an anonymous invitation across initial login only. Account
       // switching/logout cannot carry an old member's confirmation forward.
@@ -59,6 +70,20 @@ export class DeviceV2ShareInvitationService {
   get hasPending(): boolean { return this.reference !== null; }
   get code(): string | null { return typeof this.reference === 'string' ? this.reference : null; }
 
+  // Android can deliver a link on either side of the foreground event.
+  // Keep at most one until the visible page has rechecked its old preview.
+  holdNativeLinkUntilRecheck(): (resume?: boolean) => void {
+    const visit = {};
+    this.resumeLink = { visit, epoch: this.data.sessionEpoch };
+    return (resume = false) => {
+      const held = this.resumeLink;
+      if (!held || held.visit !== visit) return;
+      this.resumeLink = undefined;
+      if (resume && held.url && held.epoch === this.data.sessionEpoch && this.data.isAuthCommitted &&
+          this.preparePastedInvitation(held.url, 'native')) void this.refresh();
+    };
+  }
+
   // Pasted and native invitations stay out of URLs, history and logs.
   // The receiving page loads the preview after navigation succeeds.
   preparePastedInvitation(input: string, source: 'home' | 'manual' | 'native' = 'home'): (() => void) | undefined {
@@ -67,7 +92,14 @@ export class DeviceV2ShareInvitationService {
     // Explicit native links and manual input may continue through login.
     // Never bind a paste to a replacement account still being saved.
     const anonymous = (source === 'manual' || source === 'native') && !this.data.auth;
-    if (!code || this.busy || (!anonymous && (!this.data.isAuthCommitted || !this.data.auth?.uuid))) return;
+    if (!code || (!anonymous && (!this.data.isAuthCommitted || !this.data.auth?.uuid))) return;
+    const held = this.resumeLink;
+    if (source === 'native' && held && held.epoch === this.data.sessionEpoch && this.reference &&
+        code !== this.reference && (this.state().phase === 'preview' || this.state().phase === 'loading')) {
+      held.url ??= input;
+      return;
+    }
+    if (this.busy) return;
     if (this.reference && (source !== 'native' || code === this.reference || !this.canReplaceInvitation())) return;
     return this.reserveNavigation(code);
   }
@@ -108,6 +140,7 @@ export class DeviceV2ShareInvitationService {
   private reserveNavigation(reference: ShareInvitationReference): () => void {
     // Early page entry can start and finish a preview before navigation settles.
     // Keep the visit distinct across refreshes and retries with the same code.
+    this.resumeLink = undefined;
     const visit = this.navigation = {};
     this.generation++;
     this.reference = reference;
@@ -121,6 +154,7 @@ export class DeviceV2ShareInvitationService {
   private stageReference(reference: ShareInvitationReference): boolean {
     if (JSON.stringify(this.reference) === JSON.stringify(reference) && this.busy) return true;
 
+    this.resumeLink = undefined;
     this.navigation = undefined;
     this.generation++;
 
@@ -136,7 +170,9 @@ export class DeviceV2ShareInvitationService {
   private get busy(): boolean { return ['loading', 'accepting', 'declining'].includes(this.state().phase); }
 
   clear(): void {
+    this.resumeLink = undefined;
     this.navigation = undefined;
+    this.deferredPreview = undefined;
     this.generation++;
 
     this.reference = null;
@@ -146,13 +182,28 @@ export class DeviceV2ShareInvitationService {
   }
 
   async refresh(): Promise<void> {
+    const pending = this.deferredPreview;
+    if (pending && this.current(pending.generation, pending.epoch) && this.data.isAuthCommitted) {
+      this.deferredPreview = undefined;
+      return this.loadPreview(pending.generation, pending.epoch);
+    }
     if (!this.reference || this.busy) return;
     if (!this.data.auth?.uuid) { this.state.set({ phase: 'login' }); return; }
 
-    const reference = this.reference, epoch = this.data.sessionEpoch, generation = ++this.generation;
-
+    const epoch = this.data.sessionEpoch, generation = ++this.generation;
     this.state.set({ phase: 'loading' });
+    // Page re-entry and old code routes may run before login storage settles.
+    // Resume only this read, never an accept or decline, for this exact visit.
+    if (!this.data.isAuthCommitted) {
+      this.deferredPreview = { generation, epoch };
+      return;
+    }
+    await this.loadPreview(generation, epoch);
+  }
 
+  private async loadPreview(generation: number, epoch: number): Promise<void> {
+    const reference = this.reference;
+    if (!reference || !this.current(generation, epoch)) return;
     try {
       const preview = await this.sharing.previewInvitation(reference);
 
@@ -162,15 +213,21 @@ export class DeviceV2ShareInvitationService {
 
       this.state.set({ phase: 'preview', preview });
     } catch (error) {
-      this.failed(generation, epoch, error);
+      this.failed(generation, epoch, error, 'preview');
     }
+  }
+
+  // Rotation keeps the account and epoch. Until storage settles, resume only
+  // the preview and require a fresh decision, leaving in-flight writes alone.
+  private canDecide(): boolean {
+    return this.previewEpoch === this.data.sessionEpoch && !!this.data.auth?.uuid && this.data.isAuthCommitted;
   }
 
   async accept(): Promise<void> {
     const view = this.state();
 
     if (view.phase !== 'preview' || view.preview?.state !== 'pending' || !this.reference) return;
-    if (this.previewEpoch !== this.data.sessionEpoch || !this.data.auth?.uuid) { await this.refresh(); return; }
+    if (!this.canDecide()) { await this.refresh(); return; }
 
     const reference = this.reference, epoch = this.data.sessionEpoch, generation = ++this.generation;
 
@@ -188,7 +245,7 @@ export class DeviceV2ShareInvitationService {
 
       this.state.set({ phase: 'accepted', result, preview: view.preview });
     } catch (error) {
-      this.failed(generation, epoch, error);
+      this.failed(generation, epoch, error, 'decision');
     }
   }
 
@@ -196,7 +253,7 @@ export class DeviceV2ShareInvitationService {
     const view = this.state();
 
     if (view.phase !== 'preview' || view.preview?.state !== 'pending' || !view.preview.targeted || !this.reference) return;
-    if (this.previewEpoch !== this.data.sessionEpoch || !this.data.auth?.uuid) { await this.refresh(); return; }
+    if (!this.canDecide()) { await this.refresh(); return; }
 
     const epoch = this.data.sessionEpoch, generation = ++this.generation;
 
@@ -212,11 +269,11 @@ export class DeviceV2ShareInvitationService {
 
       this.state.set({ phase: 'declined', message: result.state === 'declined' ? '已拒绝此次邀请，已有设备分享不受影响' : '该邀请已失效' });
     } catch (error) {
-      this.failed(generation, epoch, error);
+      this.failed(generation, epoch, error, 'decision');
     }
   }
 
-  private failed(generation: number, epoch: number, error: unknown): void {
+  private failed(generation: number, epoch: number, error: unknown, operation: 'preview' | 'decision'): void {
     if (!this.current(generation, epoch) || !this.reference) return;
     const item = error as { code?: string; error?: { errorCode?: string } };
     const code = item?.code || item?.error?.errorCode;
@@ -227,7 +284,11 @@ export class DeviceV2ShareInvitationService {
       this.state.set({ phase: 'consumed' });
       return;
     }
-    const invalidated = code === 'DEVICE_V2_SHARE_INVITATION_EXPIRED' ||
+    // An unusable preview can yield to another explicit link. A failed
+    // decision still needs a status recheck for the original invitation.
+    const unavailablePreview = operation === 'preview' &&
+      (code === 'DEVICE_V2_SHARE_OWNER_CANNOT_ACCEPT' || code === 'DEVICE_V2_DEVICE_NOT_FOUND');
+    const invalidated = unavailablePreview || code === 'DEVICE_V2_SHARE_INVITATION_EXPIRED' ||
       code === 'DEVICE_V2_SHARE_INVITATION_NOT_FOUND' || code === 'DEVICE_V2_SHARE_INVITATION_CONSUMED';
     this.state.set({ phase: 'error', message: invitationError(code), invalidatedEpoch: invalidated ? epoch : undefined });
   }

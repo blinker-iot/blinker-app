@@ -39,6 +39,31 @@ async function opened() { const f = setup(); f.instance.ionViewWillEnter(); awai
 function draft(f: ReturnType<typeof setup>) { f.instance.selectField('reading', true); f.instance.setEnabled(true); }
 describe('Online trends page lifecycle and save confirmation', () => {
   afterEach(() => { vi.restoreAllMocks(); vi.unstubAllEnvs(); });
+  it.each(['after leave', 'after destroy', 'no animation frames', 'Ionic unavailable'])(
+    'keeps the original trends read independent of the scroll host: %s', async reason => {
+      const f = setup(), pending = deferred<HTMLElement>();
+      const win = { addEventListener: vi.fn(), requestAnimationFrame: reason === 'no animation frames' ? undefined : vi.fn(),
+        cancelAnimationFrame: vi.fn() };
+      const scroll = { ownerDocument: { defaultView: win }, addEventListener: vi.fn() };
+      const content = { getScrollElement: vi.fn(() => reason === 'Ionic unavailable'
+        ? Promise.reject(new Error('scroll host unavailable')) : pending.promise) };
+      Object.assign(f.instance, { content });
+      try {
+        f.instance.ionViewWillEnter(); await settled(f.instance);
+        expect(content.getScrollElement).toHaveBeenCalledOnce();
+        expect(f.instance.state().rows).toHaveLength(1);
+        const { from, to } = f.instance.state();
+        if (reason === 'after leave') f.instance.ionViewWillLeave();
+        if (reason === 'after destroy') f.instance.ngOnDestroy();
+        pending.resolve(scroll as unknown as HTMLElement);
+        await Promise.resolve();
+        expect(win.addEventListener).not.toHaveBeenCalled();
+        expect(scroll.addEventListener).not.toHaveBeenCalled();
+        if (!reason.startsWith('after')) expect(f.instance.state()).toMatchObject({ ready: true, from, to, error: '' });
+        expect(f.history.detail).toHaveBeenCalledOnce(); expect(f.history.read).toHaveBeenCalledOnce();
+        expect(f.history.save).not.toHaveBeenCalled();
+      } finally { if (reason !== 'after destroy') f.instance.ngOnDestroy(); }
+    });
   it('waits for secure account restoration and the device catalog before cold policy/history reads', async () => {
     const f = setup(), auth = new BehaviorSubject(false), init = new BehaviorSubject(false);
     Object.assign(f.data, { auth: null, authRestoreCompleted: auth, initCompleted: init });
@@ -73,6 +98,20 @@ describe('Online trends page lifecycle and save confirmation', () => {
     expect(f.instance.windowPending).toBe(false); expect(f.history.read).toHaveBeenCalledTimes(calls);
     expect(f.history.detail).toHaveBeenCalledTimes(detailCalls); expect(f.history.save).not.toHaveBeenCalled(); f.instance.ngOnDestroy();
   });
+  it('reprojects an unchanged minute-only value on timezone change without turning it into a draft', async () => {
+    const offset = vi.spyOn(Date.prototype, 'getTimezoneOffset').mockReturnValue(0);
+    const to = Date.parse('2026-11-01T06:30:00Z');
+    vi.spyOn(Date, 'now').mockReturnValue(to);
+    const f = await opened();
+    f.instance.editEnd('2026-11-01T06:30');
+    expect(f.instance.windowPending).toBe(false);
+    f.visibility.active.next(false); offset.mockReturnValue(-480); f.visibility.active.next(true);
+    await settled(f.instance);
+    expect(f.instance.state().endInput).toBe('2026-11-01T14:30:00');
+    expect(f.instance.windowPending).toBe(false);
+    expect(f.history.read.mock.calls.at(-1)![1]).toEqual({ from: to - 86400000, to, limit: 50 });
+    expect(f.history.save).not.toHaveBeenCalled(); f.instance.ngOnDestroy();
+  });
   it('QA-2 New_York keeps an applied repeated-hour window pending-free without another query', async () => {
     vi.stubEnv('TZ', 'America/New_York');
 
@@ -104,7 +143,11 @@ describe('Online trends page lifecycle and save confirmation', () => {
     f.instance.ngOnDestroy();
   });
   it('confirms save immediately without waiting for/refetching list or falsely claiming recording', async () => {
-    const f = await opened(); draft(f); await f.instance.save();
+    const f = await opened(); draft(f);
+    const saving = f.instance.save();
+    expect(f.instance.canViewHistory).toBe(false);
+    await saving;
+    expect(f.instance.canViewHistory).toBe(true);
     expect(f.history.save).toHaveBeenCalledTimes(1); expect(f.history.read).toHaveBeenCalledTimes(1);
     expect(f.instance.state().notice).toContain('服务器已确认'); expect(f.instance.phaseLabel).toContain('等待在线样本');
     expect(f.instance.state().writeBlocked).toBe(false); f.instance.ngOnDestroy();
@@ -200,6 +243,32 @@ describe('Online trends page lifecycle and save confirmation', () => {
     await f.instance.refresh(); expect(f.instance.deviceName).toBe('客厅环境');
     f.instance.ngOnDestroy();
   });
+  it.each([403, 404, 'catalog'] as const)('requires explicit refresh after %s access loss even on foreground', async reason => {
+    const f = await opened();
+    try {
+      f.instance.changeKey('reading'); await settled(f.instance);
+      if (reason === 'catalog') {
+        f.device.config.disabled = true; f.data.deviceDataLoader.next(true);
+        f.device.config.disabled = false; f.data.deviceDataLoader.next(true);
+      } else {
+        draft(f);
+        f.history.save.mockRejectedValueOnce(new GatewayHttpError({ httpStatus: reason, code: 'DENIED', message: 'denied' }));
+        await f.instance.save();
+      }
+      const error = f.instance.state().error;
+      expect(error).toContain('权限');
+      f.visibility.active.next(false); f.visibility.active.next(true); await settled(f.instance);
+      expect(f.instance.canQuery).toBe(true);
+      expect(f.history.detail).toHaveBeenCalledTimes(2); expect(f.history.read).toHaveBeenCalledTimes(2);
+      expect(f.instance.state()).toMatchObject({ error, detail: null, rows: [], key: '', to: 0 });
+      expect(f.instance.canFilter).toBe(false); expect(f.instance.canSave).toBe(false);
+      await f.instance.refresh();
+      expect(f.history.detail).toHaveBeenCalledTimes(3); expect(f.history.read).toHaveBeenCalledTimes(3);
+      expect(f.history.read.mock.calls[2][1].key).toBeUndefined();
+      expect(f.instance.canFilter).toBe(true); expect(f.instance.state().error).toBe('');
+      expect(f.history.save).toHaveBeenCalledTimes(reason === 'catalog' ? 0 : 1);
+    } finally { f.instance.ngOnDestroy(); }
+  });
   it('keeps shares read-only even if cached ownership or the server hint disagrees', async () => {
     const f = await opened(); f.device.config.isShared = true; draft(f); await f.instance.save();
     expect(f.instance.canQuery).toBe(true); expect(f.instance.canConfigure).toBe(false); expect(f.history.save).not.toHaveBeenCalled();
@@ -268,6 +337,7 @@ describe('Online trends page lifecycle and save confirmation', () => {
       let index = 0, record = 500;
       f.history.read.mockImplementation(async (_id, query) => {
         const rows = Array.from({ length: counts[index] }, () => row(query, record--));
+        if (index === 4 && rows.length > 10) rows[10].key = 'retired_reading';
         if (last === 'invalid-tail' && index === 4) rows[37].state.cbor = 'Ag';
         const cursor = index < 4 || last === 'more' ? btoa(`p0${index}`) : null;
         ++index;
@@ -284,11 +354,14 @@ describe('Online trends page lifecycle and save confirmation', () => {
         if (last === 'invalid-tail') {
           expect(state.error).not.toBe('');
           expect(state.rows).toEqual([]);
+          expect(f.instance.keyOptions.some(field => field.key === 'retired_reading')).toBe(false);
           return;
         }
         expect(state.error).toBe('');
         expect(state.rows.map(r => r.id)).toEqual(Array.from({ length: 200 }, (_, n) => String(500 - n)));
         expect(f.instance.bounded).toBe(last !== 'exact');
+        expect(state.rows.some(item => item.key === 'retired_reading')).toBe(false);
+        expect(f.instance.keyOptions.some(field => field.key === 'retired_reading')).toBe(last !== 'exact');
         expect(f.instance.canLoadMore).toBe(false);
         expect(state.nextCursor).toBe(last === 'more' ? btoa('p04') : null);
         await f.instance.loadMore();
@@ -297,6 +370,7 @@ describe('Online trends page lifecycle and save confirmation', () => {
         await f.instance.refresh();
         expect(f.instance.bounded).toBe(false);
         expect(f.instance.state().rows).toEqual([]);
+        expect(f.instance.keyOptions.some(field => field.key === 'retired_reading')).toBe(false);
       } finally { f.instance.ngOnDestroy(); }
     });
   }
@@ -324,6 +398,20 @@ describe('Online trends page lifecycle and save confirmation', () => {
     f.instance.latestWindow(); await settled(f.instance);
     expect(f.instance.state().to).toBe(now + 7200000); expect(f.instance.state().to - f.instance.state().from).toBe(86400000);
     f.instance.ngOnDestroy();
+  });
+  it('retains an unapplied time across width changes and queries it only on explicit apply', async () => {
+    vi.spyOn(Date, 'now').mockReturnValue(now);
+    const f = await opened(), draftEnd = '2023-11-12T12:00';
+    f.instance.editEnd(draftEnd);
+    f.instance.changeRange(3600000); await settled(f.instance);
+    expect(f.history.read.mock.calls.at(-1)![1]).toEqual({ from: now - 3600000, to: now, limit: 50 });
+    expect(f.instance.state().endInput).toBe(draftEnd);
+    expect(f.instance.canApplyWindow).toBe(true);
+    f.instance.applyWindow(); await settled(f.instance);
+    const to = new Date(2023, 10, 12, 12, 0).getTime();
+    expect(f.history.read.mock.calls.at(-1)![1]).toEqual({ from: to - 3600000, to, limit: 50 });
+    expect(f.instance.windowPending).toBe(false);
+    expect(f.history.save).not.toHaveBeenCalled(); f.instance.ngOnDestroy();
   });
   it('changes width around the fixed end and flips adjacent windows without reusing a cursor', async () => {
     vi.spyOn(Date, 'now').mockReturnValue(now); const f = await opened();
@@ -377,6 +465,11 @@ describe('Online trends page lifecycle and save confirmation', () => {
   it.each([403, 404])('clears policy and rows after actual HTTP %i permission denial', async status => {
     const f = await opened(); f.history.read.mockRejectedValueOnce(new GatewayHttpError({ httpStatus: status, code: 'DENIED', message: 'denied' }));
     await f.instance.refresh(); expect(f.instance.state().detail).toBeNull(); expect(f.instance.state().rows).toEqual([]);
+    const reads = f.history.read.mock.calls.length;
+    f.instance.editEnd('2023-11-12T12:00');
+    expect(f.instance.state().endInput).toBe('');
+    f.instance.changeRange(3600000); f.instance.latestWindow(); f.instance.changeKey('');
+    expect(f.history.read).toHaveBeenCalledTimes(reads);
     expect(f.instance.canConfigure).toBe(false); expect(f.instance.state().error).toContain('权限'); f.instance.ngOnDestroy();
   });
   it.each(['policy', 'history'] as const)('honours a late %s denial after the parallel read failed transiently', async source => {
