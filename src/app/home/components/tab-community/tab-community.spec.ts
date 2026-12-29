@@ -1,10 +1,12 @@
 import { TestBed } from '@angular/core/testing';
 import { NavigationCancel, NavigationEnd, provideRouter, Router } from '@angular/router';
-import { provideIonicAngular } from '@ionic/angular/standalone';
+import { ModalController, provideIonicAngular } from '@ionic/angular/standalone';
 import { TranslateService, provideTranslateService } from '@ngx-translate/core';
 import { EMPTY, Subject } from 'rxjs';
 import { PROJECT_FEED, publicProjectCards } from './project-feed';
 import { TabCommunityComponent } from './tab-community';
+import { OfficialTemplateOverlayComponent, type TemplateOverlayContent } from './official-template-overlay';
+import type { DataService } from '../../../core/services/data.service';
 import { officialTemplates } from './official-templates';
 import workspace from '../../../../../angular.json';
 
@@ -49,7 +51,7 @@ describe('discover local content filtering', () => {
     const router: Pick<Router, 'events'> = { events: EMPTY };
     return new TabCommunityComponent({
       instant: (key: string) => labels[key.replace(/^COMMUNITY\./, '')] ?? key,
-    } as TranslateService, router as unknown as Router);
+    } as TranslateService, router as unknown as Router, {} as ModalController, {} as DataService);
   }
 
   it.each(categories)('filters %s consistently across stories and products', (id, stories, products) => {
@@ -86,27 +88,43 @@ describe('discover local content filtering', () => {
 });
 
 describe('official template overlay ownership', () => {
-  function community() {
-    const events = new Subject<NavigationEnd | NavigationCancel>();
-    const page = new TabCommunityComponent({} as TranslateService, { events } as unknown as Router);
-    return { page, events };
+  function modal() {
+    const el = document.createElement('div');
+    return Object.assign(el, {
+      present: vi.fn(async (): Promise<void> => {}),
+      dismiss: vi.fn(async () => true),
+      remove: vi.fn(),
+      fire: (event: string) => el.dispatchEvent(new CustomEvent(event)),
+    });
   }
 
-  function opened() {
-    const { page, events } = community();
-    page.openTemplate(officialTemplates[0]);
-    const dismiss = vi.fn(async () => true);
-    page.detailOverlay = { dismiss };
-    return { page, events, view: page.detail!, dismiss };
+  function community() {
+    const events = new Subject<NavigationEnd | NavigationCancel>();
+    const create = vi.fn(async (_options: Parameters<ModalController['create']>[0]) => modal());
+    const data = { sessionEpoch: 1, auth: { uuid: 'one' } };
+    const page = new TabCommunityComponent({} as TranslateService, { events } as unknown as Router,
+      { create } as unknown as ModalController, data as unknown as DataService);
+    const content = (index: number) => create.mock.calls[index][0].componentProps!['content'] as TemplateOverlayContent;
+    return { page, events, data, create, content };
+  }
+
+  async function opened() {
+    const f = community();
+    const dialog = modal();
+    f.create.mockResolvedValueOnce(dialog);
+    await f.page.openTemplate(officialTemplates[0]);
+    expect(dialog.present).toHaveBeenCalledTimes(1);
+    return { ...f, view: f.page.detail!, dialog, dismiss: dialog.dismiss };
   }
 
   it('closes both sibling overlays on external navigation without relying on a tab leave callback', async () => {
-    const { page, events, view, dismiss } = opened();
-    const pictureDismiss = vi.fn(async () => true);
-    page.openPicture(view.item.projectImages[0].path, view);
+    const { page, events, view, dismiss, create } = await opened();
+    const photo = modal(), pictureDismiss = photo.dismiss;
+    create.mockResolvedValueOnce(photo);
+    await page.openPicture(view.item.projectImages[0].path, view);
     const image = page.picture!;
     expect(image.owner).toBe(view);
-    page.pictureOverlay = { dismiss: pictureDismiss };
+    expect(photo.present).toHaveBeenCalledTimes(1);
     events.next(new NavigationCancel(1, '/device/a', 'cancelled'));
     expect(pictureDismiss).not.toHaveBeenCalled();
     expect(dismiss).not.toHaveBeenCalled();
@@ -122,33 +140,34 @@ describe('official template overlay ownership', () => {
     expect(events.observed).toBe(false);
   });
 
-  function withPicture() {
-    const fixture = opened();
+  async function withPicture() {
+    const fixture = await opened();
     const { page, view } = fixture;
-    page.openPicture(view.item.screenshot.path, view);
-    const pictureDismiss = vi.fn(async () => true);
-    page.pictureOverlay = { dismiss: pictureDismiss };
-    return { ...fixture, pictureDismiss, image: page.picture! };
+    const photo = modal();
+    fixture.create.mockResolvedValueOnce(photo);
+    await page.openPicture(view.item.screenshot.path, view);
+    expect(photo.present).toHaveBeenCalledTimes(1);
+    return { ...fixture, photo, pictureDismiss: photo.dismiss, image: page.picture! };
   }
 
-  function withDelayedPictureExit() {
-    const fixture = withPicture();
+  async function withDelayedPictureExit() {
+    const fixture = await withPicture();
     let hidden!: (ok: boolean) => void;
     fixture.pictureDismiss.mockImplementationOnce(() => new Promise<boolean>(resolve => { hidden = resolve; }));
     return { ...fixture, finishHiding: () => hidden(true) };
   }
 
   it('shares the whole leave operation and waits past picture didDismiss for Ionic to finish hiding it', async () => {
-    const { page, events, view, image, pictureDismiss, dismiss, finishHiding } = withDelayedPictureExit();
+    const { page, events, view, image, photo, pictureDismiss, dismiss, finishHiding } = await withDelayedPictureExit();
     const closing = page.closeTemplate(view);
-    page.overlayWillDismiss(image);
+    photo.fire('ionModalWillDismiss');
     page.ionViewWillLeave();
     events.next(new NavigationEnd(3, '/home/device', '/home/device'));
     expect(page.closeTemplate(view)).toBe(closing);
     expect(page.closePicture(image)).toBe(image.closing);
     expect(pictureDismiss).toHaveBeenCalledTimes(1);
     expect(dismiss).not.toHaveBeenCalled();
-    page.pictureDismissed(image);
+    photo.fire('ionModalDidDismiss');
     await Promise.resolve();
     expect(page.picture).toBeUndefined();
     expect(page.closeTemplate(view)).toBe(closing);
@@ -161,9 +180,9 @@ describe('official template overlay ownership', () => {
   });
 
   it('waits for a close button dismissal even if navigation starts just after picture didDismiss', async () => {
-    const { page, view, image, pictureDismiss, dismiss, finishHiding } = withDelayedPictureExit();
+    const { page, view, image, photo, pictureDismiss, dismiss, finishHiding } = await withDelayedPictureExit();
     const pictureExit = page.closePicture(image);
-    page.pictureDismissed(image);
+    photo.fire('ionModalDidDismiss');
     const closing = page.closeTemplate(view);
     await Promise.resolve();
     expect(dismiss).not.toHaveBeenCalled();
@@ -175,21 +194,21 @@ describe('official template overlay ownership', () => {
   });
 
   it('waits for an in-progress backdrop dismissal without starting another picture animation', async () => {
-    const { page, view, image, pictureDismiss, dismiss } = withPicture();
-    page.overlayWillDismiss(image);
+    const { page, view, photo, pictureDismiss, dismiss } = await withPicture();
+    photo.fire('ionModalWillDismiss');
     const closing = page.closeTemplate(view);
     page.ionViewWillLeave();
     await Promise.resolve();
     expect(pictureDismiss).not.toHaveBeenCalled();
     expect(dismiss).not.toHaveBeenCalled();
-    page.pictureDismissed(image);
+    photo.fire('ionModalDidDismiss');
     expect(dismiss).not.toHaveBeenCalled();
     expect(await closing).toBe(true);
     expect(dismiss).toHaveBeenCalledTimes(1);
   });
 
   it.each(['false', 'throw'] as const)('keeps both views when picture dismiss returns %s and allows a retry', async failure => {
-    const { page, view, events, image, pictureDismiss, dismiss } = withPicture();
+    const { page, view, events, image, pictureDismiss, dismiss } = await withPicture();
     if (failure === 'false') pictureDismiss.mockResolvedValueOnce(false);
     else pictureDismiss.mockImplementationOnce(() => { throw new Error('picture dismissal'); });
     expect(await page.closeTemplate(view)).toBe(false);
@@ -208,7 +227,7 @@ describe('official template overlay ownership', () => {
   });
 
   it('retries only the detail if the picture closed but the detail dismissal failed', async () => {
-    const { page, view, pictureDismiss, dismiss } = withPicture();
+    const { page, view, pictureDismiss, dismiss } = await withPicture();
     dismiss.mockRejectedValueOnce(new Error('detail dismissal'));
     expect(await page.closeTemplate(view)).toBe(false);
     expect(page.picture).toBeUndefined();
@@ -220,14 +239,14 @@ describe('official template overlay ownership', () => {
   });
 
   it('does not dismiss a replacement detail when the earlier picture finishes late', async () => {
-    const { page, view, image, dismiss, finishHiding } = withDelayedPictureExit();
+    const { page, view, create, dialog, photo, dismiss, finishHiding } = await withDelayedPictureExit();
     const closing = page.closeTemplate(view);
-    page.pictureDismissed(image);
-    page.templateDismissed(view);
-    page.openTemplate(view.item);
+    photo.fire('ionModalDidDismiss');
+    dialog.fire('ionModalDidDismiss');
+    const replacement = modal(), nextDismiss = replacement.dismiss;
+    create.mockResolvedValueOnce(replacement);
+    await page.openTemplate(view.item);
     const next = page.detail!;
-    const nextDismiss = vi.fn(async () => true);
-    page.detailOverlay = { dismiss: nextDismiss };
     finishHiding();
     expect(await closing).toBe(false);
     expect(dismiss).not.toHaveBeenCalled();
@@ -239,13 +258,14 @@ describe('official template overlay ownership', () => {
   });
 
   it.each(['navigation', 'leave', 'destroy'] as const)('retires the standalone poster on %s', async reason => {
-    const { page, events } = community();
-    page.openPicture(page.poster.path);
+    const { page, events, create } = community();
+    const poster = modal(), dismiss = poster.dismiss;
+    create.mockResolvedValueOnce(poster);
+    await page.openPicture(page.poster.path);
     const image = page.picture!;
     expect(image.path).toBe(page.poster.path);
     expect(page.detail).toBeUndefined();
-    const dismiss = vi.fn(async () => true);
-    page.pictureOverlay = { dismiss };
+    expect(poster.present).toHaveBeenCalledTimes(1);
     events.next(new NavigationEnd(1, '/home/community', '/home/community#templates'));
     expect(dismiss).not.toHaveBeenCalled();
     if (reason === 'navigation') events.next(new NavigationEnd(2, '/home/device', '/home/device'));
@@ -259,27 +279,24 @@ describe('official template overlay ownership', () => {
   });
 
   it('ignores late events and resolution from an earlier opening of the same image', async () => {
-    const { page, view, events, dismiss } = opened();
+    const { page, view, events, create, dismiss, image: first, photo, content, finishHiding } = await withDelayedPictureExit();
     const path = view.item.screenshot.path;
-    page.openPicture(path, view);
-    const first = page.picture!;
     first.zoomed = true;
-    let finish!: (ok: boolean) => void;
-    page.pictureOverlay = { dismiss: () => new Promise<boolean>(resolve => { finish = resolve; }) };
     const closing = page.closePicture(first);
-    page.pictureDismissed(first);
+    photo.fire('ionModalDidDismiss');
     expect(page.detail).toBe(view);
     expect(events.observed).toBe(true);
-    page.openPicture(path, view);
+    const replacement = modal(), nextDismiss = replacement.dismiss;
+    create.mockResolvedValueOnce(replacement);
+    await page.openPicture(path, view);
     const next = page.picture!;
     expect(next).not.toBe(first);
     expect(next.zoomed).toBe(false);
-    const nextDismiss = vi.fn(async () => true);
-    page.pictureOverlay = { dismiss: nextDismiss };
-    finish(true);
+    finishHiding();
     await closing;
-    page.picturePresented(first);
-    page.pictureDismissed(first);
+    content(1).close();
+    photo.fire('ionModalWillDismiss');
+    photo.fire('ionModalDidDismiss');
     await page.closePicture(first);
     expect(page.picture).toBe(next);
     expect(next.opened).toBe(true);
@@ -292,7 +309,7 @@ describe('official template overlay ownership', () => {
   });
 
   it('cannot open a picture from a retired detail, an arbitrary path or a different template', async () => {
-    const { page, view } = opened();
+    const { page, view } = await opened();
     page.openPicture(officialTemplates[1].screenshot.path, view);
     page.openPicture(page.poster.path);
     expect(page.picture).toBeUndefined();
@@ -303,7 +320,7 @@ describe('official template overlay ownership', () => {
   });
 
   it('dismisses only after a committed route change even if the tab receives no further view checks', async () => {
-    const { page, events, view, dismiss } = opened();
+    const { page, events, view, dismiss } = await opened();
     events.next(new NavigationCancel(1, '/guide/key', 'cancelled'));
     events.next(new NavigationEnd(2, '/home/community', '/home/community?from=home'));
     events.next(new NavigationEnd(3, '/home/community', '/home/community#templates'));
@@ -318,7 +335,7 @@ describe('official template overlay ownership', () => {
   });
 
   it('coalesces simultaneous close signals and ignores a late dismissal from an earlier template', async () => {
-    const { page, events, view, dismiss } = opened();
+    const { page, events, view, dismiss, create, dialog, content } = await opened();
     let finish!: (ok: boolean) => void;
     dismiss.mockImplementationOnce(() => new Promise<boolean>(resolve => { finish = resolve; }));
     const closing = page.closeTemplate(view);
@@ -327,16 +344,19 @@ describe('official template overlay ownership', () => {
     expect(view.opened).toBe(false);
     expect(page.detail).toBe(view);
     expect(dismiss).toHaveBeenCalledTimes(1);
-    page.templateDismissed(view);
+    dialog.fire('ionModalDidDismiss');
     page.ionViewWillEnter();
-    page.openTemplate(officialTemplates[1]);
+    const replacement = modal(), nextDismiss = replacement.dismiss;
+    create.mockResolvedValueOnce(replacement);
+    await page.openTemplate(officialTemplates[1]);
     const next = page.detail!;
-    const nextDismiss = vi.fn(async () => true);
-    page.detailOverlay = { dismiss: nextDismiss };
     finish(true);
     await closing;
-    page.templatePresented(view);
-    page.templateDismissed(view);
+    content(0).close();
+    content(0).enlarge(view.item.screenshot.path);
+    dialog.fire('ionModalWillDismiss');
+    dialog.fire('ionModalDidDismiss');
+    expect(page.picture).toBeUndefined();
     await page.closeTemplate(view);
     expect(next.item).toBe(officialTemplates[1]);
     expect(page.detail).toBe(next);
@@ -348,22 +368,204 @@ describe('official template overlay ownership', () => {
   });
 
   it('dismisses a late first presentation only when the same view has already retired', async () => {
-    const { page, view, dismiss } = opened();
-    page.templatePresented(view);
-    expect(dismiss).not.toHaveBeenCalled();
-    dismiss.mockResolvedValueOnce(false);
+    const { page, create, content } = community();
+    const dialog = modal();
+    let presented!: () => void;
+    dialog.present.mockImplementationOnce(() => new Promise<void>(resolve => { presented = resolve; }));
+    dialog.dismiss.mockResolvedValueOnce(false);
+    create.mockResolvedValueOnce(dialog);
+    const pending = page.openTemplate(officialTemplates[0]);
+    await Promise.resolve();
+    expect(dialog.present).toHaveBeenCalledTimes(1);
+    const view = page.detail!;
     page.ionViewWillLeave();
-    await Promise.resolve();
-    expect(page.detail).toBe(view);
+    const closing = view.closing!;
     expect(view.opened).toBe(false);
-    page.templatePresented(view);
-    await Promise.resolve();
-    expect(dismiss).toHaveBeenCalledTimes(2);
+    expect(dialog.dismiss).not.toHaveBeenCalled();
+    presented();
+    await pending;
+    expect(await closing).toBe(false);
+    expect(page.detail).toBe(view);
+    expect(dialog.dismiss).toHaveBeenCalledTimes(1);
+    content(0).close();
+    await view.closing;
+    expect(dialog.dismiss).toHaveBeenCalledTimes(2);
     expect(page.detail).toBeUndefined();
   });
 
+  it.each(['leave', 'account', 'destroy'] as const)('discards only its own unpresented controller after %s', async reason => {
+    const { page, create, content, data } = community();
+    const old = modal(), next = modal();
+    let release!: (value: typeof old) => void;
+    create.mockImplementationOnce(() => new Promise<typeof old>(resolve => { release = resolve; }));
+    const pending = page.openTemplate(officialTemplates[0]);
+    const stale = page.detail!;
+    if (reason === 'account') data.sessionEpoch++;
+    else if (reason === 'destroy') page.ngOnDestroy();
+    else {
+      page.ionViewWillLeave();
+      expect(stale.opened).toBe(false);
+      page.ionViewWillEnter();
+      create.mockResolvedValueOnce(next);
+      await page.openTemplate(stale.item);
+    }
+    release(old);
+    await pending;
+    expect(old.remove).toHaveBeenCalledTimes(1);
+    expect(old.present).not.toHaveBeenCalled();
+    expect(old.dismiss).not.toHaveBeenCalled();
+    content(0).close();
+    content(0).enlarge(stale.item.screenshot.path);
+    expect(page.picture).toBeUndefined();
+    expect(stale.opened).toBe(false);
+    if (reason === 'leave') {
+      expect(page.detail).not.toBe(stale);
+      expect(page.detail?.opened).toBe(true);
+      expect(next.present).toHaveBeenCalledTimes(1);
+      expect(next.dismiss).not.toHaveBeenCalled();
+      expect(next.remove).not.toHaveBeenCalled();
+    } else expect(page.detail).toBeUndefined();
+    page.ngOnDestroy();
+  });
+
+  it('discards a late picture without presenting it over another detail', async () => {
+    const { page, view, create, dismiss, content } = await opened();
+    const photo = modal(), next = modal();
+    let release!: (el: typeof photo) => void;
+    create.mockImplementationOnce(() => new Promise<typeof photo>(resolve => { release = resolve; }));
+    const pending = page.openPicture(view.item.screenshot.path, view);
+    const image = page.picture!;
+    expect(await page.closeTemplate(view)).toBe(true);
+    expect(dismiss).toHaveBeenCalledTimes(1);
+    expect(image.opened).toBe(false);
+    create.mockResolvedValueOnce(next);
+    await page.openTemplate(officialTemplates[1]);
+    release(photo);
+    await pending;
+    content(1).close();
+    expect(photo.remove).toHaveBeenCalledTimes(1);
+    expect(photo.present).not.toHaveBeenCalled();
+    expect(page.detail?.item).toBe(officialTemplates[1]);
+    expect(next.dismiss).not.toHaveBeenCalled();
+    expect(next.remove).not.toHaveBeenCalled();
+    page.ngOnDestroy();
+  });
+
+  it('discards a picture created after a gesture has started retiring its detail', async () => {
+    const { page, view, create, dialog } = await opened();
+    const photo = modal();
+    create.mockResolvedValueOnce(photo);
+    const pending = page.openPicture(view.item.screenshot.path, view);
+    dialog.fire('ionModalWillDismiss');
+    await pending;
+    expect(page.picture).toBeUndefined();
+    expect(photo.present).not.toHaveBeenCalled();
+    expect(photo.remove).toHaveBeenCalledTimes(1);
+    expect(page.detail).toBe(view);
+    expect(view.opened).toBe(false);
+    dialog.fire('ionModalDidDismiss');
+    expect(page.detail).toBeUndefined();
+  });
+
+  it('waits for the picture enter transition on tab destruction before closing either overlay', async () => {
+    const { page, view, create, dismiss } = await opened();
+    const photo = modal();
+    let presented!: () => void;
+    photo.present.mockImplementationOnce(() => new Promise<void>(resolve => { presented = resolve; }));
+    create.mockResolvedValueOnce(photo);
+    const pending = page.openPicture(view.item.screenshot.path, view);
+    await Promise.resolve();
+    expect(photo.present).toHaveBeenCalledTimes(1);
+    const image = page.picture!;
+    page.ngOnDestroy();
+    const closing = view.closing;
+    expect(view.opened).toBe(false);
+    expect(image.opened).toBe(false);
+    expect(photo.dismiss).not.toHaveBeenCalled();
+    expect(dismiss).not.toHaveBeenCalled();
+    presented();
+    await pending;
+    expect(await closing).toBe(true);
+    expect(photo.dismiss).toHaveBeenCalledTimes(1);
+    expect(dismiss).toHaveBeenCalledTimes(1);
+    expect(photo.dismiss.mock.invocationCallOrder[0]).toBeLessThan(dismiss.mock.invocationCallOrder[0]);
+  });
+
+  it('finishes the detail exit if its pending picture rejects before willPresent on leave', async () => {
+    const { page, view, create, dismiss, events } = await opened();
+    const photo = modal();
+    let reject!: (error: Error) => void;
+    photo.present.mockImplementationOnce(() => new Promise<void>((_, fail) => { reject = fail; }));
+    create.mockResolvedValueOnce(photo);
+    const pending = page.openPicture(view.item.screenshot.path, view);
+    await Promise.resolve();
+    expect(photo.present).toHaveBeenCalledTimes(1);
+    const image = page.picture!;
+    page.ionViewWillLeave();
+    const pictureExit = image.closing, detailExit = view.closing;
+    expect(image.opened).toBe(false);
+    expect(view.opened).toBe(false);
+    expect(dismiss).not.toHaveBeenCalled();
+    reject(new Error('enter failed'));
+    await pending;
+    expect(await pictureExit).toBe(true);
+    expect(await detailExit).toBe(true);
+    expect(photo.remove).toHaveBeenCalledTimes(1);
+    expect(photo.dismiss).not.toHaveBeenCalled();
+    expect(dismiss).toHaveBeenCalledTimes(1);
+    expect(photo.remove.mock.invocationCallOrder[0]).toBeLessThan(dismiss.mock.invocationCallOrder[0]);
+    expect(page.picture).toBeUndefined();
+    expect(page.detail).toBeUndefined();
+    expect(events.observed).toBe(false);
+  });
+
+  it('retains both controller handles across tab destruction until the picture has finished exiting', async () => {
+    const { page, view, create, events, image, photo, dismiss, finishHiding, content } = await withDelayedPictureExit();
+    expect(create.mock.calls.map(([opts]) => opts.component)).toEqual([
+      OfficialTemplateOverlayComponent, OfficialTemplateOverlayComponent,
+    ]);
+    expect(create.mock.calls[1][0].cssClass).toBe('official-template-picture');
+    expect(content(0).detail).toBe(view);
+    expect(content(1).picture).toBe(image);
+    events.next(new NavigationEnd(8, '/home/device', '/home/device'));
+    const closing = view.closing;
+    page.ngOnDestroy();
+    expect(events.observed).toBe(false);
+    expect(view.opened).toBe(false);
+    expect(image.opened).toBe(false);
+    photo.fire('ionModalWillDismiss');
+    photo.fire('ionModalDidDismiss');
+    await Promise.resolve();
+    expect(dismiss).not.toHaveBeenCalled();
+    finishHiding();
+    expect(await closing).toBe(true);
+    expect(photo.dismiss).toHaveBeenCalledTimes(1);
+    expect(dismiss).toHaveBeenCalledTimes(1);
+    expect(page.detail).toBeUndefined();
+  });
+
+  it.each(['create', 'present'] as const)('releases a failed %s and allows a new opening', async reason => {
+    const { page, create, events } = community();
+    const failed = modal();
+    if (reason === 'create') create.mockRejectedValueOnce(new Error('create'));
+    else {
+      failed.present.mockRejectedValueOnce(new Error('present'));
+      create.mockResolvedValueOnce(failed);
+    }
+    await page.openTemplate(officialTemplates[0]);
+    expect(page.detail).toBeUndefined();
+    expect(events.observed).toBe(false);
+    expect(failed.remove).toHaveBeenCalledTimes(reason === 'create' ? 0 : 1);
+    const next = modal();
+    create.mockResolvedValueOnce(next);
+    await page.openTemplate(officialTemplates[0]);
+    expect(next.present).toHaveBeenCalledTimes(1);
+    expect(page.detail?.opened).toBe(true);
+    page.ngOnDestroy();
+  });
+
   it('does not claim a refused or rejected exit, and allows another explicit close', async () => {
-    const { page, view, dismiss } = opened();
+    const { page, view, dismiss } = await opened();
     dismiss.mockResolvedValueOnce(false).mockRejectedValueOnce(new Error('overlay'));
     await page.closeTemplate(view);
     expect(page.detail).toBe(view);

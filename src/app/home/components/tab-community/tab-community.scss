@@ -403,31 +403,7 @@ ion-content {
 
 :host-context([dir="rtl"]) .template-poster i { right: auto; left: 10px; }
 
-.expanded-picture {
-  display: flex;
-  overflow: auto;
-  height: 100%;
-  background: #141619;
-  img { display: block; flex: none; width: 100%; height: auto; margin: auto; }
-  img.zoomed { width: 220%; max-width: none; }
-  .zoom { right: 66px; }
-  button {
-    position: fixed;
-    top: calc(var(--ion-safe-area-top, 0px) + 8px);
-    right: 10px;
-    width: 48px;
-    height: 48px;
-    font-size: 20px;
-  }
-}
-
-// Ionic can move the inline modal outside this tab's host.
-::ng-deep [dir="rtl"] ion-modal.official-template-picture .expanded-picture {
-  button { right: auto; left: 10px; }
-  .zoom { right: auto; left: 66px; }
-}
-
-.template-poster i, .expanded-picture button {
+.template-poster i {
   padding: 10px;
   border-radius: 50%;
   color: #fff;
