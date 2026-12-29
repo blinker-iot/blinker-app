@@ -95,6 +95,51 @@ describe('OriginalLayoutApplyService', () => {
     expect(f.themes.readNative(id)).toBe('modern');
   });
 
+  it.each(['absent', 'modern', 'linked', 'replaced', 'deleted'] as const)(
+    'rolls back only its own template theme after a failed read-back (%s)', async scenario => {
+      const f = templateTarget();
+      const board = storeOriginalDraft(f.key, empty, entries, originalSkin(empty))!;
+      const linkedMode = scenario === 'linked' || scenario === 'replaced';
+      const home = homeCardStyle();
+      try {
+        if (linkedMode) {
+          const link = new ThemeLinkService(f.data as unknown as DataService, { get: () => ({ theme: 'light' }) } as never);
+          expect(link.selectDevice('natural')).toBe(true);
+          expect(f.themes.saveNative('other', 'legacy')).toBe(true);
+        } else if (scenario !== 'absent') {
+          expect(f.themes.saveNative(id, 'modern')).toBe(true);
+        }
+        const plan = await f.service.prepareTemplate(f.device, template, () => true);
+        const prefix = linkedMode ? 'blinker:theme-link:1:' : 'blinker:native-device-theme:1:';
+        const read = localStorage.getItem.bind(localStorage);
+        const write = localStorage.setItem.bind(localStorage);
+        let themeKey = '', failed = false;
+        let previous: string | null = null;
+        vi.spyOn(localStorage, 'setItem').mockImplementation((name, value) => {
+          if (!themeKey && name.startsWith(prefix)) {
+            themeKey = name;
+            previous = read(name);
+          }
+          write(name, value);
+        });
+        vi.spyOn(localStorage, 'getItem').mockImplementation(name => {
+          if (!failed && name === themeKey) {
+            failed = true;
+            if (scenario === 'replaced') write(name, 'dark');
+            if (scenario === 'deleted') localStorage.removeItem(name);
+            throw new DOMException('Theme read unavailable', 'SecurityError');
+          }
+          return read(name);
+        });
+        expect(await plan!.confirm()).toBe(false);
+        expect(failed).toBe(true);
+        expect(read(f.key)).toBe(board);
+        expect(read(themeKey)).toBe(scenario === 'replaced' ? 'dark' : scenario === 'deleted' ? null : previous);
+        expect(f.themes.readNative(id)).toBe('modern');
+        if (scenario === 'linked') expect(f.themes.readNative('other')).toBe('legacy');
+      } finally { saveHomeCardStyle(home); }
+    });
+
   it('rejects embedded credentials even in unused metadata before handing the layout to the guide or clipboard', () => {
     expect(() => readTemplateLayout('{"dashboard":[{"type":"tex","meta":{"authKey":"fixture"}}]}')).toThrow();
     expect(() => readTemplateLayout('{"dashboard":[]}')).toThrow();
