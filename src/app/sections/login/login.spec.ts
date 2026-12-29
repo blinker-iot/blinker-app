@@ -333,6 +333,47 @@ describe('Login code production template and lifecycle', () => {
       expect(box(f.element).checked).toBe(true);
     });
 
+    it.each(['untouched', 'registration round trip', 'cached restore', 'retyped'])(
+      'distinguishes a forgotten prefill from manual input before WeChat binding (%s)', async scenario => {
+        const address = 'remembered-only@example.invalid';
+        const key = 'blinker.login.v1:' + API.BASE_URL + ':Global:email';
+        if (scenario !== 'cached restore') localStorage.setItem(key, address);
+        const { f } = await prepareBinding('bindEmail', false, async login => {
+          if (scenario === 'cached restore') {
+            login.page.ionViewWillLeave();
+            localStorage.setItem(key, address);
+            TestBed.inject(DataService).auth = null;
+            login.page.ionViewWillEnter();
+            await login.settle();
+          } else if (scenario === 'registration round trip') {
+            login.page.setRegistration(true);
+            login.enter('email', 'register@example.invalid');
+            login.page.setRegistration(false);
+            await login.settle();
+          }
+          expect(box(login.element).checked).toBe(true);
+          box(login.element).click();
+          await login.settle();
+          expect(localStorage.getItem(key)).toBeNull();
+          expect(login.page.email).toBe(address);
+          if (scenario === 'retyped') {
+            login.enter('email', '');
+            login.enter('email', address);
+            await login.settle();
+          }
+        });
+        const expected = scenario === 'retyped' ? address : '';
+        expect(f.page.email).toBe(expected);
+        expect(f.element.querySelector<HTMLInputElement>('input[name=email]')!.value).toBe(expected);
+        f.page.cancelBinding();
+        await f.settle();
+        expect(f.page.email).toBe(address);
+        expect(box(f.element).checked).toBe(false);
+        expect(localStorage.getItem(key)).toBeNull();
+        f.http.expectNone(() => true);
+      },
+    );
+
     it('restores only opted-in fields after logout and separates service regions on a cached page', async () => {
       const f = await render('China');
       f.enter('phone', '13800000000');
@@ -410,7 +451,10 @@ describe('Login code production template and lifecycle', () => {
     expect(authorize).toHaveBeenCalledOnce();
   });
 
-  async function prepareBinding(step: 'bindWechat' | 'skipEmail' | 'bindEmail', seedEmail = true) {
+  async function prepareBinding(
+    step: 'bindWechat' | 'skipEmail' | 'bindEmail', seedEmail = true,
+    beforeWechat?: (login: Awaited<ReturnType<typeof render>>) => Promise<void>,
+  ) {
     TestBed.configureTestingModule({ providers: [
       { provide: HTTP_INTERCEPTORS, useClass: ServerInterceptor, multi: true },
     ] });
@@ -437,6 +481,7 @@ describe('Login code production template and lifecycle', () => {
       // The login page marks the view for checking after the native callback.
       // Calling AuthService directly skips that part of the user interaction.
       vi.spyOn(Capacitor, 'isPluginAvailable').mockReturnValue(true);
+      if (beforeWechat) await beforeWechat(f);
       const login = vi.spyOn(f.page, 'loginWithWechat');
       f.element.querySelector<HTMLButtonElement>('.wechat-btn')!.click();
       await authorize();

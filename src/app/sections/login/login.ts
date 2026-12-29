@@ -140,8 +140,9 @@ export class LoginPage implements OnDestroy {
     this.syncCountdown();
   }
   private loginEmail = this.preferences.recipient('email');
+  private loginEmailPrefilled = !!this.loginEmail;
   private remembered = { phone: !!this.phoneNumber, email: !!this.loginEmail };
-  private loginDraft?: { method: CodeMethod; phone: string; email: string };
+  private loginDraft?: { method: CodeMethod; phone: string; email: string; emailPrefilled: boolean };
   private bindingDraft?: { email: string; epoch: number };
 
   get rememberAccountLabel(): string {
@@ -185,14 +186,17 @@ export class LoginPage implements OnDestroy {
   get email(): string {
     const draft = this.bindingDraft;
     if (!this.choosingEmail) return this.loginEmail;
-    // The saved sign-in account is not consent to bind that address to WeChat.
-    if (!draft) return this.rememberAccount ? '' : this.loginEmail;
+    // Forgetting a saved address leaves its prefill visible on the login form.
+    if (!draft) return this.loginEmailPrefilled || this.rememberAccount ? '' : this.loginEmail;
     return this.wechatNeedsBinding && draft.epoch === this.dataService.sessionEpoch ? draft.email : '';
   }
 
   set email(value: string) {
     if (this.choosingEmail) this.bindingDraft = { email: value, epoch: this.dataService.sessionEpoch };
-    else this.loginEmail = value;
+    else {
+      if (value !== this.loginEmail) this.loginEmailPrefilled = false;
+      this.loginEmail = value;
+    }
   }
 
   changeEmail(value: string): void {
@@ -390,6 +394,7 @@ export class LoginPage implements OnDestroy {
     this.selectedMethod = this.preferences.method;
     this.phoneNumber = this.preferences.recipient('phone');
     this.loginEmail = this.preferences.recipient('email');
+    this.loginEmailPrefilled = !!this.loginEmail;
     this.remembered = { phone: !!this.phoneNumber, email: !!this.loginEmail };
     this.cooldowns.clear();
     this.socialMessage = '';
@@ -565,7 +570,9 @@ export class LoginPage implements OnDestroy {
     this.closeEmailMenu();
     this.resetModeKeyboard();
     if (active) {
-      this.loginDraft = { method: this.selectedMethod, phone: this.phone, email: this.loginEmail };
+      this.loginDraft = {
+        method: this.selectedMethod, phone: this.phone, email: this.loginEmail, emailPrefilled: this.loginEmailPrefilled,
+      };
       if (this.remembered.phone) this.phone = '';
       if (this.remembered.email) this.changeEmail('');
     } else {
@@ -584,6 +591,7 @@ export class LoginPage implements OnDestroy {
     this.selectedMethod = this.loginDraft.method;
     this.phone = this.loginDraft.phone;
     this.changeEmail(this.loginDraft.email);
+    this.loginEmailPrefilled = this.loginDraft.emailPrefilled;
     this.loginDraft = undefined;
   }
 
