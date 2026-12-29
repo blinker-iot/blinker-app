@@ -224,6 +224,107 @@ describe('Login code production template and lifecycle', () => {
       expect(box(f.element).checked).toBe(false);
     });
 
+    function failRecipientWrite(method: 'phone' | 'email') {
+      const key = 'blinker.login.v1:' + API.BASE_URL + ':China:' + method;
+      const write = localStorage.setItem.bind(localStorage);
+      return vi.spyOn(localStorage, 'setItem').mockImplementation((name, value) => {
+        if (name === key) throw new DOMException('Full', 'QuotaExceededError');
+        write(name, value);
+      });
+    }
+
+    it.each(['phone', 'email'] as const)('warns about a failed remembered %s replacement and keeps the current draft', async method => {
+      const f = await render('China');
+      const tr = TestBed.inject(TranslateService);
+      tr.setTranslation('zh_cn', {});
+      tr.use('zh_cn');
+      if (method === 'email') {
+        f.element.querySelector<HTMLButtonElement>('.email-login-link')!.click();
+        await f.settle();
+      }
+      const original = method === 'phone' ? '13800000000' : 'original@example.invalid';
+      const replacement = method === 'phone' ? '13800000001' : 'changed@example.invalid';
+      f.enter(method, original);
+      box(f.element).click();
+      await f.settle();
+      expect(stored()).toContain(original);
+      const write = failRecipientWrite(method);
+      f.enter(method, replacement);
+      await f.settle();
+      expect(f.element.querySelector<HTMLInputElement>('input[name=' + method + ']')!.value).toBe(replacement);
+      expect(box(f.element).checked).toBe(true);
+      expect(stored()).toContain(original);
+      expect(stored()).not.toContain(replacement);
+      const warning = f.element.querySelector('[role=alert]')?.textContent;
+      expect(warning).toContain('未保存');
+      expect(warning).toContain('重启后仍可能显示旧账号');
+      write.mockRestore();
+      const next = await reopen(f.fixture);
+      expect(next.page[method]).toBe(original);
+      expect(next.element.querySelector('[role=alert]')).toBeNull();
+      f.http.expectNone(() => true);
+    });
+
+    it('keeps a save warning on its own method and clears it on a successful edit or opt-out', async () => {
+      const f = await render('China');
+      const warning = () => f.element.querySelector('[role=alert]');
+      const write = failRecipientWrite('phone');
+      f.enter('phone', '138');
+      box(f.element).click();
+      await f.settle();
+      expect(warning()).toBeNull();
+      f.enter('phone', '13800000000');
+      await f.settle();
+      expect(warning()).not.toBeNull();
+      f.element.querySelector<HTMLButtonElement>('.email-login-link')!.click();
+      await f.settle();
+      expect(warning()).toBeNull();
+      f.element.querySelector<HTMLButtonElement>('button[value=phone]')!.click();
+      await f.settle();
+      expect(warning()).not.toBeNull();
+      write.mockRestore();
+      f.enter('phone', '13800000001');
+      await f.settle();
+      expect(stored()).toContain('13800000001');
+      expect(warning()).toBeNull();
+      failRecipientWrite('phone');
+      f.enter('phone', '13800000002');
+      await f.settle();
+      expect(warning()).not.toBeNull();
+      box(f.element).click();
+      await f.settle();
+      expect(warning()).toBeNull();
+      expect(box(f.element).checked).toBe(false);
+      expect(stored()).toEqual(['phone']);
+      f.http.expectNone(() => true);
+    });
+
+    it('does not carry a failed save warning into registration or another region', async () => {
+      const f = await render('China');
+      f.element.querySelector<HTMLButtonElement>('.email-login-link')!.click();
+      await f.settle();
+      f.enter('email', 'unsaved@example.invalid');
+      failRecipientWrite('email');
+      box(f.element).click();
+      await f.settle();
+      expect(f.element.querySelector('[role=alert]')).not.toBeNull();
+      f.element.querySelector<HTMLButtonElement>('.registration-switch')!.click();
+      await f.settle();
+      expect(f.element.querySelector('[role=alert]')).toBeNull();
+      f.element.querySelector<HTMLButtonElement>('.registration-switch')!.click();
+      await f.settle();
+      expect(f.page.email).toBe('unsaved@example.invalid');
+      expect(f.element.querySelector('[role=alert]')).not.toBeNull();
+      f.page.ionViewWillLeave();
+      setServiceRegion('Global');
+      f.page.ionViewWillEnter();
+      await f.settle();
+      expect(f.page.email).toBe('');
+      expect(box(f.element).checked).toBe(false);
+      expect(f.element.querySelector('[role=alert]')).toBeNull();
+      f.http.expectNone(() => true);
+    });
+
     it('shows a failed removal, prevents stale prefill across visits and allows an explicit retry', async () => {
       const f = await render('China');
       const tr = TestBed.inject(TranslateService);
@@ -313,6 +414,80 @@ describe('Login code production template and lifecycle', () => {
       expect(f.page.email).toBe('');
       expect(stored()).toEqual(['13800000000']);
       expect(box(f.element).checked).toBe(true);
+      f.http.expectNone(() => true);
+    });
+
+    for (const method of ['phone', 'email'] as const) {
+      it.each([false, true])('isolates forgotten ' + method + ' on registration (retyped: %s)', async retyped => {
+        const original = method === 'phone' ? '13800000000' : 'prefill@example.invalid';
+        const prefix = 'blinker.login.v1:' + API.BASE_URL + ':China:';
+        localStorage.setItem(prefix + 'method', method);
+        localStorage.setItem(prefix + method, original);
+        const f = await render('China');
+        const field = () => f.element.querySelector<HTMLInputElement>('input[name=' + method + ']')!;
+        const toggle = () => f.element.querySelector<HTMLButtonElement>('.registration-switch')!.click();
+        expect(box(f.element).checked).toBe(true);
+        box(f.element).click();
+        await f.settle();
+        expect(field().value).toBe(original);
+        expect(localStorage.getItem(prefix + method)).toBeNull();
+        if (retyped) {
+          f.enter(method, '');
+          f.enter(method, original);
+          await f.settle();
+        }
+        toggle();
+        await f.settle();
+        expect(box(f.element)).toBeNull();
+        expect(field().value).toBe(retyped ? original : '');
+        const registrationValue = method === 'phone' ? '13800000001' : 'register@example.invalid';
+        f.enter(method, registrationValue);
+        await f.settle();
+        expect(f.page[method]).toBe(registrationValue);
+        expect(field().value).toBe(registrationValue);
+        toggle();
+        await f.settle();
+        expect(f.page[method]).toBe(original);
+        expect(field().value).toBe(original);
+        expect(box(f.element).checked).toBe(false);
+        expect(localStorage.getItem(prefix + method)).toBeNull();
+        f.http.expectNone(() => true);
+      });
+    }
+
+    it.each([false, true])('preserves forgotten email provenance through unbuffered IME before WeChat binding (committed edit: %s)', async committed => {
+      TestBed.configureTestingModule({ providers: [{ provide: COMPOSITION_BUFFER_MODE, useValue: false }] });
+      const key = 'blinker.login.v1:' + API.BASE_URL + ':Global:email';
+      const original = 'prefill@example.invalid', edited = 'edited@example.invalid';
+      localStorage.setItem(key, original);
+      const { f } = await prepareBinding('bindEmail', false, async login => {
+        const email = login.element.querySelector<HTMLInputElement>('input[name=email]')!;
+        expect(box(login.element).checked).toBe(true);
+        box(login.element).click();
+        await login.settle();
+        expect(email.value).toBe(original);
+        email.focus();
+        email.dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true }));
+        email.value = edited;
+        email.dispatchEvent(new InputEvent('input', { bubbles: true, isComposing: true }));
+        await login.settle();
+        expect(login.page.email).toBe(edited);
+        if (!committed) {
+          email.value = original;
+          email.dispatchEvent(new InputEvent('input', { bubbles: true, isComposing: true }));
+        }
+        email.dispatchEvent(new CompositionEvent('compositionend', { bubbles: true, data: committed ? edited : '' }));
+        email.blur();
+        await login.settle();
+        expect(login.page.email).toBe(committed ? edited : original);
+        expect(localStorage.getItem(key)).toBeNull();
+      });
+      expect(f.element.querySelector<HTMLInputElement>('input[name=email]')!.value).toBe(committed ? edited : '');
+      f.page.cancelBinding();
+      await f.settle();
+      expect(f.page.email).toBe(committed ? edited : original);
+      expect(box(f.element).checked).toBe(false);
+      expect(localStorage.getItem(key)).toBeNull();
       f.http.expectNone(() => true);
     });
 

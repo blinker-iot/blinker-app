@@ -37,13 +37,15 @@ export class LoginPreferences {
     return validLoginRecipient(method, value) ? value : '';
   }
 
-  remember(method: CodeMethod, value: string): void {
-    if (this.removalPending(method) || !validLoginRecipient(method, value) || (method === 'phone' && !this.phoneAvailable)) return;
+  remember(method: CodeMethod, value: string): 'saved' | 'failed' | 'skipped' {
+    if (this.removalPending(method) || !validLoginRecipient(method, value) ||
+      (method === 'phone' && !this.phoneAvailable)) return 'skipped';
     try {
-      if (isAuthSessionScopeCurrent(this.scope) && this.read(method) !== value) {
-        localStorage.setItem(this.prefix + method, value);
-      }
-    } catch { /* A disabled or full store must not interrupt input. */ }
+      if (!isAuthSessionScopeCurrent(this.scope)) return 'skipped';
+      if (this.read(method) === value) return 'saved';
+      localStorage.setItem(this.prefix + method, value);
+      return this.read(method) === value ? 'saved' : 'failed';
+    } catch { return 'failed'; }
   }
 
   removalPending(method: CodeMethod): boolean {

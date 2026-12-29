@@ -135,14 +135,19 @@ export class LoginPage implements OnDestroy {
   private phoneNumber = this.preferences.recipient('phone');
   get phone(): string { return this.phoneNumber; }
   set phone(value: string) {
-    if (value !== this.phoneNumber) this.resetRecipientCode('phone');
+    if (value !== this.phoneNumber) {
+      this.loginPrefill.phone = '';
+      this.resetRecipientCode('phone');
+    }
     this.phoneNumber = value;
     this.syncCountdown();
   }
   private loginEmail = this.preferences.recipient('email');
-  private loginEmailPrefilled = !!this.loginEmail;
+  // Compare a completed edit with the original prefill, not a provisional IME value.
+  private loginPrefill = { phone: this.phoneNumber, email: this.loginEmail };
   private remembered = { phone: !!this.phoneNumber, email: !!this.loginEmail };
-  private loginDraft?: { method: CodeMethod; phone: string; email: string; emailPrefilled: boolean };
+  private readonly saveFailures = new Set<CodeMethod>();
+  private loginDraft?: { method: CodeMethod; phone: string; email: string; prefill: Record<CodeMethod, string> };
   private bindingDraft?: { email: string; epoch: number };
 
   get rememberAccountLabel(): string {
@@ -154,8 +159,15 @@ export class LoginPage implements OnDestroy {
   }
 
   get forgetWarning(): string {
-    if (!this.ordinaryLogin || !this.preferences.removalPending(this.method)) return '';
+    if (!this.ordinaryLogin) return '';
+    const removing = this.preferences.removalPending(this.method);
+    if (!removing && !this.saveFailures.has(this.method)) return '';
     const language = this.translate?.getCurrentLang() || 'zh_cn';
+    if (!removing) {
+      if (language === 'zh_cn') return '账号未保存，重启后仍可能显示旧账号。';
+      if (language === 'zh_hk') return '帳號未儲存，重新啟動後仍可能顯示舊帳號。';
+      return 'Account not saved. The previous account may still appear after restart.';
+    }
     if (language === 'zh_cn') return '未能清除本机账号，重启后仍可能显示。请再次取消勾选。';
     if (language === 'zh_hk') return '未能清除本機帳號，重新啟動後仍可能顯示。請再次取消勾選。';
     return 'Could not clear the saved account. It may reappear after restart. Uncheck again to retry.';
@@ -169,13 +181,18 @@ export class LoginPage implements OnDestroy {
     if (!this.canPresent || !this.ordinaryLogin) return;
     this.remembered[this.method] = enabled;
     if (enabled) this.rememberRecipient(this.method);
-    else this.preferences.forget(this.method);
+    else {
+      this.saveFailures.delete(this.method);
+      this.preferences.forget(this.method);
+    }
   }
 
   private rememberRecipient(method: CodeMethod): void {
     if (!this.canPresent || !this.ordinaryLogin || this.method !== method || !this.remembered[method]) return;
     if (method === 'email' && this.emailEditPending) return;
-    this.preferences.remember(method, method === 'phone' ? this.phone : this.loginEmail);
+    const result = this.preferences.remember(method, method === 'phone' ? this.phone : this.loginEmail);
+    if (result === 'failed') this.saveFailures.add(method);
+    else if (result === 'saved') this.saveFailures.delete(method);
   }
 
   changePhone(value: string): void {
@@ -187,14 +204,14 @@ export class LoginPage implements OnDestroy {
     const draft = this.bindingDraft;
     if (!this.choosingEmail) return this.loginEmail;
     // Forgetting a saved address leaves its prefill visible on the login form.
-    if (!draft) return this.loginEmailPrefilled || this.rememberAccount ? '' : this.loginEmail;
+    if (!draft) return this.loginPrefill.email || this.rememberAccount ? '' : this.loginEmail;
     return this.wechatNeedsBinding && draft.epoch === this.dataService.sessionEpoch ? draft.email : '';
   }
 
   set email(value: string) {
     if (this.choosingEmail) this.bindingDraft = { email: value, epoch: this.dataService.sessionEpoch };
     else {
-      if (value !== this.loginEmail) this.loginEmailPrefilled = false;
+      if (!this.emailComposing && value !== this.loginPrefill.email) this.loginPrefill.email = '';
       this.loginEmail = value;
     }
   }
@@ -391,10 +408,12 @@ export class LoginPage implements OnDestroy {
     this.registering = this.registrationAgreed = false;
     this.loginDraft = undefined;
     this.preferences = new LoginPreferences();
+    // The prior draft and its warning belong to the old scope or login session.
+    this.saveFailures.clear();
     this.selectedMethod = this.preferences.method;
     this.phoneNumber = this.preferences.recipient('phone');
     this.loginEmail = this.preferences.recipient('email');
-    this.loginEmailPrefilled = !!this.loginEmail;
+    this.loginPrefill = { phone: this.phoneNumber, email: this.loginEmail };
     this.remembered = { phone: !!this.phoneNumber, email: !!this.loginEmail };
     this.cooldowns.clear();
     this.socialMessage = '';
@@ -571,10 +590,10 @@ export class LoginPage implements OnDestroy {
     this.resetModeKeyboard();
     if (active) {
       this.loginDraft = {
-        method: this.selectedMethod, phone: this.phone, email: this.loginEmail, emailPrefilled: this.loginEmailPrefilled,
+        method: this.selectedMethod, phone: this.phone, email: this.loginEmail, prefill: { ...this.loginPrefill },
       };
-      if (this.remembered.phone) this.phone = '';
-      if (this.remembered.email) this.changeEmail('');
+      if (this.remembered.phone || this.loginPrefill.phone) this.phone = '';
+      if (this.remembered.email || this.loginPrefill.email) this.changeEmail('');
     } else {
       this.restoreLoginDraft();
     }
@@ -591,7 +610,7 @@ export class LoginPage implements OnDestroy {
     this.selectedMethod = this.loginDraft.method;
     this.phone = this.loginDraft.phone;
     this.changeEmail(this.loginDraft.email);
-    this.loginEmailPrefilled = this.loginDraft.emailPrefilled;
+    this.loginPrefill = this.loginDraft.prefill;
     this.loginDraft = undefined;
   }
 
