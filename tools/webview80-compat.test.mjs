@@ -52,6 +52,22 @@ test('the company phone build keeps its screen guard, region and WebView 80 comp
   assert.throws(() => buildPlan(['--configuration', 'production,local,cloud-phone-qa']), /cloud-phone-qa/);
 });
 
+test('WebView80 BLE timer is explicit and never selects another preset or the native webDir', () => {
+  const qa = ['--configuration', 'production,cloud-phone-qa'];
+  const flag = '--cloud-ble-timer';
+  const inherited = { BLINKER_CLOUD_BLE_TIMER_PROFILE: 'unused', BLINKER_CLOUD_BLE_TIMER_SHA256: 'bad' };
+  for (const args of [[], qa, [...qa, '--cloud-phone-sync']]) {
+    const normal = buildPlan(args, inherited);
+    assert.deepEqual(normal.steps, buildPlan(args, {}).steps);
+    assert.ok(!normal.steps.flatMap(step => step.args).some(arg => arg.startsWith('--define=')));
+  }
+  for (const args of [[], ['--configuration', 'production,cloud-beta'],
+      ['--configuration', 'production,phone-qa-honor-timer'], [...qa, '--cloud-phone-sync']]) {
+    assert.throws(() => buildPlan([...args, flag], {}), /isolated production,cloud-phone-qa/);
+  }
+  assert.throws(() => buildPlan([...qa, flag, flag], {}), /Duplicate --cloud-ble-timer/);
+});
+
 test('the normal phone sync builds Chrome 80 sub-apps once and audits the flat Capacitor webDir', () => {
   const command = require('../package.json').scripts['build:cloud-phone-qa'].split(' ');
   const plan = buildPlan(command.slice(2));

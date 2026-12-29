@@ -7,6 +7,7 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { buildSync } from 'esbuild';
+import { buildPlan, executePlan } from './build-webview80.mjs';
 import { timerBuildArgs, validateTimerProfile } from './cloud-timer-snapshot.mjs';
 
 const entry = { authority: 'http://127.0.0.1:17000', accountId: 'fixture', deviceId: 'device_test', capacity: 4 };
@@ -73,6 +74,99 @@ function compileEnvironment(name, args) {
   Function('module', outputFiles[0].text)(module);
   return module.exports.environment;
 }
+
+const webview = ['--configuration', 'production,cloud-phone-qa'];
+const withBle = [...webview, '--cloud-ble-timer'];
+
+test('WebView80 BLE timer passes the pinned original or paired binding only to the isolated app', t => {
+  const paired = { ...diy, deviceId: 'ble_AgICAgICAgICAgICAgICAg', authorityOperation: 'existing' };
+  for (const binding of [diy, paired]) {
+    const text = bleText([binding]);
+    const env = pinned(t, text);
+    const normal = buildPlan(webview, env);
+    const plan = buildPlan(withBle, env);
+    const app = plan.steps.find(s => s.name === 'app chrome80');
+    assert.deepEqual(plan.steps.map(s => s.name), normal.steps.map(s => s.name));
+    assert.deepEqual(plan.steps.flatMap(s => s.args.filter(a => a.startsWith('--define='))),
+      ['--define=BLINKER_CLOUD_BLE_TIMER=' + JSON.stringify(text)]);
+    assert.ok(app.args.includes('production,cloud-phone-qa,webview80'));
+    assert.ok(app.args.includes('tsconfig.phone-qa.json'));
+    const output = app.args[app.args.indexOf('--output-path') + 1];
+    assert.match(output.replaceAll('\\', '/'), /\/dist\/task-snapshot-qa\/webview80-[a-f0-9-]{36}$/);
+    assert.ok(app.args.includes('--delete-output-path=false'));
+    assert.equal(plan.steps.at(-2).args[1], join(output, 'browser'));
+    assert.equal(plan.steps.at(-1).args[1], join(output, 'browser'));
+    const selected = compileEnvironment(company, app.args);
+    assert.deepEqual(selected.cloudPhoneBleTaskCarrier.bindings, [binding]);
+    assert.ok(selected.labScreenGuard && selected.deployment.directAccess && selected.deployment.tasks);
+    const ordinary = compileEnvironment(company, normal.steps.find(s => s.name === 'app chrome80').args);
+    assert.equal(Object.hasOwn(ordinary, 'cloudPhoneBleTaskCarrier'), false);
+  }
+});
+
+test('WebView80 BLE timer rejects incomplete, foreign or overlapping inputs before any child starts', t => {
+  const env = pinned(t, bleText());
+  const separate = pinned(t, snapshotText('device_other'), 'BLINKER_CLOUD_TIMER');
+  const clash = pinned(t, snapshotText(diy.deviceId), 'BLINKER_CLOUD_TIMER');
+  const foreign = pinned(t, bleText([{ ...diy, authority: 'https://synthetic.invalid' }]));
+  const missing = env.BLINKER_CLOUD_BLE_TIMER_PROFILE + '.missing';
+  const error = /^Error: Invalid WebView80 BLE timer profile$/;
+  for (const input of [{}, separate, foreign, { ...env, ...clash },
+      { BLINKER_CLOUD_BLE_TIMER_PROFILE: env.BLINKER_CLOUD_BLE_TIMER_PROFILE },
+      { BLINKER_CLOUD_BLE_TIMER_SHA256: env.BLINKER_CLOUD_BLE_TIMER_SHA256 },
+      { ...env, BLINKER_CLOUD_BLE_TIMER_PROFILE: missing },
+      { ...env, BLINKER_CLOUD_BLE_TIMER_SHA256: '0'.repeat(64) },
+      { ...env, BLINKER_CLOUD_TIMER_PROFILE: separate.BLINKER_CLOUD_TIMER_PROFILE }]) {
+    assert.throws(() => buildPlan(withBle, input), error);
+  }
+  const plan = buildPlan(withBle, { ...env, ...separate });
+  const app = plan.steps.find(s => s.name === 'app chrome80');
+  assert.equal(app.args.filter(a => a.startsWith('--define=')).length, 2);
+  assert.deepEqual(compileEnvironment(company, app.args).cloudPhoneBleTaskCarrier.bindings, [diy]);
+});
+
+test('WebView80 BLE timer suppresses only private app output and keeps selector data out of diagnostics', t => {
+  const env = pinned(t, bleText());
+  const logs = [];
+  t.mock.method(console, 'log', (...args) => logs.push(args.join(' ')));
+  t.mock.method(console, 'error', (...args) => logs.push(args.join(' ')));
+  const normal = buildPlan(webview, env);
+  const plan = buildPlan(withBle, env);
+  const app = plan.steps.find(s => s.name === 'app chrome80');
+  const calls = [];
+  const run = (args, options) => {
+    calls.push(args);
+    assert.equal(options.stdio, args === app.args ? 'ignore' : 'inherit');
+    return { status: 0 };
+  };
+  assert.equal(executePlan(normal, (_, args, options) => run(args, options)), 0);
+  assert.equal(executePlan(plan, (_, args, options) => {
+    assert.ok(!Object.keys(env).some(key => Object.hasOwn(options.env, key)));
+    return run(args, options);
+  }), 0);
+  assert.deepEqual(calls, [...normal.steps, ...plan.steps].map(step => step.args));
+  for (const throws of [true, false]) {
+    assert.throws(() => executePlan(plan, (_, args) => {
+      if (args !== app.args) return { status: 0 };
+      const error = Error('synthetic spawn failure: ' + args.join(' '));
+      if (throws) throw error;
+      return { error };
+    }), /^Error: WebView80 BLE timer app build failed$/);
+  }
+  assert.equal(executePlan(plan, (_, args) => ({ status: args === app.args ? 17 : 0 })), 17);
+  const foreign = pinned(t, bleText([{ ...diy, authority: 'https://synthetic.invalid' }]));
+  for (const input of [foreign, { ...env, BLINKER_CLOUD_BLE_TIMER_PROFILE: env.BLINKER_CLOUD_BLE_TIMER_PROFILE + '.missing' }]) {
+    const invalid = spawnSync(process.execPath, ['tools/build-webview80.mjs', ...withBle, '--check-targets'],
+      { cwd: project, env: input, windowsHide: true, encoding: 'utf8' });
+    assert.equal(invalid.status, 1);
+    assert.match(invalid.stderr, /Invalid WebView80 BLE timer profile/);
+    logs.push(invalid.stdout, invalid.stderr);
+  }
+  const output = logs.join('\n');
+  for (const marker of [diy.accountId, diy.deviceId, '--define=', 'synthetic.invalid', ...Object.values(env), ...Object.values(foreign)]) {
+    assert.ok(!output.includes(marker));
+  }
+});
 
 test('company timer selects one original DIY card only in the intended Angular environment', t => {
   const env = pinned(t, bleText());
