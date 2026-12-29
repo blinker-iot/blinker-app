@@ -6,7 +6,7 @@ import { fileURLToPath } from 'node:url';
 export function androidBetaName(patch = JSON.parse(
   readFileSync(new URL('../package.json', import.meta.url), 'utf8')).blinkerBetaPatch) {
   if (!Number.isInteger(patch) || patch < 1 || patch > 999999) throw new Error('Invalid blinkerBetaPatch');
-  return '点灯 测试3.0.' + patch;
+  return '点灯3.0.' + patch;
 }
 
 const admissionKeys = ['origin', 'ownerUserId', 'tenantId', 'region', 'intentId', 'sourceLogicalDeviceId', 'expiresAt'];

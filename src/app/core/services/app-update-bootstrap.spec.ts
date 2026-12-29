@@ -27,6 +27,7 @@ describe('Native startup acknowledgement', () => {
   });
 
   const beta = { id: 'tech.diandeng.iot.beta', name: '点灯 测试3.0.2', version: '3.0.2-beta', build: '3000002' };
+  const beta100 = { ...beta, name: '点灯3.0.100', version: '3.0.100-beta', build: '3000100' };
   function installed(info = beta, platform = 'android') {
     vi.spyOn(Capacitor, 'isNativePlatform').mockReturnValue(platform !== 'web');
     vi.spyOn(Capacitor, 'getPlatform').mockReturnValue(platform);
@@ -127,6 +128,9 @@ describe('Native startup acknowledgement', () => {
   it.each([
     ['old beta', { name: '点灯 测试3.0.1', version: '3.0.1-beta', build: '3000001' }, 'android'],
     ['release', { id: 'tech.diandeng.iot' }, 'android'],
+    ['release with the same short label', { ...beta100, id: 'tech.diandeng.iot' }, 'android'],
+    ['short label with mismatched version', { ...beta100, version: '3.0.99-beta' }, 'android'],
+    ['short label with mismatched build', { ...beta100, build: '3000099' }, 'android'],
     ['wrong version', { version: '3.0.3-beta' }, 'android'],
     ['wrong label', { name: 'Blinker 3.0 内测' }, 'android'],
     ['wrong build', { build: '3000001' }, 'android'],
@@ -172,9 +176,11 @@ describe('Native startup acknowledgement', () => {
     expect(vi.getTimerCount()).toBe(0);
   });
 
-  it('counts parsing and late package metadata against the same 55 s beta navigation deadline', async () => {
+  it.each([
+    { ...beta, name: '点灯 测试3.0.10', version: '3.0.10-beta', build: '3000010' },
+    beta100,
+  ])('counts parsing and late package metadata against the same 55 s deadline for $name', async later => {
     vi.useFakeTimers();
-    const later = { ...beta, name: '点灯 测试3.0.10', version: '3.0.10-beta', build: '3000010' };
     installed(later).mockImplementationOnce(() => new Promise(resolve => setTimeout(() => resolve(later), 12000)));
     await vi.advanceTimersByTimeAsync(8000);
     const native = fixture();

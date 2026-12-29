@@ -2458,6 +2458,11 @@ describe('social login page availability', () => {
     ['android', 'tech.diandeng.iot.beta', 'Blinker 3.0 内测', true],
     ['android', 'tech.diandeng.iot.beta', '点灯 测试3.0.1', true],
     ['android', 'tech.diandeng.iot.beta', '点灯 测试3.0.147', true],
+    ['android', 'tech.diandeng.iot.beta', '点灯测试3.0.99', true],
+    ['android', 'tech.diandeng.iot.beta', '点灯3.0.100', true],
+    ['android', 'tech.diandeng.iot.beta', '点灯3.0.0100', false],
+    ['android', 'tech.diandeng.iot.beta', '点灯3.0.100-beta', false],
+    ['android', 'tech.diandeng.iot', '点灯3.0.100', false],
     ['android', 'tech.diandeng.iot.beta', '点灯 测试3.0.01', false],
     ['android', 'tech.diandeng.iot.beta', '点灯 测试3.0.2-extra', false],
     ['android', 'tech.diandeng.iot.beta', '点灯 测试3.1.2', false],
@@ -2471,8 +2476,10 @@ describe('social login page availability', () => {
   ] as const)('identifies the Android GitHub return app for %s %s', async (platform, id, name, shown) => {
     vi.spyOn(Capacitor, 'isNativePlatform').mockReturnValue(true);
     vi.spyOn(Capacitor, 'getPlatform').mockReturnValue(platform);
-    const version = name.startsWith('点灯 测试') ? name.slice('点灯 测试'.length) + '-beta' : '1.0-beta';
-    vi.mocked(App.getInfo).mockResolvedValue({ id, name, version, build: '1' });
+    const patch = /3\.0\.(\d+)$/.exec(name)?.[1];
+    const version = patch ? '3.0.' + patch + '-beta' : '1.0-beta';
+    const build = patch ? String(3_000_000 + Number(patch)) : '1';
+    vi.mocked(App.getInfo).mockResolvedValue({ id, name, version, build });
     const f = await render('China');
     const translate = TestBed.inject(TranslateService);
     translate.setTranslation('en', { ACCOUNT: { GITHUB_RETURN_APP: 'Choose {{app}}' } });

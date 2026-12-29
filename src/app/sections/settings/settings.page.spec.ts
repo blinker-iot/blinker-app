@@ -199,6 +199,22 @@ describe('Settings grouped production UI and existing preference actions', () =>
     expect(panel.querySelector('[role=status]')?.textContent).toContain('3.0.14-rc1');
   });
 
+  it('shows plain versions for the renamed beta without changing OTA identities', async () => {
+    vi.spyOn(Capacitor, 'isNativePlatform').mockReturnValue(true);
+    vi.spyOn(Capacitor, 'getPlatform').mockReturnValue('android');
+    vi.mocked(App.getInfo).mockResolvedValue({
+      id: 'tech.diandeng.iot.beta', name: '点灯3.0.100', version: '3.0.100-beta', build: '3000100',
+    });
+    const f = await render();
+    const state = f.updates.state$;
+    state.next({ ...state.value, currentVersion: '3.0.100-beta', availableVersion: '3.0.101-beta', phase: 'available' });
+    f.fixture.detectChanges();
+    const panel = f.element.querySelector('section[aria-labelledby="app-update-heading"]')!;
+    expect(panel.querySelector('summary .row-value')?.textContent).toBe('3.0.100');
+    expect(panel.querySelector('[role=status] span')?.textContent).toBe('3.0.101');
+    expect(state.value).toMatchObject({ currentVersion: '3.0.100-beta', availableVersion: '3.0.101-beta' });
+  });
+
   it('shows the installed version without offering checks on an unconfigured package', async () => {
     const f = await render();
     f.updates.state$.next({ ...f.updates.state$.value, supported: false, phase: 'unsupported' });

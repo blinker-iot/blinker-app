@@ -150,6 +150,9 @@ describe('profile entitlement production template', () => {
   });
 
   it.each([
+    ['tech.diandeng.iot.beta', '点灯3.0.100', '3.0.100-beta', '3.0.100-beta', '3.0.100'],
+    ['tech.diandeng.iot.beta', '点灯3.0.100', '3.0.100-beta', '3.0.101-beta', '3.0.101'],
+    ['tech.diandeng.iot', '点灯3.0.100', '3.0.100-beta', '3.0.100-beta', '3.0.100-beta'],
     ['tech.diandeng.iot.beta', '点灯 测试3.0.1', '3.0.1-beta', '3.0.1-beta', '测试3.0.1'],
     ['tech.diandeng.iot.beta', '点灯 测试3.0.1', '3.0.1-beta', '3.0.123-beta', '测试3.0.123'],
     ['tech.diandeng.iot.beta', '点灯 测试3.0.1', '3.0.1-beta', '3.0.2', '3.0.2'],
