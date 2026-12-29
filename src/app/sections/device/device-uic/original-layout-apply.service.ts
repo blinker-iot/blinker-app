@@ -1,14 +1,16 @@
 import { Injectable } from '@angular/core';
 import { getServiceRegion } from '../../../configs/service-region.config';
+import { deviceV2AccountCacheScope, deviceV2AccountStoragePrefix } from '../../../core/device-v2/account-scope';
 import type { DeviceUiEndpoint } from '../../../core/device-v2/device-ui.port';
 import type { BlinkerDevice } from '../../../core/model/device.model';
-import { canStartLegacyCanvas, hasLegacyLayout, legacySource } from '../../../core/model/legacy-import.model';
+import { canStartLegacyCanvas, hasLegacyLayout, legacySource, type LegacySource } from '../../../core/model/legacy-import.model';
 import { DataService } from '../../../core/services/data.service';
 import { captureAuthSessionScope, isAuthSessionScopeCurrent } from '../../../core/services/auth-session-scope';
 import { cloudConsole, DeviceConsoleService, installedConsoleRevision } from '../../../core/services/device-console.service';
 import { LegacyDeviceThemeService } from '../../../core/services/legacy-device-theme.service';
 import { LegacyImportService } from '../../../core/services/legacy-import.service';
 import { sameSource } from '../../../core/services/legacy-layout-preview';
+import { linkedPanelMode } from '../../../core/services/theme-link';
 import { isOriginalEditing } from './original-layout-editing';
 import { readDevicePanelMode } from '../../../device/device-panel-mode';
 import { originalSkin, readOriginalDocument, type OriginalSkin } from '../../../device/imported-layout/imported-document';
@@ -48,6 +50,22 @@ export function readTemplateLayout(zipson: string) {
 
 /** A saved local edit exists, but its contents or source no longer match. */
 export class OriginalLayoutDraftError extends Error {}
+
+// Display defaults cannot prove a write: an unreadable imported theme displays
+// as legacy. Check the persisted choice for this account and panel instead.
+function storedLegacyPanel(data: DataService, id: string, source?: LegacySource): boolean {
+  const { authority, region } = captureAuthSessionScope();
+  const account = deviceV2AccountCacheScope(data, authority);
+  if (!account) return false;
+  const prefix = (name: string) => deviceV2AccountStoragePrefix(name, account) + region;
+  const panel = source
+    ? prefix('blinker:legacy-theme:1:') + ':' + source.sourceCollection + '/' + source.sourceId
+    : prefix('blinker:native-device-theme:1:') + ':' + encodeURIComponent(id);
+  const link = localStorage.getItem(prefix('blinker:theme-link:1:'));
+  return link === null || link === 'on' || link === 'off'
+    ? localStorage.getItem(panel) === 'legacy'
+    : linkedPanelMode(data, panel) === 'legacy';
+}
 
 @Injectable({ providedIn: 'root' })
 export class OriginalLayoutApplyService {
@@ -141,7 +159,7 @@ export class OriginalLayoutApplyService {
         // Recheck after the human confirmation. This is a local 2.0 board,
         // never a PUT of the device's separate 3.0 Console.
         if (typeof revision === 'number' && await canWrite(revision) === false) return false;
-        return current() && target.save(entries, skin);
+        return current() && target.save(entries, skin, current);
       },
     };
   }
@@ -200,7 +218,7 @@ export class OriginalLayoutApplyService {
     return {
       replacing: existing !== null || !!baseline.dashboard.length,
       skin,
-      save: (entries: DraftEntry[], appearance: OriginalSkin) => {
+      save: (entries: DraftEntry[], appearance: OriginalSkin, templateCurrent?: () => boolean) => {
         if (!current() || originalDraftKey(record, this.data.auth) !== base
           || localStorage.getItem(key) !== previous
           || (pendingKey && localStorage.getItem(pendingKey) !== pending)
@@ -217,7 +235,18 @@ export class OriginalLayoutApplyService {
           if (!restored || restored.length !== entries.length ||
             restored.some((entry, i) => entry.widget.key !== entries[i].widget.key)) return false;
           themeSaved = source ? this.themes.save(source, 'legacy') : this.themes.saveNative(id, 'legacy');
-          if (!themeSaved || localStorage.getItem(key) !== written) return false;
+          if (!themeSaved) return false;
+          try {
+            if (localStorage.getItem(key) !== written) return false;
+          } catch (error) {
+            // Only a template's final read may be retried. Never repeat a
+            // write, retry a mismatch, or discard a pending copy on doubt.
+            if (!templateCurrent) throw error;
+            try {
+              if (localStorage.getItem(key) !== written || !templateCurrent() || !current()
+                || !storedLegacyPanel(this.data, id, identity)) return false;
+            } catch { return false; }
+          }
           if (pendingKey && pending !== null) {
             try {
               if (localStorage.getItem(pendingKey) === pending) localStorage.removeItem(pendingKey);

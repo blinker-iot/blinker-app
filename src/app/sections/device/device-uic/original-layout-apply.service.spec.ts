@@ -140,6 +140,67 @@ describe('OriginalLayoutApplyService', () => {
       } finally { saveHomeCardStyle(home); }
     });
 
+  it.each(['once', 'persistent', 'replace', 'delete', 'mismatch', 'theme-change', 'closed',
+    'imported', 'import-unreadable', 'linked'] as const)(
+    'verifies a template after a final board read fault without replaying a write (%s)', async scenario => {
+      const f = templateTarget();
+      const imported = scenario === 'imported' || scenario === 'import-unreadable';
+      if (imported) f.imports.records.next([linked]);
+      const base = originalDraftKey(linked, f.data.auth)!;
+      const key = imported ? base + ':blank:' + id : f.key;
+      const pending = imported ? storeOriginalDraft(base + ':pending-blank', empty, entries, originalSkin(empty)) : null;
+      const home = homeCardStyle();
+      try {
+        if (scenario === 'linked') {
+          const link = new ThemeLinkService(f.data as unknown as DataService, { get: () => ({ theme: 'light' }) } as never);
+          expect(link.selectDevice('natural')).toBe(true);
+        }
+        let active = true;
+        const plan = await f.service.prepareTemplate(f.device, template, () => active);
+        const read = localStorage.getItem.bind(localStorage);
+        const write = localStorage.setItem.bind(localStorage);
+        const themePrefix = scenario === 'linked' ? 'blinker:theme-link:1:'
+          : imported ? 'blinker:legacy-theme:1:' : 'blinker:native-device-theme:1:';
+        let written = '', themeKey = '', finalReads = 0, boardWrites = 0, themeWrites = 0;
+        vi.spyOn(localStorage, 'setItem').mockImplementation((name, value) => {
+          write(name, value);
+          if (name === key) { written = value; boardWrites++; }
+          if (name.startsWith(themePrefix)) { themeKey = name; themeWrites++; }
+        });
+        vi.spyOn(localStorage, 'getItem').mockImplementation(name => {
+          if (themeKey && name === key) {
+            finalReads++;
+            if (finalReads === 1) {
+              if (scenario === 'replace' || scenario === 'mismatch') write(key, 'another-board');
+              if (scenario === 'delete') localStorage.removeItem(key);
+              if (scenario === 'theme-change') write(themeKey, 'modern');
+              if (scenario === 'closed') active = false;
+              if (scenario === 'mismatch') return read(key);
+              throw new DOMException('Final read failed', 'SecurityError');
+            }
+            if (scenario === 'persistent') throw new DOMException('Still unavailable', 'SecurityError');
+          }
+          if (scenario === 'import-unreadable' && finalReads && name === themeKey) {
+            throw new DOMException('Theme unavailable', 'SecurityError');
+          }
+          return read(name);
+        });
+        const saved = scenario === 'once' || scenario === 'linked' || scenario === 'imported';
+        expect(await plan!.confirm()).toBe(saved);
+        expect(finalReads).toBe(scenario === 'mismatch' ? 1 : 2);
+        expect(await plan!.confirm()).toBe(false);
+        expect([boardWrites, themeWrites]).toEqual([1, 1]);
+        expect(read(key)).toBe(scenario === 'replace' || scenario === 'mismatch' ? 'another-board'
+          : scenario === 'delete' ? null : written);
+        if (scenario === 'theme-change') expect(read(themeKey)).toBe('modern');
+        if (imported) expect(read(base + ':pending-blank')).toBe(saved ? null : pending);
+        if (saved) {
+          expect(imported ? f.themes.read(linked) : f.themes.readNative(id)).toBe('legacy');
+          expect(restoreOriginalDraft(read(key)!, empty)?.map(item => item.widget.type)).toEqual(['tex', 'num']);
+        }
+      } finally { saveHomeCardStyle(home); }
+    });
+
   it('rejects embedded credentials even in unused metadata before handing the layout to the guide or clipboard', () => {
     expect(() => readTemplateLayout('{"dashboard":[{"type":"tex","meta":{"authKey":"fixture"}}]}')).toThrow();
     expect(() => readTemplateLayout('{"dashboard":[]}')).toThrow();
